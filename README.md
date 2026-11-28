@@ -56,6 +56,7 @@ ships with Windows 11 and recent Windows 10.
 | **Bookmarks & history** | Star or Ctrl+D to bookmark; the address bar suggests bookmarks first, then history ranked by visits and recency; Ctrl+H opens the history page |
 | **Site icons** | Bookmark cards, recent tiles and history rows show each site's own favicon, cached locally |
 | **Movable tabs** | Drag tabs to reorder (or Ctrl+Shift+PageUp / PageDown); a tab's right-click menu can hand its page to a new Pico window |
+| **Reopen closed tabs** | Ctrl+Shift+T brings back closed tabs (the last 10) |
 | **The Shield** | Three-layer ad and tracker blocking on the real EasyList, EasyPrivacy and uBlock lists — downloaded on first run, never bundled; fails open, loopback never blocked |
 | **Lite mode** | A page diet for heavy sites: exactly one video per page may play — the one you chose |
 | **16 themes** | Palette themes in light and dark that recolor everything live, internal pages included |
