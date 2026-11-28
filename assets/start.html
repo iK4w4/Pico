@@ -13,7 +13,7 @@ body { min-height: 100vh; }
 /* v24: the hero is COMPACT — mark, wordmark, one tagline. The
    byline/social row moved down to the footer zone and the drop
    hint moved to the file-opening (recents) section it belongs
-   to (AUDIT V24-3). */
+   to. */
 .hero { text-align: center; margin-bottom: 24px; }
 .hero .ring {
   width: 64px; height: 64px; margin: 0 auto 12px; border-radius: 50%;
@@ -60,9 +60,9 @@ body { min-height: 100vh; }
 /* 0.30: the savings band — two neumorphic tiles (Shield /
    Lite) under the hero, one combined time-saved line, and a
    zero state. Resting tiles carry no glow (resting surfaces
-   never glow); the hover lift matches the service cards,
-   glow included — this tile hover is one of the approved
-   glow sites (AUDIT 0.30, census updated). Figures are set
+   never glow); the tiles do nothing on click, so their
+   hover is a purely tonal shift — no lift, no glow, nothing
+   that promises an action. Figures are set
    with textContent only; the ≈ marks the estimates, the
    counts are exact (title tooltips carry the method). */
 .stats-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
@@ -71,9 +71,9 @@ body { min-height: 100vh; }
   border-radius: var(--r-xl); padding: 16px 18px;
   background: var(--surface);
   box-shadow: var(--neu-raised);
-  transition: transform 130ms ease, box-shadow 130ms ease;
+  transition: background 130ms ease;
 }
-.stat-tile:hover { transform: translateY(-2px); box-shadow: var(--neu-raised), var(--glow); }
+.stat-tile:hover { background: var(--selection); }
 .stat-name {
   display: flex; align-items: center; gap: 8px;
   font-size: 11px; font-weight: 700; letter-spacing: 0.14em; text-transform: uppercase;
@@ -132,8 +132,9 @@ body { min-height: 100vh; }
 .card .name {
   margin-top: 6px; font-size: 13.5px; font-weight: 600;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  unicode-bidi: plaintext;
 }
-.card .proc { margin-top: 2px; font-size: 12px; color: var(--faint); }
+.card .proc { margin-top: 2px; font-size: 12px; color: var(--faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; unicode-bidi: plaintext; }
 
 .empty {
   border-radius: var(--r-xl); padding: 24px; text-align: center; color: var(--faint);
@@ -171,8 +172,8 @@ body { min-height: 100vh; }
 .recent-x:active { box-shadow: var(--neu-pressed); }
 .recent svg { color: var(--faint); }
 .recent .texts { min-width: 0; }
-.recent .rn { font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.recent .rp { font-size: 11.5px; color: var(--faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.recent .rn { font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; unicode-bidi: plaintext; }
+.recent .rp { font-size: 11.5px; color: var(--faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; unicode-bidi: plaintext; }
 
 /* Bookmarks + Recent (0.41.0): the bookmark cards reuse
    the service-card language wholesale (initial-letter
@@ -247,7 +248,7 @@ body { min-height: 100vh; }
 <div class="page">
   <div class="hero">
     <div class="ring"><span>P</span></div>
-    <h1>Pico <span class="v">0.41.5</span></h1>
+    <h1>Pico <span class="v">__PICO_VERSION__</span></h1>
     <p>A tiny browser for local development. Your dev servers, files and pages — nothing else.</p>
   </div>
 
@@ -360,7 +361,7 @@ body { min-height: 100vh; }
         YouTube
       </a>
     </div>
-    Pico 0.41.5 · by @iK4w4
+    Pico __PICO_VERSION__ · by @iK4w4
   </div>
 </div>
 
@@ -379,26 +380,12 @@ body { min-height: 100vh; }
    gesture; Rust owns the list and pushes the new state back. */
 var INIT = __PICO_INIT_JSON__ || {};
 
-/* Action transport: every start-page gesture — recent file,
-   file picker, service card, social chip — is posted to Rust as
-   a typed IPC message ({kind:"action", ...}), the same channel
-   the chrome's commands and the navigation observer already
-   use. Rust decides it in ONE dispatch (start-tab + start-page
-   gate, enum-only socials, allowlisted service URLs) and logs
-   the decision. If window.ipc is somehow unavailable the click
-   is NOT intercepted: the anchor's own navigation proceeds and
-   the legacy pico:// transport lands in exactly the same
-   dispatch. */
-function postAction(payload, ev) {
-  if (window.ipc && typeof window.ipc.postMessage === "function") {
-    if (ev) ev.preventDefault();
-    try {
-      var msg = { kind: "action" };
-      for (var k in payload) msg[k] = payload[k];
-      window.ipc.postMessage(JSON.stringify(msg));
-    } catch (e) { /* IPC died mid-click; the log line in Rust is the witness either way */ }
-  }
-}
+/* Shared page runtime (the post helpers, the theme entry
+   point, the formatters and the icon attach helper) is
+   spliced in at assembly from assets/pageruntime.js —
+   see core::assets. */
+/*__SHARED_JS__*/
+
 var servicesEl = document.getElementById("services");
 var emptyEl = document.getElementById("services-empty");
 var recentsEl = document.getElementById("recents");
@@ -406,82 +393,6 @@ var recentsHead = document.getElementById("recents-head");
 var recentsCount = document.getElementById("recents-count");
 var recentsVis = document.getElementById("recents-vis");
 var recentsClear = document.getElementById("recents-clear");
-
-function applyTheme(t, p) {
-  document.documentElement.setAttribute("data-theme", t === "dark" ? "dark" : "light");
-  /* v27: the palette rides along (second arg); older one-arg
-     pushes keep working — mode-only updates leave the palette
-     attribute untouched. */
-  if (p) document.documentElement.setAttribute("data-palette", p);
-}
-
-/* 0.40.2: the ONE theme entry point. The app pushes only
-   window.__picoTheme(payload) with payload =
-   {"v":1,"mode":"dark"|"light","palette":"<id>"}; every other
-   theme input was removed. The hook is defensive: any invalid
-   payload changes nothing, logs one console.warn line, returns
-   false, and never throws. Extra fields are ignored. */
-var _knownPalettes = null;
-var _paletteScanFailed = false;
-function probeKnownPalettes() {
-  if (_knownPalettes !== null || _paletteScanFailed) return _knownPalettes;
-  var found = {};
-  var readable = false;
-  try {
-    var sheets = document.styleSheets;
-    for (var i = 0; i < sheets.length; i++) {
-      var rules = null;
-      try { rules = sheets[i].cssRules; } catch (e) { continue; }
-      if (!rules) continue;
-      readable = true;
-      for (var j = 0; j < rules.length; j++) {
-        var sel = rules[j] && rules[j].selectorText;
-        if (!sel) continue;
-        var re = /\[data-palette="([a-z0-9-]+)"\]/g;
-        var m;
-        while ((m = re.exec(sel)) !== null) found[m[1]] = true;
-      }
-    }
-  } catch (e) {
-    _paletteScanFailed = true;
-    _knownPalettes = null;
-    return null;
-  }
-  if (!readable || Object.keys(found).length === 0) {
-    /* Fallback: the stylesheet scan itself failed (no readable
-       sheet or no palette selectors found), so palette ids are
-       accepted by shape only — see __picoTheme below. */
-    _paletteScanFailed = true;
-    _knownPalettes = null;
-    return null;
-  }
-  _knownPalettes = found;
-  return _knownPalettes;
-}
-function warnInvalidTheme() {
-  try { console.warn("pico: ignored invalid theme payload"); } catch (e) {}
-}
-window.__picoTheme = function (payload) {
-  try {
-    if (!payload || typeof payload !== "object" || Array.isArray(payload)) { warnInvalidTheme(); return false; }
-    if (payload.v !== 1) { warnInvalidTheme(); return false; }
-    if (payload.mode !== "dark" && payload.mode !== "light") { warnInvalidTheme(); return false; }
-    if (typeof payload.palette !== "string") { warnInvalidTheme(); return false; }
-    var known = probeKnownPalettes();
-    if (known) {
-      if (!known[payload.palette]) { warnInvalidTheme(); return false; }
-    } else {
-      /* Fallback when the stylesheet scan fails: accept only
-         ids matching the palette-id shape. */
-      if (!/^[a-z][a-z0-9-]{0,31}$/.test(payload.palette)) { warnInvalidTheme(); return false; }
-    }
-    applyTheme(payload.mode, payload.palette);
-    return true;
-  } catch (e) {
-    warnInvalidTheme();
-    return false;
-  }
-};
 
 function renderServices(list) {
   while (servicesEl.firstChild) servicesEl.removeChild(servicesEl.firstChild);
@@ -587,15 +498,6 @@ function setRecentsHidden(h) {
    Bookmarks section renders ONLY when bookmarks exist;
    the Recent head always renders (it carries the History
    link), its tiles only when history does. */
-function postNav(payload) {
-  if (window.ipc && typeof window.ipc.postMessage === "function") {
-    try {
-      var msg = { kind: "nav" };
-      for (var k in payload) msg[k] = payload[k];
-      window.ipc.postMessage(JSON.stringify(msg));
-    } catch (e) { /* IPC died mid-click; the log line in Rust is the witness either way */ }
-  }
-}
 function navHost(url) {
   try { return new URL(url).host || url; } catch (e) { return url; }
 }
@@ -604,25 +506,6 @@ function navScheme(url) {
   if (url.indexOf("http:") === 0) return ["HTTP", ""];
   if (url.indexOf("file:") === 0) return ["FILE", " muted"];
   return ["PAGE", " muted"];
-}
-/* Favicons (0.41.2): the payload's `icon` field is the
-   host's cached icon as a data URI, or null. Anything
-   else — missing, not a string, not a PNG data URI —
-   degrades to the letter tile, never a broken row. A
-   loaded icon covers the letter inside its fixed slot;
-   an image error removes it and the letter is back. */
-function iconUri(v) {
-  return typeof v === "string" && v.indexOf("data:image/png;base64,") === 0 ? v : null;
-}
-function attachIcon(slot, v) {
-  var uri = iconUri(v);
-  if (!uri) return;
-  var img = document.createElement("img");
-  img.className = "fav-img";
-  img.alt = "";
-  img.src = uri;
-  img.addEventListener("error", function () { img.remove(); });
-  slot.appendChild(img);
 }
 var bookmarksEl = document.getElementById("bookmarks");
 var bookmarksHead = document.getElementById("bookmarks-head");
@@ -714,40 +597,11 @@ function renderOthers(n) {
 /* ------------------------------------------------------------
    0.30: the savings band. The figures arrive in INIT and via
    __picoSetStats pushes (Rust owns the book; this page only
-   renders it). The humanizers below MIRROR core::stats'
-   humanize_bytes / humanize_duration exactly — the shared
-   fixture cases are pinned against both implementations
-   (Rust unit tests + this page's DOM suite). All values are
+   renders it). All values are
    placed with textContent; the ≈ is part of the copy, not
    decoration: counts are exact, bytes and time are calibrated
    estimates (see the tiles' title tooltips for the method).
    ------------------------------------------------------------ */
-function sigFigs(v) {
-  if (v >= 99.95) return String(Math.round(v));
-  var s = v >= 9.995 ? v.toFixed(1) : v.toFixed(2);
-  if (s.indexOf(".") >= 0) s = s.replace(/0+$/, "").replace(/\.$/, "");
-  return s;
-}
-function humanizeBytes(n) {
-  if (n < 1000) return n + " B";
-  var units = ["KB", "MB", "GB", "TB", "PB", "EB"], v = n, u = 0;
-  while (v >= 1000 && u < units.length) { v /= 1000; u++; }
-  if (v >= 999.95 && u < units.length) { v /= 1000; u++; }
-  return sigFigs(v) + " " + units[u - 1];
-}
-function humanizeDuration(ms) {
-  var s = ms / 1000;
-  if (s < 60) return sigFigs(s) + " s";
-  var m = s / 60;
-  if (m < 60) return sigFigs(m) + " min";
-  var h = m / 60;
-  if (h < 24) return sigFigs(h) + " h";
-  var d = sigFigs(h / 24);
-  return d === "1" ? "1 day" : d + " days";
-}
-function fmtInt(n) {
-  return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
-}
 function statNum(x) {
   return typeof x === "number" && isFinite(x) && x > 0 ? Math.floor(x) : 0;
 }
@@ -913,6 +767,32 @@ if (statsReset) {
     postAction({ action: "stats-reset" }, ev);
   });
 }
+
+/* Polish F1: middle-clicks land on auxclick, not click —
+   forward them through the same postAction disposition for
+   the openable anchors (cards, recents, bookmark/history
+   rows, social chips). Destructive anchors are never
+   forwarded — a recent row's × (pico://recent-remove/…),
+   Clear all recents and Reset stats are identified by
+   their href shape and skipped, and any anchor that is
+   not one of the open card/row/chip anchors is skipped
+   too: a middle-click on them does nothing, as in
+   standard browsers. */
+document.addEventListener("auxclick", function (ev) {
+  if (ev.button !== 1) return;
+  var a = ev.target && ev.target.closest ? ev.target.closest("a") : null;
+  if (!a) return;
+  var href = a.getAttribute("href") || "";
+  if (href.indexOf("pico://recent-remove/") === 0 ||
+      href === "pico://recents-clear" ||
+      href === "pico://stats-reset") return;
+  if (!a.classList.contains("card") &&
+      !a.classList.contains("recent-main") &&
+      !a.classList.contains("chip")) return;
+  var click = new MouseEvent("click", { bubbles: true, cancelable: true, button: 1, ctrlKey: ev.ctrlKey, metaKey: ev.metaKey });
+  a.dispatchEvent(click);
+  ev.preventDefault();
+});
 
 applyTheme(INIT.theme, INIT.palette);
 renderDownloadsCard(INIT.downloads);

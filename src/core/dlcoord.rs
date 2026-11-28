@@ -136,12 +136,17 @@ pub struct DlTaskView {
     /// Seconds left at the current rate (0.35), mirrored
     /// field-for-field from the manager's `DownloadView`.
     pub eta_secs: Option<u64>,
+    /// The task is owned by another live Pico process
+    /// (Polish F1/F20): shown read-only; every verb on it
+    /// is refused by the manager and the row renders no
+    /// action buttons.
+    pub foreign: bool,
 }
 
 impl Serialize for DlTaskView {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let mut s = serializer.serialize_struct("DlTaskView", 20)?;
+        let mut s = serializer.serialize_struct("DlTaskView", 21)?;
         s.serialize_field("id", &self.id)?;
         s.serialize_field("name", &self.name)?;
         s.serialize_field("host", &self.host)?;
@@ -165,6 +170,7 @@ impl Serialize for DlTaskView {
         s.serialize_field("refreshing", &self.refreshing)?;
         s.serialize_field("speed_bps", &self.speed_bps)?;
         s.serialize_field("eta_secs", &self.eta_secs)?;
+        s.serialize_field("foreign", &self.foreign)?;
         s.end()
     }
 }
@@ -646,7 +652,7 @@ pub struct Coordinator<B: DlBackend> {
 
 impl<B: DlBackend> Coordinator<B> {
     pub fn new(backend: B, settings: DlSettings) -> Self {
-        // AUDIT 0.41.1 (Front D D-1): the startup snapshot
+        // the startup snapshot
         // is seeded HERE, at construction — not at the
         // first `backend_changed`. The F-1 design modeled
         // a silent startup drain, but production's first
@@ -702,6 +708,17 @@ impl<B: DlBackend> Coordinator<B> {
         self.captures
             .values()
             .any(|c| c.tab == tab && c.phase == CapturePhase::AwaitingCookies)
+    }
+
+    /// Forget every capture record belonging to `tab`
+    /// (records are keyed by capture token; each record
+    /// carries its tab). The shell calls this when a tab
+    /// closes, so a record whose captured navigation's
+    /// finish will never arrive — or whose tab is simply
+    /// gone — does not sit in the map for the process
+    /// lifetime. Other tabs' records are untouched.
+    pub fn forget_tab(&mut self, tab: u64) {
+        self.captures.retain(|_, capture| capture.tab != tab);
     }
 
     /// The current data shape, pulled fresh from the
@@ -1096,7 +1113,7 @@ impl<B: DlBackend> Coordinator<B> {
         let first = !self.started;
         self.started = true;
         if !first {
-            // AUDIT 0.41.1 (Front D D-3): the notice is
+            // the notice is
             // chosen ONCE per drain, after the loop.
             // Through 0.41.0 each newly-final task called
             // set_notice as the loop walked the views
@@ -1254,7 +1271,7 @@ impl<B: DlBackend> Coordinator<B> {
                 pushes()
             }
             DlCommand::Resume(id) => {
-                // AUDIT 0.41.1 (Front D D-2): a record the
+                // a record the
                 // coordinator created already-final (Blocked)
                 // was marked seen at creation — that mark
                 // spoke for the BLOCKED failure only. A
@@ -1272,13 +1289,13 @@ impl<B: DlBackend> Coordinator<B> {
                 pushes()
             }
             DlCommand::Restart(id) => {
-                // AUDIT 0.41.1 (Front D D-2): see Resume.
+                // see Resume.
                 self.seen_ids.remove(&id);
                 self.backend.restart(id);
                 pushes()
             }
             DlCommand::Refresh(id, url) => {
-                // AUDIT 0.41.1 (Front D D-2): a refresh
+                // a refresh
                 // also begins a new attempt — same
                 // seen-mark clearing as Restart/Resume.
                 self.seen_ids.remove(&id);
@@ -1460,7 +1477,7 @@ fn suggested_or_host(suggested: &str, url: &str) -> String {
 ///   ConvertToStart (a window never ends with zero tabs);
 /// - otherwise the capture-time fate executes.
 ///
-/// AUDIT 0.34.1 (field addition): the only-tab conversion
+/// the only-tab conversion
 /// used to be SILENT — the fate changed shape with no log
 /// line naming why. It now emits its Log line BEFORE the
 /// ExecuteFate effect, so this step returns a Vec (it was
@@ -1740,6 +1757,7 @@ mod tests {
             refreshing: false,
             speed_bps: None,
             eta_secs: None,
+            foreign: false,
         };
         let snap = DlSnapshot {
             version: 3,
@@ -1826,6 +1844,7 @@ mod tests {
             refreshing: false,
             speed_bps,
             eta_secs: None,
+            foreign: false,
         }
     }
 

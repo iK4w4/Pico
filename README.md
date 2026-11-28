@@ -14,7 +14,7 @@
   <a href="https://github.com/iK4w4/Pico/releases"><img src="https://img.shields.io/github/v/release/iK4w4/Pico" alt="Release"></a>
   <img src="https://img.shields.io/badge/platform-Windows_10_%2F_11-333" alt="Platform">
   <img src="https://img.shields.io/badge/built_with-Rust-007ec6" alt="Built with">
-  <img src="https://img.shields.io/badge/download_size-~1.9_MB-brightgreen" alt="Download size">
+  <img src="https://img.shields.io/badge/download_size-~2.1_MB-brightgreen" alt="Download size">
   <img src="https://img.shields.io/badge/license-MIT-333" alt="License">
   <a href="https://github.com/iK4w4/Pico/actions/workflows/ci.yml"><img src="https://github.com/iK4w4/Pico/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
 </p>
@@ -31,8 +31,8 @@ Get `Pico.exe` from the [Releases](https://github.com/iK4w4/Pico/releases)
 page and run it. It needs the Microsoft Edge WebView2 Runtime, which
 ships with Windows 11 and recent Windows 10.
 
-- Size: 1,935,360 bytes
-- SHA-256: 20741f2ed130c40cfd2259904a9a0b7df047780a4f309b539993243666a75d22
+- Size: 2,129,408 bytes
+- SHA-256: 2d7c571fd41daf4a3455a1bb257945f9203058db63a57fdca539ce3f191616b4
 
 ## Screenshots
 
@@ -106,7 +106,7 @@ You need Rust and the Windows target tooling (`cargo-xwin` with
 LLVM). Then:
 
 ```
-cargo xwin build --release --target x86_64-pc-windows-msvc
+cargo xwin build --release --locked --target x86_64-pc-windows-msvc
 python scripts/check_no_manifest.py target/x86_64-pc-windows-msvc/release/Pico.exe
 ```
 

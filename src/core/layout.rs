@@ -1,7 +1,7 @@
 //! Window tiling math — the single logical→physical conversion
 //! site, and the geometry contract for the whole shell.
 //!
-//! v14 (AUDIT V14-4): v13 computed chrome/content bounds in
+//! v14: v13 computed chrome/content bounds in
 //! *logical* units in two places, each re-deriving logical size
 //! from the physical inner size, and handed wry logical rects
 //! whose independent rounding could leave the two webviews a
@@ -81,7 +81,7 @@ pub fn feather_height_phys(scale: f64) -> u32 {
 /// as they are with the panel closed, and closing the panel
 /// restores the plain chrome rect.
 ///
-/// v26 (AUDIT D2/D3): the panel is now a big CENTERED card over
+/// v26 (D2/D3): the panel is now a big CENTERED card over
 /// a dimmed backdrop (the v25 card was 264 wide in the far right
 /// corner with a 184px QR — hard to scan on an ultrawide). The
 /// card needs ~478 DIP (head + 264px QR well + URL + note +
@@ -104,18 +104,26 @@ pub const TELEPORT_PANEL_H: f64 = 496.0;
 /// anchored under the toolbar's right cluster instead of a
 /// centered sheet. These constants are the geometry contract
 /// shared with the CSS in assets/chrome.html (#dpanel and its
-/// rows) — the CSS MUST use these same numbers (78/360/10/8/
-/// 26/30/76/6/386/28); keep both places in sync.
-pub const DL_POPOVER_TOP: f64 = 78.0;
-pub const DL_POPOVER_PAD: f64 = 10.0;
-pub const DL_POPOVER_HEAD_H: f64 = 26.0;
+/// rows) — the CSS MUST use these same numbers (80/360/12/8/
+/// 32/30/78/6/386/28); keep both places in sync.
+pub const DL_POPOVER_TOP: f64 = 80.0;
+pub const DL_POPOVER_PAD: f64 = 12.0;
+pub const DL_POPOVER_HEAD_H: f64 = 32.0;
 pub const DL_POPOVER_ADD_H: f64 = 30.0;
 pub const DL_POPOVER_GAP: f64 = 8.0;
-/// One popover row's height (0.35 anatomy): vertical padding
-/// 16 + name-line 24 + gap 5 + bar 4 + gap 5 + prog-line 22
-/// = 76.
-pub const DL_ROW_H: f64 = 76.0;
-pub const DL_ROW_ERR_H: f64 = 15.0;
+/// One popover row's height: vertical padding
+/// 16 + name-line 24 + gap 6 + bar 4 + gap 6 + prog-line 22
+/// = 78.
+pub const DL_ROW_H: f64 = 78.0;
+/// One popover row's extra error line: the column gap (6)
+/// plus the line's own 15, now that the line no longer
+/// absorbs the gap with a negative margin.
+pub const DL_ROW_ERR_H: f64 = 21.0;
+/// One popover row's extra retry line (the pending
+/// auto-retry text rendered under a failed row's error
+/// line): priced like the error line it sits under —
+/// the column gap (6) plus its 15 line-height.
+pub const DL_ROW_RETRY_H: i32 = 21;
 pub const DL_ROW_GAP: f64 = 6.0;
 pub const DL_EMPTY_H: f64 = 30.0;
 pub const DL_LIST_MAX_H: f64 = 386.0;
@@ -156,12 +164,12 @@ pub fn downloads_popover_h(rows: usize, error_rows: usize) -> f64 {
 
 /// Download toast geometry (0.32.3): the "download
 /// started / blocked" pill hangs at the same anchor as the
-/// popover (top 78, right 12 — under the toolbar's right
+/// popover (top 80, right 12 — under the toolbar's right
 /// cluster). The numbers are the contract shared with the
-/// CSS in assets/chrome.html (#dl-toast): top 78, height
+/// CSS in assets/chrome.html (#dl-toast): top 80, height
 /// 34 (8px vertical padding around an 18px line), right 12;
 /// keep both places in sync.
-pub const DL_TOAST_TOP: f64 = 78.0;
+pub const DL_TOAST_TOP: f64 = 80.0;
 pub const DL_TOAST_H: f64 = 34.0;
 
 /// The chrome-rect EXTENSION in DIP beyond CHROME_H needed
@@ -173,12 +181,12 @@ pub fn downloads_toast_h() -> f64 {
 }
 
 /// Address-bar suggestions geometry (0.41.0): the dropdown
-/// card hangs under the address bar at top 82 and is at
+/// card hangs under the address bar at top 80 and is at
 /// most 330 DIP tall (8 rows + the "go" row, scrolling
 /// past that). These numbers are the contract shared with
-/// the CSS in assets/chrome.html (#suggest): top 82,
+/// the CSS in assets/chrome.html (#suggest): top 80,
 /// max-height 330; keep both places in sync.
-pub const SUGGEST_TOP: f64 = 82.0;
+pub const SUGGEST_TOP: f64 = 80.0;
 pub const SUGGEST_MAX_H: f64 = 330.0;
 
 /// The chrome-rect EXTENSION in DIP beyond CHROME_H
@@ -376,7 +384,7 @@ mod tests {
         assert_eq!(content.h, 0);
     }
 
-    /// AUDIT V26 D2: the invariant the user asked for, stated
+    /// the invariant the user asked for, stated
     /// flatly — for every window size (incl. 2048×1152 and true
     /// ultrawides) × panel state × DSF, the CONTENT rect is one
     /// pure function of (window, scale): identical open vs
@@ -448,18 +456,18 @@ mod tests {
 
     #[test]
     fn downloads_popover_h_closed_form_values() {
-        // 0 rows: card = 20+26+8+30+8+30+8+28 = 158;
-        // 78+158+10-86 = 160.
-        assert_eq!(downloads_popover_h(0, 0), 160.0);
-        // 1 row: list = 76; card = 204; 78+204+10-86 = 206.
-        assert_eq!(downloads_popover_h(1, 0), 206.0);
+        // 0 rows: card = 24+32+8+30+8+30+8+28 = 168;
+        // 80+168+10-86 = 172.
+        assert_eq!(downloads_popover_h(0, 0), 172.0);
+        // 1 row: list = 78; card = 216; 80+216+10-86 = 220.
+        assert_eq!(downloads_popover_h(1, 0), 220.0);
         // Cap: many rows pin the list at 386 and the card at
         // POPOVER_MAX_H (480), so the extension is
-        // 78+480+10-86 = 482.
-        assert_eq!(downloads_popover_h(20, 0), 482.0);
-        assert_eq!(downloads_popover_h(100, 100), 482.0);
-        // The 0.35 constants themselves are the CSS contract.
-        assert_eq!(DL_ROW_H, 76.0);
+        // 80+480+10-86 = 484.
+        assert_eq!(downloads_popover_h(20, 0), 484.0);
+        assert_eq!(downloads_popover_h(100, 100), 484.0);
+        // The constants themselves are the CSS contract.
+        assert_eq!(DL_ROW_H, 78.0);
         assert_eq!(DL_POPOVER_FOOT_H, 28.0);
     }
 
@@ -475,11 +483,11 @@ mod tests {
 
     #[test]
     fn downloads_toast_h_closed_form_value() {
-        // 78 (anchor) + 34 (pill) + 10 (shadow slack) − 86
-        // (chrome already present) = 36 DIP of extension,
+        // 80 (anchor) + 34 (pill) + 10 (shadow slack) − 86
+        // (chrome already present) = 38 DIP of extension,
         // and the constants themselves are the CSS contract.
-        assert_eq!(downloads_toast_h(), 36.0);
-        assert_eq!(DL_TOAST_TOP, 78.0);
+        assert_eq!(downloads_toast_h(), 38.0);
+        assert_eq!(DL_TOAST_TOP, 80.0);
         assert_eq!(DL_TOAST_H, 34.0);
     }
 

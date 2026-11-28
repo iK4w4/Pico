@@ -115,6 +115,7 @@ impl DlBackend for FakeBackend {
             refreshing: false,
             speed_bps: None,
             eta_secs: None,
+            foreign: false,
         });
         inner.version += 1;
         Some(id)
@@ -310,6 +311,7 @@ fn view(id: u64, status: TaskStatus) -> DlTaskView {
         refreshing: false,
         speed_bps: None,
         eta_secs: None,
+        foreign: false,
     }
 }
 
@@ -1407,4 +1409,36 @@ fn guarded_retire_retires_a_started_notice() {
     let effects = coord.retire_notice_unless_failed();
     assert_eq!(effects, vec![DlEffect::PushChrome]);
     assert!(coord.snapshot().notice.is_some_and(|n| !n.open));
+}
+
+// ---------------------------------------------------------------------------
+// forget_tab: a closed tab's capture records are pruned
+// ---------------------------------------------------------------------------
+
+#[test]
+fn forget_tab_drops_only_that_tabs_captures() {
+    let (_backend, mut coord) = coordinator();
+    coord.capture_started(42, FILE.to_string(), String::new(), None, adopted_facts());
+    coord.capture_started(43, FILE.to_string(), String::new(), None, adopted_facts());
+    assert!(coord.has_pending_capture(42));
+    assert!(coord.has_pending_capture(43));
+
+    coord.forget_tab(42);
+
+    assert!(
+        !coord.has_pending_capture(42),
+        "the forgotten tab's capture is gone"
+    );
+    assert!(
+        !coord.navigation_finished(42, FILE),
+        "no record remains to swallow the forgotten tab's finish"
+    );
+    assert!(
+        coord.has_pending_capture(43),
+        "the other tab's capture is untouched"
+    );
+    assert!(
+        coord.navigation_finished(43, FILE),
+        "the other tab's finish is still swallowed by its own record"
+    );
 }

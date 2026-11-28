@@ -14,7 +14,7 @@
 //! This is a pure display transformation — it never feeds
 //! navigation.
 //!
-//! AUDIT V28 (A5-L2), a stated trade-off: the PATH is kept
+//! a stated trade-off: the PATH is kept
 //! whole, and Pico's own server URLs carry the per-process
 //! root token in the path (`/r/<token>/…`). An earlier draft
 //! of this module's rationale implied the token was protected
@@ -35,7 +35,7 @@ pub const MAX_LOG_VALUE_CHARS: usize = 300;
 /// strings).
 /// Strip `user[:pass]@` from every URL embedded in a larger
 /// string (a raw IPC body, an error message). The schemed
-/// branch of [`redact_url`] handles a bare URL; AUDIT 0.32.1
+/// branch of [`redact_url`] handles a bare URL;
 /// (P2-6) is about the text AROUND one: for a JSON body the
 /// string before `://` is the JSON prefix, so the bare-URL
 /// branch never fires and the userinfo used to survive into
@@ -43,7 +43,7 @@ pub const MAX_LOG_VALUE_CHARS: usize = 300;
 /// that cannot appear in an authority (path/query starts,
 /// quotes, whitespace, angle brackets).
 fn strip_embedded_userinfo(text: &str) -> String {
-    // AUDIT 0.41.3 (Front C F3 / D-S1): the scan now
+    // the scan now
     // recognizes TWO authority shapes:
     // - the schemed `://` authority (the original rule),
     // - a schemeless `//` authority, when the `//`
@@ -178,16 +178,16 @@ pub fn redact_url(url: &str) -> String {
 /// as two log lines), the bidi controls U+202A–U+202E (visual
 /// spoofing of what a line says), zero-width marks
 /// U+200B–U+200F, word joiner / invisible operators
-/// U+2060–U+2064, and the BOM U+FEFF. AUDIT V28 (A5-L6) —
+/// U+2060–U+2064, and the BOM U+FEFF. —
 /// shared by this module and the app logger's sanitize.
-/// AUDIT V29 (A5-4): the set now also covers the bidi
+/// the set now also covers the bidi
 /// ISOLATES U+2066–U+2069 (the modern replacement for the
 /// covered embeddings, equally able to reorder what a log
 /// line appears to say), the Arabic letter mark U+061C, the
 /// soft hyphen U+00AD, U+180E, the deprecated format controls
 /// U+206A–U+206F, and the interlinear annotation anchors
 /// U+FFF9–U+FFFB.
-/// AUDIT 0.31 (A5-L5 + A6-F8): the set now also covers
+/// the set now also covers
 /// U+2065 (an unassigned-but-format slot in the invisible
 /// operators block, rendered as nothing by viewers) and
 /// the Unicode Tags range — the language tag U+E0001 and
@@ -254,7 +254,7 @@ mod tests_v28 {
 
     #[test]
     fn tags_range_and_u2065_are_invisible_format() {
-        // AUDIT 0.31 (A5-L5): U+2065 and the Unicode Tags
+        // U+2065 and the Unicode Tags
         // range join the set; their immediate neighbours
         // outside the ranges do not.
         assert!(is_invisible_format('\u{2065}'));

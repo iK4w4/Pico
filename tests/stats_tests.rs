@@ -127,6 +127,9 @@ fn band_totals_reconcile_with_decide_verdicts() {
                 want_lite.est_duration_ms += credit_duration_ms(&ledger, rt);
                 book.record_block(Engine::Lite, rt, None);
             }
+            // Revamp 05 (G3): a $removeparam rewrite is not a
+            // block — no counter, no credit, by design.
+            Verdict::Rewrite(_) => {}
         }
     }
 
@@ -246,6 +249,7 @@ fn shield_pruned_ipc_shape_is_exact() {
 fn stats_reset_rides_the_gated_dispatch() {
     let start = Requester {
         is_start_tab: true,
+        is_internal_tab: true,
         current_url: "pico://start".to_string(),
     };
     // Both transports reach the same decision.
@@ -275,6 +279,7 @@ fn stats_reset_rides_the_gated_dispatch() {
     // page denies before parsing.
     let other_tab = Requester {
         is_start_tab: false,
+        is_internal_tab: false,
         current_url: "pico://start".to_string(),
     };
     assert!(matches!(
@@ -287,6 +292,7 @@ fn stats_reset_rides_the_gated_dispatch() {
     ));
     let navigated = Requester {
         is_start_tab: true,
+        is_internal_tab: true,
         current_url: "https://example.com/".to_string(),
     };
     assert!(matches!(
@@ -425,8 +431,25 @@ fn snapshot_version_comes_from_the_display_version_constant() {
     // core::DISPLAY_VERSION — never from CARGO_PKG_VERSION
     // (which would print the raw Cargo string while the
     // start page and log say the display version).
-    let app = std::fs::read_to_string(format!("{}/src/app.rs", env!("CARGO_MANIFEST_DIR")))
-        .expect("read src/app.rs");
+    let app = {
+        let root = env!("CARGO_MANIFEST_DIR");
+        let mut out = String::new();
+        for rel in [
+            "src/app.rs",
+            "src/app/attach.rs",
+            "src/app/dlevents.rs",
+            "src/app/visglue.rs",
+        ] {
+            out.push_str(
+                &std::fs::read_to_string(format!("{root}/{rel}")).expect("read app module"),
+            );
+            out.push('\n');
+        }
+        // The split child modules declare moved items
+        // pub(super); the pins scan plain `fn` shapes.
+        out = out.replace("pub(super) fn ", "fn ");
+        out
+    };
     assert!(
         app.contains("version: DISPLAY_VERSION,"),
         "the snapshot's version field must be DISPLAY_VERSION"

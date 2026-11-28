@@ -8,7 +8,7 @@
 //! added the response probe so a "Video unavailable" player
 //! leaves Pico-side evidence. v22 changes the UA's FORM:
 //!
-//! **The v22 UA change (AUDIT V22-14).** v18–v21 composed the
+//! **The v22 UA change.** v18–v21 composed the
 //! Edge-token form (`… Chrome/{v} Safari/537.36 Edg/{v}`). The
 //! user's pico.log proved anonymous YouTube playback is refused
 //! server-side on his egress (403 `server-refusal` on main
@@ -75,7 +75,7 @@ fn sanitize_version(raw: &str) -> Option<String> {
 /// deliberately contains **no Pico/app token and no `Edg/`
 /// token** — a UA that names a niche wrapper, or an Edge token
 /// coming from a non-Edge host, is exactly what sign-in
-/// fingerprinting looks for (AUDIT V22-14).
+/// fingerprinting looks for.
 pub fn compose_user_agent(runtime_version: Option<&str>) -> String {
     let version = runtime_version
         .and_then(sanitize_version)
@@ -88,7 +88,7 @@ pub fn compose_user_agent(runtime_version: Option<&str>) -> String {
 }
 
 /// The additional browser arguments Pico passes to WebView2,
-/// pinned in source (AUDIT V18-2). Before v18 this string was
+/// pinned in source. Before v18 this string was
 /// whatever wry 0.53.5 substituted when the app set none; the
 /// pinned value is byte-identical to that substituted default —
 /// pinning changes *visibility*, not behavior — and
@@ -129,7 +129,7 @@ pub fn args_are_media_safe(args: &str) -> bool {
     })
 }
 
-/// The profile-persistence witness (v22, AUDIT V22-16): does the
+/// The profile-persistence witness (v22): does the
 /// pinned WebView2 profile folder already hold a cookies
 /// database? Existence ONLY — the file's contents are never
 /// read, parsed, or logged. WebView2 keeps cookies at
@@ -166,7 +166,7 @@ pub struct MediaProbeTarget {
 /// URLs carry tokens there — and the probe logs hosts and
 /// statuses only, never the URI).
 ///
-/// AUDIT 0.41.3 (Front D D-2): through 0.41.2 this
+/// through 0.41.2 this
 /// function hand-rolled its own path matcher, and the
 /// two had drifted apart — the probe's was case-SENSITIVE,
 /// never percent-decoded, and knew no extensions, so a
@@ -264,7 +264,7 @@ impl MediaProbeBudget {
         }
     }
 
-    /// Forget a closed tab's budget (AUDIT 0.32.1, P3-5):
+    /// Forget a closed tab's budget
     /// through 0.32 nothing ever removed an entry, so the map
     /// grew by one per tab ever opened, for the whole
     /// session — and a recycled tab id inherited a stranger's

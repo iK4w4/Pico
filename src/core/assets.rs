@@ -23,6 +23,17 @@ pub const HISTORY_TEMPLATE: &str = include_str!("../../assets/history.html");
 /// ONE implementation spliced into BOTH the chrome document
 /// and the downloads page — never duplicated in a template.
 pub const DLROWS: &str = include_str!("../../assets/dlrows.js");
+/// The page runtime shared by the three internal pages
+/// (assets/pageruntime.js): the IPC post helper, the theme
+/// entry point, the byte/duration formatters and the favicon
+/// attach helper — ONE implementation spliced into the start,
+/// downloads and history documents at assembly, the JS twin
+/// of [`SHARED_CSS`]. (The chrome document does not load it:
+/// the chrome has its own command senders. DlRows likewise
+/// keeps its own guarded formatter copies, because DlRows is
+/// spliced into the chrome too, where this runtime never
+/// loads.)
+pub const PAGERUNTIME: &str = include_str!("../../assets/pageruntime.js");
 /// The design system shared by both pages (assets/style.css).
 pub const SHARED_CSS: &str = include_str!("../../assets/style.css");
 
@@ -45,6 +56,17 @@ pub const INIT_TOKEN: &str = "__PICO_INIT_JSON__";
 /// single inline `<script>`) where the shared DlRows renderer
 /// is spliced by the assemble functions.
 pub const DLROWS_TOKEN: &str = "/*__DLROWS__*/";
+/// Token in the start, downloads and history templates
+/// (inside their single inline `<script>`) where the shared
+/// page runtime ([`PAGERUNTIME`]) is spliced by the assemble
+/// functions.
+pub const PAGERUNTIME_TOKEN: &str = "/*__SHARED_JS__*/";
+/// Token in all four templates where the assemble functions
+/// substitute the display version (REMASTER 03-F6: the version
+/// is single-sourced from `core::DISPLAY_VERSION`; a template
+/// never carries the literal, so a bump cannot leave a stale
+/// version painted on any page).
+pub const VERSION_TOKEN: &str = "__PICO_VERSION__";
 
 /// Control ids the chrome page must contain for the shell to be
 /// operable. The asset tests assert every one survives assembly.
@@ -85,7 +107,7 @@ pub const REQUIRED_CHROME_IDS: &[&str] = &[
     "teleport",
     "tpanel",
     "tp-backdrop",
-    // Teleport panel internals (AUDIT V28 A1-I2: the asset census
+    // Teleport panel internals (the asset census
     // now covers the whole panel, not just its shell).
     "tp-close",
     "tp-url",
@@ -159,7 +181,7 @@ pub const REQUIRED_HISTORY_IDS: &[&str] = &[
 
 /// The full shared stylesheet as served: the hand-written
 /// design system plus the GENERATED theme token blocks
-/// (core::themes — sixteen palettes × two modes, AUDIT V27-A + 0.31).
+/// (core::themes — sixteen palettes × two modes).
 /// Computed once; both pages inject exactly these bytes.
 pub fn shared_css_full() -> &'static str {
     static FULL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -175,6 +197,7 @@ pub fn assemble_chrome_html() -> String {
     CHROME_TEMPLATE
         .replacen(CSS_TOKEN, shared_css_full(), 1)
         .replacen(DLROWS_TOKEN, DLROWS, 1)
+        .replace(VERSION_TOKEN, super::DISPLAY_VERSION)
 }
 
 /// Build the start-page document: template + shared CSS +
@@ -186,7 +209,9 @@ pub fn assemble_start_html(init_json: &str) -> String {
     let safe_json = init_json.replace("</", "<\\/");
     START_TEMPLATE
         .replacen(CSS_TOKEN, shared_css_full(), 1)
+        .replacen(PAGERUNTIME_TOKEN, PAGERUNTIME, 1)
         .replacen(INIT_TOKEN, &safe_json, 1)
+        .replace(VERSION_TOKEN, super::DISPLAY_VERSION)
 }
 
 /// Build the downloads-page document (0.33): template +
@@ -198,7 +223,9 @@ pub fn assemble_downloads_html(init_json: &str) -> String {
     DOWNLOADS_TEMPLATE
         .replacen(CSS_TOKEN, shared_css_full(), 1)
         .replacen(DLROWS_TOKEN, DLROWS, 1)
+        .replacen(PAGERUNTIME_TOKEN, PAGERUNTIME, 1)
         .replacen(INIT_TOKEN, &safe_json, 1)
+        .replace(VERSION_TOKEN, super::DISPLAY_VERSION)
 }
 
 /// Build the history-page document (0.41.0): template +
@@ -210,7 +237,9 @@ pub fn assemble_history_html(init_json: &str) -> String {
     let safe_json = init_json.replace("</", "<\\/");
     HISTORY_TEMPLATE
         .replacen(CSS_TOKEN, shared_css_full(), 1)
+        .replacen(PAGERUNTIME_TOKEN, PAGERUNTIME, 1)
         .replacen(INIT_TOKEN, &safe_json, 1)
+        .replace(VERSION_TOKEN, super::DISPLAY_VERSION)
 }
 
 /// Extract the bodies of inline `<script>` elements (those
@@ -289,6 +318,14 @@ mod tests {
         let html = assemble_start_html("{\"theme\":\"light\",\"x\":\"</script>\"}");
         assert!(html.len() > 5_000, "start html too small: {}", html.len());
         assert!(!html.contains(CSS_TOKEN), "CSS token survived assembly");
+        assert!(
+            !html.contains(PAGERUNTIME_TOKEN),
+            "page-runtime token survived assembly"
+        );
+        assert!(
+            html.contains("window.__picoTheme"),
+            "start is missing the spliced shared page runtime"
+        );
         assert!(!html.contains(INIT_TOKEN), "init token survived assembly");
         assert!(html.contains("--bg:"), "shared CSS variables missing");
         assert!(
@@ -316,6 +353,14 @@ mod tests {
         assert!(
             !html.contains(DLROWS_TOKEN),
             "DlRows token survived downloads assembly"
+        );
+        assert!(
+            !html.contains(PAGERUNTIME_TOKEN),
+            "page-runtime token survived downloads assembly"
+        );
+        assert!(
+            html.contains("window.__picoTheme"),
+            "downloads is missing the spliced shared page runtime"
         );
         assert!(
             html.contains("renderTaskList"),
@@ -351,6 +396,14 @@ mod tests {
         let html = assemble_history_html("{\"theme\":\"dark\",\"x\":\"</script>\"}");
         assert!(html.len() > 1_000, "history html too small: {}", html.len());
         assert!(!html.contains(CSS_TOKEN), "CSS token survived assembly");
+        assert!(
+            !html.contains(PAGERUNTIME_TOKEN),
+            "page-runtime token survived history assembly"
+        );
+        assert!(
+            html.contains("window.__picoTheme"),
+            "history is missing the spliced shared page runtime"
+        );
         assert!(!html.contains(INIT_TOKEN), "init token survived assembly");
         assert!(html.contains("--bg:"), "shared CSS variables missing");
         assert!(

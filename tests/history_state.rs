@@ -732,8 +732,18 @@ fn corrupt_state_recovers_to_defaults() {
         LoadOutcome::Corrupt(why) => assert!(why.contains("invalid JSON")),
         other => panic!("expected Corrupt, got {other:?}"),
     }
-    // The file is left untouched (a human can inspect/repair it).
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), "{not json at all");
+    // Revamp 09 (G3), parity with nav.json (0.41.1 F2):
+    // the corrupt file is quarantined to
+    // `state.json.corrupt` at load — preserved verbatim
+    // for inspection/repair, and no same-startup save
+    // can overwrite the only copy. (Through the revamp
+    // this test pinned "left untouched", which was the
+    // bug: the first save destroyed the evidence.)
+    assert!(!path.exists(), "the corrupt main moved aside at load");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("state.json.corrupt")).unwrap(),
+        "{not json at all"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

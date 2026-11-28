@@ -22,13 +22,21 @@
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_BYTES: u64 = 1024 * 1024;
 
 struct LogState {
     file: Option<std::fs::File>,
     written: u64,
+    /// Perf (Lane D, F8): the on-disk length reconciliation
+    /// below used to stat the file on EVERY line. It now
+    /// runs at most once per second and at least every 64
+    /// lines, whichever comes first; between reconciles the
+    /// process's own `written` accounting rules, so the
+    /// 1 MiB cap is approximate within that window (it was
+    /// already documented as approximate across processes).
+    lines_since_reconcile: u32,
+    last_reconcile: std::time::Instant,
 }
 
 static LOG: Mutex<Option<LogState>> = Mutex::new(None);
@@ -76,19 +84,18 @@ pub fn init() {
         *guard = Some(LogState {
             file: open_log_file(),
             written: existing_len,
+            lines_since_reconcile: 0,
+            last_reconcile: std::time::Instant::now(),
         });
     }
 }
 
-fn now_ms() -> u128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0)
-}
+// Wall-clock unix milliseconds for the line prefix: the
+// shared core helper (`pico_core::core::now_ms`), cast to
+// the u128 this module's original helper returned.
 
-/// Make a message safe to store in a plain-text log a human may
-/// later open in a terminal: strip every control character
+// Make a message safe to store in a plain-text log a human may
+// later open in a terminal: strip every control character
 /// (ANSI escapes, CR/LF smuggling, NULs — log lines carry
 /// attacker-shaped strings like page titles) and cap the line
 /// length so a hostile value cannot bloat the file one line at
@@ -96,7 +103,18 @@ fn now_ms() -> u128 {
 fn sanitize(msg: &str) -> String {
     const MAX_CHARS: usize = 4096;
     let mut out = String::with_capacity(msg.len().min(MAX_CHARS));
-    for c in msg.chars().take(MAX_CHARS) {
+    // Perf (Lane D, F8): single pass with an inline counter —
+    // the old shape scanned the message a second time with
+    // `chars().count()` just to decide on the truncation
+    // marker. The verdict is identical: the first MAX_CHARS
+    // chars are kept (cleaned), and the marker is appended
+    // iff the message held more than MAX_CHARS chars.
+    let mut count = 0usize;
+    for c in msg.chars() {
+        count += 1;
+        if count > MAX_CHARS {
+            continue;
+        }
         // Cc controls are not the whole
         // story — U+2028/U+2029 and the bidi/zero-width format
         // characters pass is_control() and forge log lines
@@ -108,7 +126,7 @@ fn sanitize(msg: &str) -> String {
             out.push(c);
         }
     }
-    if msg.chars().count() > MAX_CHARS {
+    if count > MAX_CHARS {
         out.push_str("\u{2026}[truncated]");
     }
     out
@@ -120,6 +138,27 @@ pub fn write_line(msg: &str) {
             // Mid-session rotation: if this session has pushed
             // the file past the cap, start over with a fresh
             // file (handle dropped first — see module doc).
+            // REMASTER 04-F8: `written` is this process's own
+            // accounting, but the file is shared — a second
+            // process appends to the same file, so at
+            // rotation-check time the counter is reconciled
+            // with the actual on-disk length (the larger of
+            // the two), and two processes together respect
+            // the cap approximately instead of each enforcing
+            // it against a different total.
+            // Perf (Lane D, F8): the reconcile stat now runs
+            // at most once per second (and at least every 64
+            // lines), not once per line.
+            state.lines_since_reconcile += 1;
+            if state.lines_since_reconcile >= 64
+                || state.last_reconcile.elapsed() >= std::time::Duration::from_secs(1)
+            {
+                state.lines_since_reconcile = 0;
+                state.last_reconcile = std::time::Instant::now();
+                if let Ok(meta) = std::fs::metadata(log_path()) {
+                    state.written = state.written.max(meta.len());
+                }
+            }
             if state.written > MAX_BYTES {
                 state.file = None;
                 // Only a confirmed removal
@@ -144,7 +183,11 @@ pub fn write_line(msg: &str) {
                 state.file = open_log_file();
             }
             if let Some(file) = state.file.as_mut() {
-                let line = format!("[{}] {}\n", now_ms(), sanitize(msg));
+                let line = format!(
+                    "[{}] {}\n",
+                    u128::from(pico_core::core::now_ms()),
+                    sanitize(msg)
+                );
                 state.written += line.len() as u64;
                 let _ = file.write_all(line.as_bytes());
                 let _ = file.flush();

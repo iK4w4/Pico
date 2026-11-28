@@ -58,6 +58,29 @@ pub const MAX_ACTIVE_TASKS: usize = 3;
 /// exceeds this (256 KiB) — below it, splitting costs more
 /// (a new connection, a new range request) than it saves.
 pub const STEAL_MIN_REMAINING: u64 = 256 * 1024;
+/// Smallest slice a fresh multi-connection plan will cut
+/// (revamp 04, R4): below this, extra range requests cost
+/// more (a handshake each, today) than the parallelism can
+/// ever repay. The value is the reference
+/// `kMinSliceSizeParallelDownload` (parallel_download_utils.cc),
+/// adopted as-is under its BSD-style license.
+pub const MIN_SEGMENT_SIZE: u64 = 1_365_333;
+/// A segment is stolen from only when its owner would need
+/// longer than this to finish it unaided at its measured
+/// rate (revamp 04, R6 — the time-to-finish steal rule,
+/// reimplemented from the behavior description; the
+/// reference engine is GPL and no code was taken).
+pub const STEAL_MIN_TIME_MS: u64 = 3_000;
+/// Ceiling on a server-supplied `Retry-After` the retry
+/// ladder will honor (revamp 04, R5): the server's word
+/// floors the delay, but a hostile or broken server must
+/// not be able to park a task for a year.
+pub const RETRY_AFTER_CAP_MS: u64 = 300_000;
+/// Window the per-segment straggler watchdog judges over
+/// (revamp 04, R7): a segment whose rate over a full window
+/// is under a quarter of its fair share of the task's rate
+/// is restarted from its honest byte count.
+pub const STRAGGLER_WINDOW_MS: u64 = 20_000;
 /// On-disk version of a persisted task file.
 pub const TASK_FILE_VERSION: u32 = 1;
 /// Most automatic retries a failed task gets (0.33).
@@ -175,7 +198,7 @@ pub struct CookiePair {
     /// Absolute expiry (unix ms) when the cookie has one;
     /// `None` for session cookies. Serde-defaulted so task
     /// files written before 0.32.1 (which have no such field)
-    /// still load. AUDIT 0.32.1 (P2-4): through 0.32 the
+    /// still load. through 0.32 the
     /// capture never read the expiry, so a cookie the browser
     /// later expired stayed valid in the task file forever.
     #[serde(default)]
@@ -196,7 +219,7 @@ fn unix_now_ms() -> u64 {
 /// Automation DATE: days since 1899-12-30, fractional) to
 /// unix milliseconds. Session cookies read as ≤ 0 (and a NaN
 /// is meaningless): both become `None` — a session cookie —
-/// rather than a 19th-century expiry. AUDIT 0.32.1 (P2-4).
+/// rather than a 19th-century expiry..
 pub fn cookie_expiry_unix_ms(webview_date: f64) -> Option<u64> {
     if !webview_date.is_finite() || webview_date <= 0.0 {
         return None;
@@ -233,15 +256,38 @@ pub struct TaskState {
     /// so task files written before 0.33 still load.
     #[serde(default)]
     pub referer: Option<String>,
-    /// Expected SHA-256 of the finished file (0.33), 64
-    /// lowercase hex chars when present — the manager
-    /// verifies the completed file against it.
+    /// SHA-256 of the finished file (0.33), 64 lowercase
+    /// hex chars when present. When a value is already on
+    /// the record BEFORE completion it is an EXPECTED
+    /// digest: the manager verifies the finished bytes
+    /// against it at finalize and fails the task on a
+    /// mismatch (revamp 04, R6/G6). On a completed record
+    /// the field instead holds the digest the manager
+    /// computed over the finished file for display. (Before
+    /// the revamp nothing ever set an expected digest and
+    /// nothing compared — the field only ever carried the
+    /// computed value, despite this comment's old claim.)
     #[serde(default)]
     pub sha256: Option<String>,
     /// How many automatic retries this task has already
     /// spent (0.33); clamped to [`AUTO_RETRY_MAX`].
     #[serde(default)]
     pub auto_retries: u32,
+    /// Wall-clock unix ms at which a pending automatic
+    /// retry becomes due (0 = no retry pending). Persisted
+    /// so a pending retry survives a restart: on load the
+    /// manager re-arms the timer from this deadline (a past
+    /// deadline retries promptly) instead of silently
+    /// abandoning the retry. Serde-defaulted so task files
+    /// written before this field existed still load.
+    #[serde(default)]
+    pub retry_not_before: u64,
+    /// The pending automatic retry is a from-zero restart,
+    /// not a resume. Persisted alongside
+    /// `retry_not_before`; meaningless (and ignored) when
+    /// no retry is pending.
+    #[serde(default)]
+    pub retry_restart: bool,
     /// The plain-language hint for the task's failure
     /// (0.33), from [`failure_hint`]; rendered under the
     /// error line on the downloads page.
@@ -274,11 +320,11 @@ impl TaskState {
         if !is_downloadable_url(&self.url) {
             return None;
         }
-        // AUDIT 0.32.1 (P2-4): embedded credentials never
+        // embedded credentials never
         // persist — the transport strips userinfo for the
         // connect anyway, so the stored URL drops it too.
         self.url = strip_url_userinfo(&self.url);
-        // AUDIT 0.32.1 (P1-5): an empty validator is NO
+        // an empty validator is NO
         // validator. Left as Some(""), it could never equal a
         // real probe value, yet vs a probe None it silently
         // fell through to total-only resume.
@@ -294,7 +340,7 @@ impl TaskState {
         match self.total {
             Some(total) => {
                 if !segment_map_is_honest(&self.segments, total) {
-                    self.segments = plan_segments(total, self.connections);
+                    self.segments = plan_segments_capped(total, self.connections);
                 }
             }
             None => {
@@ -312,7 +358,7 @@ impl TaskState {
                 }
             }
         }
-        // AUDIT 0.34.2 (G3): a Complete record's total is
+        // a Complete record's total is
         // the finished file's size — live completion forces
         // it (`finalize_complete` in downloads.rs), but a
         // legacy record can carry `total: null`, which the
@@ -322,7 +368,7 @@ impl TaskState {
         if matches!(self.status, TaskStatus::Complete) && self.total.is_none() {
             self.total = Some(self.downloaded());
         }
-        // AUDIT 0.34.2 (G5): `added_ms` is a wall-clock unix
+        // `added_ms` is a wall-clock unix
         // stamp; a crafted record can carry a value outside
         // the JS Date range, which the downloads page renders
         // as the literal text "Invalid Date". Anything past
@@ -335,7 +381,7 @@ impl TaskState {
         if let Some(error) = &self.error {
             self.error = Some(error.chars().take(MAX_ERROR_CHARS).collect());
         }
-        // AUDIT 0.33: the 0.33 fields get the same untrusted-
+        // the 0.33 fields get the same untrusted-
         // input treatment. A referer is a URL the transport
         // will send: userinfo never persists (same rule as
         // the task URL), http/https only, capped at 2048
@@ -359,6 +405,14 @@ impl TaskState {
             }
         });
         self.auto_retries = self.auto_retries.min(AUTO_RETRY_MAX);
+        // A retry deadline only means anything on a Failed
+        // record: any other status carrying one is a stale
+        // leftover, and reviving it would resurrect a retry
+        // the task's owner already cancelled or completed.
+        if !matches!(self.status, TaskStatus::Failed) {
+            self.retry_not_before = 0;
+            self.retry_restart = false;
+        }
         if let Some(hint) = &self.error_hint {
             self.error_hint = Some(hint.chars().take(200).collect());
         }
@@ -388,7 +442,7 @@ fn segment_map_is_honest(segments: &[Segment], total: u64) -> bool {
 /// normalized (lowercase, no leading dot), name and value
 /// are capped at [`MAX_COOKIE_PART_BYTES`]. A cookie whose
 /// name is empty after stripping carried nothing — dropped.
-/// AUDIT 0.32.1 (P1-19): a `;` in the value (or a `;` / `=`
+/// a `;` in the value (or a `;` / `=`
 /// in the name) is ALSO dropped — `cookie_header` joins
 /// pairs as `name=value` with `"; "`, so those characters
 /// would mint extra, attacker-shaped pairs inside a header
@@ -416,8 +470,7 @@ fn sanitize_cookie(mut c: CookiePair) -> Option<CookiePair> {
 
 /// Clean a whole captured cookie list (the sanitizer above,
 /// plus the per-task count cap). The manager runs every
-/// capture through this at add time (AUDIT 0.32.1, P1-19:
-/// through 0.32 only the disk-load path sanitized, so the
+/// capture through this at add time (through 0.32 only the disk-load path sanitized, so the
 /// live path stored cookies verbatim).
 pub fn sanitize_cookies(cookies: Vec<CookiePair>) -> Vec<CookiePair> {
     cookies
@@ -482,9 +535,24 @@ pub fn plan_segments(total: u64, connections: u32) -> Vec<Segment> {
     out
 }
 
+/// The plan a REAL download starts from (revamp 04, R4):
+/// [`plan_segments`] with the connection count first capped
+/// so no slice comes out under [`MIN_SEGMENT_SIZE`] — a
+/// small file is fetched in one stream, not shredded into a
+/// range request per connection. `plan_segments` itself
+/// stays the unopinionated splitter the planner tests pin;
+/// every production plan site (fresh plan, missing-`.part`
+/// replan, corrupt-map rebuild) goes through here.
+pub fn plan_segments_capped(total: u64, connections: u32) -> Vec<Segment> {
+    let by_size = total / MIN_SEGMENT_SIZE;
+    let effective =
+        u64::from(connections.clamp(MIN_CONNECTIONS, MAX_CONNECTIONS)).min(by_size.max(1));
+    plan_segments(total, u32::try_from(effective).unwrap_or(MAX_CONNECTIONS))
+}
+
 /// What [`Planner::claim`] hands a worker. Segments are
 /// addressed by their START offset everywhere in the planner
-/// (AUDIT 0.32.1, P1-10/P4-A8): a start can never be moved by
+/// a start can never be moved by
 /// a split, a steal or a replan, while a vector index could
 /// silently come to name a different byte range when the
 /// list was rebuilt mid-flight.
@@ -499,6 +567,11 @@ pub enum Claim {
     Steal { from: u64, start: u64 },
 }
 
+/// One segment's rate samples as [`Planner::replan_pending`]
+/// carries them across a re-split: the segment's start plus
+/// its oldest-in-window and newest `(ms, done)` samples.
+type RateSnapshot = (u64, Option<(u64, u64)>, Option<(u64, u64)>);
+
 /// The segment list plus who is working on what. The planner
 /// is the single writer of a running task's progress: workers
 /// report through it, and [`Planner::sync_into`] is how a
@@ -506,7 +579,7 @@ pub enum Claim {
 ///
 /// INVARIANT: `segments` is always sorted by `start` (the
 /// persisted map's honesty check demands exactly that, and
-/// AUDIT 0.32.1 P4-A2 found steal/replan breaking it, which
+/// found steal/replan breaking it, which
 /// made the loader discard ALL progress on the next launch).
 /// Every mutation below — steal insertion, replan merge —
 /// preserves the sort.
@@ -514,20 +587,33 @@ pub enum Claim {
 pub struct Planner {
     segments: Vec<Segment>,
     assigned: Vec<bool>,
+    /// Per-segment progress samples for the time-aware
+    /// steal rule (revamp 04, R6): `(ms, done)` pairs,
+    /// oldest-in-window and newest, fed by
+    /// [`Planner::progress_at`]. Parallel to `segments`;
+    /// `None` until a timed progress report lands. Plain
+    /// [`Planner::progress`] never touches them, so a
+    /// planner fed only untimed reports keeps the legacy
+    /// byte-only steal rule.
+    rate_first: Vec<Option<(u64, u64)>>,
+    rate_last: Vec<Option<(u64, u64)>>,
     /// Unknown-total mode: the single segment is the
     /// open-ended marker, claimable exactly once (its
     /// `is_finished` is vacuous — length 0 — so without this
-    /// flag no worker would ever fetch the stream; AUDIT
-    /// 0.32.1, P4-A1).
+    /// flag no worker would ever fetch the stream).
     open_ended: bool,
 }
 
 impl Planner {
     pub fn new(segments: Vec<Segment>) -> Planner {
         let assigned = vec![false; segments.len()];
+        let rate_first = vec![None; segments.len()];
+        let rate_last = vec![None; segments.len()];
         Planner {
             segments,
             assigned,
+            rate_first,
+            rate_last,
             open_ended: false,
         }
     }
@@ -536,9 +622,13 @@ impl Planner {
     /// its open-ended marker segment is claimable.
     pub fn new_open_ended(segments: Vec<Segment>) -> Planner {
         let assigned = vec![false; segments.len()];
+        let rate_first = vec![None; segments.len()];
+        let rate_last = vec![None; segments.len()];
         Planner {
             segments,
             assigned,
+            rate_first,
+            rate_last,
             open_ended: true,
         }
     }
@@ -580,12 +670,36 @@ impl Planner {
                 return Some(Claim::Fresh(s.start));
             }
         }
+        // Victim choice (revamp 04, R6): when any candidate
+        // carries a measured rate, the victim is the one
+        // whose estimated TIME-TO-FINISH is longest, and
+        // the steal happens only when that time clears
+        // STEAL_MIN_TIME_MS — splitting a segment its owner
+        // would finish in two seconds buys a handshake, not
+        // time. With no measurements at all (a planner fed
+        // only untimed progress), the legacy rule stands:
+        // largest remainder wins. Both rules keep the
+        // STEAL_MIN_REMAINING byte floor.
         let mut best: Option<usize> = None;
         let mut best_remaining = 0u64;
+        let mut best_ttf_secs: Option<f64> = None;
+        let mut any_measured = false;
         for (i, s) in self.segments.iter().enumerate() {
             if self.assigned.get(i).copied().unwrap_or(false) && !s.is_finished() {
                 let remaining = s.remaining();
-                if remaining > best_remaining {
+                if let Some(rate) = self.segment_rate(i) {
+                    any_measured = true;
+                    let ttf = if rate > 0.0 {
+                        remaining as f64 / rate
+                    } else {
+                        f64::INFINITY
+                    };
+                    if best_ttf_secs.map(|b| ttf > b).unwrap_or(true) {
+                        best = Some(i);
+                        best_remaining = remaining;
+                        best_ttf_secs = Some(ttf);
+                    }
+                } else if !any_measured && remaining > best_remaining {
                     best = Some(i);
                     best_remaining = remaining;
                 }
@@ -594,6 +708,11 @@ impl Planner {
         let from = best?;
         if best_remaining <= STEAL_MIN_REMAINING {
             return None;
+        }
+        if let Some(ttf) = best_ttf_secs {
+            if ttf * 1000.0 <= STEAL_MIN_TIME_MS as f64 {
+                return None;
+            }
         }
         let original = self.segments.get(from).copied()?;
         let split = original.position().saturating_add(original.remaining() / 2);
@@ -613,6 +732,8 @@ impl Planner {
             },
         );
         self.assigned.insert(from + 1, true);
+        self.rate_first.insert(from + 1, None);
+        self.rate_last.insert(from + 1, None);
         Some(Claim::Steal {
             from: original.start,
             start: split,
@@ -646,6 +767,54 @@ impl Planner {
         }
     }
 
+    /// [`Planner::progress`] with a clock (revamp 04, R6):
+    /// the same monotonic, clamped recording, plus a rate
+    /// sample for the time-aware steal rule. Samples keep
+    /// the oldest point inside the trailing
+    /// [`SPEED_WINDOW_MS`] window and the newest point, the
+    /// same two-point shape [`SpeedMeter`] rates over.
+    pub fn progress_at(&mut self, start: u64, done: u64, now_ms: u64) {
+        self.progress(start, done);
+        let Some(i) = self.index_of(start) else {
+            return;
+        };
+        let Some(seg) = self.segments.get(i).copied() else {
+            return;
+        };
+        let done = seg.done;
+        if let (Some(first_slot), Some(last_slot)) =
+            (self.rate_first.get_mut(i), self.rate_last.get_mut(i))
+        {
+            match (*first_slot, *last_slot) {
+                (None, _) => {
+                    *first_slot = Some((now_ms, done));
+                    *last_slot = Some((now_ms, done));
+                }
+                (Some(first), Some(last)) if now_ms >= last.0 => {
+                    if now_ms.saturating_sub(first.0) > SPEED_WINDOW_MS {
+                        *first_slot = Some(last);
+                    }
+                    *last_slot = Some((now_ms, done));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The measured byte rate of the segment at index `i`
+    /// from its timed samples: `None` until two samples at
+    /// least [`SPEED_MIN_DT_MS`] apart exist. A flat pair
+    /// (no bytes across a real span) honestly reports 0.
+    fn segment_rate(&self, i: usize) -> Option<f64> {
+        let first = self.rate_first.get(i).copied()??;
+        let last = self.rate_last.get(i).copied()??;
+        let dt = last.0.saturating_sub(first.0);
+        if dt < SPEED_MIN_DT_MS {
+            return None;
+        }
+        Some(last.1.saturating_sub(first.1) as f64 / (dt as f64 / 1000.0))
+    }
+
     pub fn segment(&self, start: u64) -> Option<Segment> {
         self.index_of(start)
             .and_then(|i| self.segments.get(i).copied())
@@ -669,8 +838,7 @@ impl Planner {
     /// `k = connections - started` and `started` counts only
     /// the kept segments that still NEED a connection
     /// (in-flight or partially downloaded — a finished
-    /// segment is inert and must not eat the budget; AUDIT
-    /// 0.32.1, P4-A7), at least 1 when merged bytes exist and
+    /// segment is inert and must not eat the budget), at least 1 when merged bytes exist and
     /// at most the merged byte count. In-flight, finished and
     /// partial segments are never touched, and the rebuilt
     /// list stays sorted by start (P4-A2). Open-ended
@@ -756,14 +924,49 @@ impl Planner {
         // kept partial segment can sit between two removed
         // ranges, so appending the fresh pieces after the
         // kept ones would leave the map unsorted (P4-A2).
+        // Kept segments carry their rate samples with them
+        // (matched by start — starts are never reused);
+        // fresh segments start unmeasured.
         let mut all: Vec<(Segment, bool)> = kept_segments
             .into_iter()
             .zip(kept_assigned)
             .chain(fresh.into_iter().map(|s| (s, false)))
             .collect();
         all.sort_by_key(|(s, _)| s.start);
+        let old_rates: Vec<RateSnapshot> = self
+            .segments
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                (
+                    s.start,
+                    self.rate_first.get(i).copied().unwrap_or(None),
+                    self.rate_last.get(i).copied().unwrap_or(None),
+                )
+            })
+            .collect();
         self.segments = all.iter().map(|(s, _)| *s).collect();
         self.assigned = all.iter().map(|(_, a)| *a).collect();
+        self.rate_first = self
+            .segments
+            .iter()
+            .map(|s| {
+                old_rates
+                    .iter()
+                    .find(|(start, _, _)| *start == s.start)
+                    .and_then(|(_, f, _)| *f)
+            })
+            .collect();
+        self.rate_last = self
+            .segments
+            .iter()
+            .map(|s| {
+                old_rates
+                    .iter()
+                    .find(|(start, _, _)| *start == s.start)
+                    .and_then(|(_, _, l)| *l)
+            })
+            .collect();
     }
 
     /// Write the planner's segment map back into a task (the
@@ -806,7 +1009,7 @@ const RESERVED_STEMS: [&str; 24] = [
 
 /// Truncate to at most `max_chars` characters AND at most
 /// `max_units` UTF-16 code units, on a char boundary.
-/// AUDIT 0.32.1 (P1-17): the name cap used to count chars
+/// the name cap used to count chars
 /// only — 200 astral chars are 400 UTF-16 units, over
 /// NTFS's 255-unit component limit.
 fn truncate_to(s: &str, max_chars: usize, max_units: usize) -> String {
@@ -835,7 +1038,7 @@ fn within_name_cap(s: &str) -> bool {
 /// and cap the result at 200 chars preserving the extension.
 /// An empty result becomes `"download"`.
 /// Unicode format characters (category Cf) stripped from
-/// file names (AUDIT 0.40.1): the bidi controls can render a
+/// file names: the bidi controls can render a
 /// name's extension reversed in Explorer and other UIs
 /// (`invoice\u{202e}fdp.exe` is the classic spoof), and the
 /// zero-width marks / BOM / soft hyphen serve no legitimate
@@ -872,7 +1075,7 @@ pub fn sanitize_file_name(raw: &str) -> String {
     }
     // Reserved device names: the stem before the FIRST dot,
     // case-insensitive, with or without an extension.
-    // AUDIT 0.32.1 (P1-17): Win32 trims trailing spaces and
+    // Win32 trims trailing spaces and
     // dots from a component before resolving it, so
     // "CON .txt" IS the CON device — the comparison stem
     // gets the same trim, or the check is bypassed by one
@@ -1057,13 +1260,13 @@ pub fn file_name_from_disposition(header: &str) -> Option<String> {
 /// If `exists(name)`, try `base (1).ext`, `base (2).ext`, …
 /// returning the first free name. The counter runs to
 /// 99_999 before giving up (and returns the last tried name
-/// then): AUDIT 0.32.1 (P1-23) — the old 999 cap returned a
+/// then): the old 999 cap returned a
 /// name that EXISTED in exactly the exhausted case, and the
 /// caller's rename on Windows replaces, silently breaking
 /// the never-overwrite promise. Candidates are also fitted
 /// to the name cap (P1-17): the suffix never pushes a
 /// capped name past it.
-/// AUDIT 0.41.1 (Front D D-6): is a candidate file name
+/// is a candidate file name
 /// taken ON DISK — the file itself or its `.part` — in
 /// the current downloads folder OR the legacy one?
 /// Through 0.41.0 the name-claiming dedupe closures only
@@ -1147,8 +1350,7 @@ pub fn is_downloadable_url(url: &str) -> bool {
 
 /// The verdict of [`triage_download_uri`]: accept the URL
 /// for download, or reject it with a PLAIN reason that
-/// renders verbatim in the panel's error line (AUDIT
-/// 0.32.2, Fix 1).
+/// renders verbatim in the panel's error line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DownloadTriage {
     Accept,
@@ -1156,7 +1358,7 @@ pub enum DownloadTriage {
 }
 
 /// Triage one download URI the content view tried to hand
-/// Pico (AUDIT 0.32.2, Fix 1): through 0.32.1 a refusal at
+/// Pico: through 0.32.1 a refusal at
 /// this boundary logged one line and showed the user
 /// NOTHING — the click simply vanished. Acceptance is
 /// exactly [`is_downloadable_url`]; every rejection carries
@@ -1203,8 +1405,7 @@ pub enum UnwindOrigin {
 }
 
 /// What the shell should do with a tab whose main-frame
-/// navigation was just captured as a download (AUDIT
-/// 0.32.3, Fix 1; extended AUDIT 0.32.4).
+/// navigation was just captured as a download.
 ///
 /// The 0.32.4 extension: a tab the site opened only to
 /// carry this download (an adopted new-window/popup tab
@@ -1240,8 +1441,8 @@ pub enum UnwindAction {
     CloseTab,
 }
 
-/// Decide the unwind for one download capture (AUDIT
-/// 0.32.3, Fix 1; extended AUDIT 0.32.4). The mechanism
+/// Decide the unwind for one download capture.
+/// The mechanism
 /// this answers: a main-frame navigation to a file URL is
 /// adopted by the tab's URL state at load start (the
 /// address bar shows the file URL, the tab shows Loading),
@@ -1362,7 +1563,7 @@ pub fn unwind_action(
     }
 }
 
-/// A run-generation gate (AUDIT 0.32.2, Fix 2): the pure
+/// A run-generation gate: the pure
 /// decision behind instant pause/cancel. Every supervisor
 /// run of a task carries a token minted by
 /// [`GenerationGate::begin`]; a manager action that must
@@ -1456,7 +1657,7 @@ fn cookie_path_matches(cookie_path: &str, request_path: &str) -> bool {
 /// domain || host.ends_with("." + domain)))`; secure cookies
 /// ride https only; the cookie's PATH scope is honored
 /// (RFC 6265 §5.1.4) and an expired cookie never applies.
-/// AUDIT 0.32.1 (P2-3/P2-4): through 0.32 the path was
+/// through 0.32 the path was
 /// ignored — harmless on the first request (WebView2 had
 /// path-matched at capture) but a leak on redirect hops,
 /// where this function is recomputed for a new path — and
@@ -1508,7 +1709,7 @@ pub fn cookie_header(cookies: &[CookiePair], url: &str) -> Option<String> {
 /// the same site, pragmatically: equal, or either is a
 /// subdomain of the other (`example.com` ↔
 /// `cdn.example.com`, `www.example.com` ↔ `example.com`).
-/// AUDIT 0.32.1 (P2-1): capture used to be scoped only to
+/// capture used to be scoped only to
 /// the DOWNLOAD's host, so any page could make Pico fire an
 /// authenticated GET at an arbitrary host with that host's
 /// profile cookies — a blind CSRF-by-download (the body
@@ -1526,7 +1727,7 @@ pub fn cookie_capture_allowed(page_url: &str, download_url: &str) -> bool {
 
 /// Remove any `user[:pass]@` userinfo from a URL's
 /// authority. An `@` in the path/query is not userinfo and
-/// is left alone. AUDIT 0.32.1 (P2-4).
+/// is left alone..
 pub fn strip_url_userinfo(url: &str) -> String {
     let Some((scheme, rest)) = url.split_once("://") else {
         return url.to_string();
@@ -1576,7 +1777,30 @@ pub enum ResumeDecision {
 ///   differ; or the probe lost range support.
 /// - Else [`ResumeDecision::Resume`]. A validator absent on
 ///   one side only falls back to the remaining checks —
-///   total equality is the floor.
+///   total equality is the floor. A WEAK etag counts as
+///   absent on both sides (revamp 04, R2): it is never
+///   compared, never sent in `If-Range`, and never waives
+///   the manager's spot check.
+///
+/// The etag as a STRONG validator, or `None` when it is
+/// weak (revamp 04, R2). RFC 9110 §13.1.5: a client MUST
+/// NOT send a weak entity tag (`W/"…"`) in `If-Range` —
+/// a weak tag asserts only semantic equivalence (§8.8.1),
+/// so two different byte streams may share one and string
+/// equality proves nothing about byte identity. Every
+/// place Pico would trust an etag — the resume decision,
+/// the refresh decision, the `If-Range` the manager sends,
+/// the spot-check waiver — goes through this filter, so a
+/// weak tag is treated exactly like no tag at all.
+pub fn strong_etag(etag: &str) -> Option<&str> {
+    let etag = etag.trim();
+    if etag.starts_with("W/") {
+        None
+    } else {
+        Some(etag)
+    }
+}
+
 pub fn resume_decision(saved: &TaskState, probe: &ProbeFacts) -> ResumeDecision {
     if saved.downloaded() == 0 {
         return ResumeDecision::Fresh;
@@ -1587,7 +1811,10 @@ pub fn resume_decision(saved: &TaskState, probe: &ProbeFacts) -> ResumeDecision 
     if saved.total != probe.total {
         return ResumeDecision::Restart;
     }
-    if let (Some(a), Some(b)) = (&saved.etag, &probe.etag) {
+    if let (Some(a), Some(b)) = (
+        saved.etag.as_deref().and_then(strong_etag),
+        probe.etag.as_deref().and_then(strong_etag),
+    ) {
         if a != b {
             return ResumeDecision::Restart;
         }
@@ -1695,7 +1922,7 @@ pub fn classify_failure(message: &str) -> FailureClass {
     if message.contains("server stopped honoring ranges") {
         return FailureClass::RangeLost;
     }
-    if message.contains("size mismatch") {
+    if message.contains("size mismatch") || message.contains("checksum mismatch") {
         return FailureClass::Changed;
     }
     if message.contains("unsupported URL") || message.contains("transport unavailable") {
@@ -1746,6 +1973,108 @@ pub fn retry_policy(class: FailureClass, auto_retries: u32) -> RetryPolicy {
     }
 }
 
+/// [`retry_policy`] with the server's `Retry-After` honored
+/// (revamp 04, R5; RFC 9110 §10.2.3): when the failing
+/// response carried the header, the retry delay is FLOORED
+/// at its value — the server chose that delay explicitly,
+/// and Pico's fixed ladder may only ever wait LONGER than
+/// it asked, never less. The honored value is capped at
+/// [`RETRY_AFTER_CAP_MS`] so a hostile or broken server
+/// cannot park a task indefinitely. Non-retry outcomes
+/// (RestartOnce, FailNow) are untouched: a restart is not
+/// a retry the header speaks to.
+pub fn retry_policy_with_retry_after(
+    class: FailureClass,
+    auto_retries: u32,
+    retry_after_ms: Option<u64>,
+) -> RetryPolicy {
+    let policy = retry_policy(class, auto_retries);
+    if let (RetryPolicy::Retry { after_ms }, Some(hint)) = (policy, retry_after_ms) {
+        let honored = hint.min(RETRY_AFTER_CAP_MS);
+        return RetryPolicy::Retry {
+            after_ms: after_ms.max(honored),
+        };
+    }
+    policy
+}
+
+/// Parse a `Retry-After` header value into a delay in
+/// milliseconds (RFC 9110 §10.2.3: `delay-seconds` or an
+/// HTTP-date). `now_ms` is the caller's wall clock (unix
+/// ms) for the date form; a date in the past is a zero
+/// delay. Anything unparseable is `None` — the caller
+/// falls back to its own ladder, exactly as if the header
+/// had not been sent.
+pub fn parse_retry_after_ms(value: &str, now_ms: u64) -> Option<u64> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    if value.bytes().all(|b| b.is_ascii_digit()) {
+        let secs: u64 = value.parse().ok()?;
+        return Some(secs.saturating_mul(1000));
+    }
+    let date_ms = parse_http_date_ms(value)?;
+    Some(date_ms.saturating_sub(now_ms))
+}
+
+/// Days from the civil date (Howard Hinnant's algorithm):
+/// days since 1970-01-01 for a proleptic Gregorian date.
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Parse an IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`,
+/// the only HTTP-date form a sender may generate) into
+/// unix milliseconds. `None` on any shape violation.
+fn parse_http_date_ms(value: &str) -> Option<u64> {
+    let (_, rest) = value.split_once(',')?;
+    let mut parts = rest.split_whitespace();
+    let day: i64 = parts.next()?.parse().ok()?;
+    let month: i64 = match parts.next()? {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts.next()?.parse().ok()?;
+    let time = parts.next()?;
+    if parts.next()? != "GMT" || parts.next().is_some() {
+        return None;
+    }
+    let mut hms = time.split(':');
+    let hour: i64 = hms.next()?.parse().ok()?;
+    let min: i64 = hms.next()?.parse().ok()?;
+    let sec: i64 = hms.next()?.parse().ok()?;
+    if hms.next().is_some()
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&min)
+        || !(0..=60).contains(&sec)
+        || year < 1970
+    {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    let ms = (days * 86_400 + hour * 3_600 + min * 60 + sec) * 1_000;
+    u64::try_from(ms).ok()
+}
+
 /// The plain-language hint for a failure class (0.33) —
 /// shown under the error on the downloads page. Only the
 /// classes where a hint tells the user something the raw
@@ -1789,7 +2118,10 @@ pub fn refresh_decision(saved: &TaskState, probe: &ProbeFacts) -> RefreshDecisio
         (Some(a), Some(b)) if a == b => {}
         _ => return RefreshDecision::RebindRestart,
     }
-    if let (Some(a), Some(b)) = (&saved.etag, &probe.etag) {
+    if let (Some(a), Some(b)) = (
+        saved.etag.as_deref().and_then(strong_etag),
+        probe.etag.as_deref().and_then(strong_etag),
+    ) {
         if a != b {
             return RefreshDecision::RebindRestart;
         }
@@ -1817,10 +2149,22 @@ pub fn refresh_decision(saved: &TaskState, probe: &ProbeFacts) -> RefreshDecisio
 /// small refills accumulate exactly — a refill of 1 ms at
 /// 3 tokens/s adds 3 milli-tokens instead of rounding to
 /// zero and drifting forever (the no-drift law).
+///
+/// The balance is SIGNED (revamp 04, R1): [`TokenBucket::drain`]
+/// may drive it negative — curl's debt-drain shape
+/// (`lib/ratelimit.c`, reimplemented from the algorithm;
+/// curl license). The pre-revamp all-or-nothing take could
+/// NEVER grant a chunk larger than the whole capacity, so
+/// any limit under ~64 kbps (capacity < one 64 KiB chunk)
+/// wedged the sink in a sleep loop forever. With debt, a
+/// chunk always proceeds when the balance is non-negative
+/// and the overdraft is repaid by waiting before the next
+/// drain — the average rate is unchanged, the deadlock
+/// class is gone.
 #[derive(Debug, Clone)]
 pub struct TokenBucket {
     rate_per_sec: u64,
-    tokens_milli: u128,
+    tokens_milli: i128,
     last_ms: u64,
 }
 
@@ -1830,7 +2174,7 @@ impl TokenBucket {
     pub fn new(rate_per_sec: u64, now_ms: u64) -> Self {
         TokenBucket {
             rate_per_sec,
-            tokens_milli: u128::from(rate_per_sec) * 1000,
+            tokens_milli: i128::from(rate_per_sec) * 1000,
             last_ms: now_ms,
         }
     }
@@ -1839,8 +2183,8 @@ impl TokenBucket {
         self.rate_per_sec
     }
 
-    fn capacity_milli(&self) -> u128 {
-        u128::from(self.rate_per_sec) * 1000
+    fn capacity_milli(&self) -> i128 {
+        i128::from(self.rate_per_sec) * 1000
     }
 
     fn refill(&mut self, now_ms: u64) {
@@ -1851,11 +2195,18 @@ impl TokenBucket {
         }
         // Milli-tokens accrue at `rate` per millisecond:
         // exact integer math, no fractional loss.
-        let add = u128::from(elapsed) * u128::from(self.rate_per_sec);
-        // AUDIT 0.40.2: saturating — for absurd (rate ×
-        // elapsed) products the plain addition overflowed
-        // before the clamp could run; the clamp makes
-        // saturation the correct result anyway.
+        // (Saturating multiply: the signed balance's range
+        // is half the old unsigned one, so an absurd
+        // rate × elapsed product can overflow where u128
+        // barely fit — saturation is the clamped result,
+        // per the note below.)
+        let add = i128::from(elapsed).saturating_mul(i128::from(self.rate_per_sec));
+        // Saturating (AUDIT 0.40.2's concern, kept): for
+        // absurd (rate × elapsed) products the clamp to
+        // capacity makes saturation the correct result.
+        // The clamp is one-sided — a negative (debt)
+        // balance is never forgiven by a refill, only
+        // repaid toward zero and beyond.
         self.tokens_milli = self
             .tokens_milli
             .saturating_add(add)
@@ -1864,6 +2215,9 @@ impl TokenBucket {
 
     /// Change the rate: refill at the OLD rate first, then
     /// clamp the balance to the NEW capacity (= new rate).
+    /// A debt balance survives the change (it is below any
+    /// capacity by construction) and is repaid at the new
+    /// rate.
     pub fn set_rate(&mut self, rate_per_sec: u64, now_ms: u64) {
         self.refill(now_ms);
         self.rate_per_sec = rate_per_sec;
@@ -1878,11 +2232,15 @@ impl TokenBucket {
     }
 
     /// Whole tokens available right now (refills first).
-    /// Unlimited (rate 0) reports `u64::MAX`.
+    /// Unlimited (rate 0) reports `u64::MAX`; a bucket in
+    /// debt reports 0.
     pub fn available(&mut self, now_ms: u64) -> u64 {
         self.refill(now_ms);
         if self.rate_per_sec == 0 {
             return u64::MAX;
+        }
+        if self.tokens_milli <= 0 {
+            return 0;
         }
         u64::try_from(self.tokens_milli / 1000).unwrap_or(u64::MAX)
     }
@@ -1894,7 +2252,7 @@ impl TokenBucket {
         if self.rate_per_sec == 0 {
             return true;
         }
-        let cost = u128::from(want) * 1000;
+        let cost = i128::from(want) * 1000;
         if self.tokens_milli >= cost {
             self.tokens_milli -= cost;
             true
@@ -1903,16 +2261,52 @@ impl TokenBucket {
         }
     }
 
+    /// Drain `want` tokens with debt allowed (revamp 04,
+    /// R1): when the balance is non-negative the full cost
+    /// is subtracted at once — even past zero, even past
+    /// the whole capacity — and the call succeeds. When the
+    /// bucket is already in debt it refuses (returns
+    /// false) and the caller waits [`TokenBucket::debt_wait_ms`]
+    /// for the balance to climb back to zero first, so the
+    /// overdraft never exceeds one caller's chunk. Rate 0
+    /// always succeeds.
+    pub fn drain(&mut self, want: u64, now_ms: u64) -> bool {
+        self.refill(now_ms);
+        if self.rate_per_sec == 0 {
+            return true;
+        }
+        if self.tokens_milli < 0 {
+            return false;
+        }
+        self.tokens_milli -= i128::from(want) * 1000;
+        true
+    }
+
+    /// Milliseconds until a debt balance returns to zero:
+    /// 0 when the balance is non-negative or the rate is 0.
+    pub fn debt_wait_ms(&mut self, now_ms: u64) -> u64 {
+        self.refill(now_ms);
+        if self.rate_per_sec == 0 || self.tokens_milli >= 0 {
+            return 0;
+        }
+        let deficit_milli = -self.tokens_milli;
+        let rate = i128::from(self.rate_per_sec);
+        let wait = (deficit_milli + rate - 1) / rate;
+        u64::try_from(wait).unwrap_or(u64::MAX)
+    }
+
     /// Milliseconds until `want` tokens are available: 0
     /// when a take would succeed now, when the rate is 0,
     /// or when `want` is 0; otherwise
-    /// `ceil((want - tokens) * 1000 / rate)` in u128 math.
+    /// `ceil((want - tokens) * 1000 / rate)` in exact math.
+    /// A debt balance simply deepens the deficit — the wait
+    /// prices the overdraft's repayment first.
     pub fn wait_ms_for(&mut self, want: u64, now_ms: u64) -> u64 {
         self.refill(now_ms);
         if self.rate_per_sec == 0 || want == 0 {
             return 0;
         }
-        let cost = u128::from(want) * 1000;
+        let cost = i128::from(want) * 1000;
         if self.tokens_milli >= cost {
             return 0;
         }
@@ -1921,8 +2315,8 @@ impl TokenBucket {
         // is ceil(deficit_milli / rate) — the same value as
         // ceil((want - tokens) * 1000 / rate) over exact
         // (fractional) tokens.
-        let rate = u128::from(self.rate_per_sec);
-        let wait = deficit_milli.div_ceil(rate);
+        let rate = i128::from(self.rate_per_sec);
+        let wait = (deficit_milli + rate - 1) / rate;
         u64::try_from(wait).unwrap_or(u64::MAX)
     }
 }
@@ -1947,6 +2341,38 @@ pub fn parse_content_range(header: &str) -> Option<(u64, u64, u64)> {
         return None;
     }
     Some((start, end, total))
+}
+
+// ---------------------------------------------------------------------------
+// Straggler watchdog (revamp 04, R7)
+// ---------------------------------------------------------------------------
+
+/// Decide whether a segment is a straggler worth
+/// restarting: over a full [`STRAGGLER_WINDOW_MS`] window
+/// it delivered at under a QUARTER of its fair share of
+/// the task's current rate (the task rate divided by the
+/// unfinished segment count). Judged RELATIVE to the task
+/// — never against an absolute floor — so a uniformly slow
+/// link (every segment at its fair share) never trips it,
+/// and neither does a task whose aggregate rate is zero or
+/// unknown. Restarting is cheap and safe in Pico's shape:
+/// the segment's bytes on disk are honest, and the retry
+/// resumes from exactly that count on a fresh connection.
+pub fn straggler_abort(
+    window_ms: u64,
+    segment_bytes_in_window: u64,
+    task_rate_bps: f64,
+    unfinished_segments: u64,
+) -> bool {
+    if window_ms < STRAGGLER_WINDOW_MS || unfinished_segments == 0 {
+        return false;
+    }
+    if !task_rate_bps.is_finite() || task_rate_bps <= 0.0 {
+        return false;
+    }
+    let fair_share = task_rate_bps / unfinished_segments as f64;
+    let segment_rate = segment_bytes_in_window as f64 / (window_ms as f64 / 1000.0);
+    segment_rate * 4.0 < fair_share
 }
 
 // ---------------------------------------------------------------------------
@@ -2069,16 +2495,38 @@ pub fn eta_text(eta: Option<u64>) -> String {
 // Persisted task files
 // ---------------------------------------------------------------------------
 
+/// Move a corrupt task file out of the load path
+/// (revamp 09, R7): renamed to `<name>.corrupt` beside the
+/// original — the nav store's quarantine pattern
+/// (`core::navstore`) — so the bytes survive for inspection
+/// instead of being silently dropped while their `.part`
+/// is orphaned. Best-effort: a failed rename changes
+/// nothing about the load outcome.
+fn quarantine_task_file(path: &Path) {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "task.json".to_string());
+    let target = path.with_file_name(format!("{name}.corrupt"));
+    let _ = std::fs::remove_file(&target);
+    let _ = std::fs::rename(path, &target);
+}
+
 /// Load every task file in `dir`: `*.json` files up to
-/// 1 MiB, parsed and sanitized; failures are skipped
-/// silently (core never logs — the manager logs what it
-/// dropped). A task that was `Downloading` on disk loads as
-/// `Paused` — nothing is running after a restart until the
-/// user (or the scheduler) resumes it. Sorted by `added_ms`,
-/// then id. A missing directory is an empty list.
+/// 1 MiB, parsed and sanitized. A file that exists but is
+/// oversized or unparseable is CORRUPT: it is quarantined
+/// to `<name>.corrupt` (revamp 09, R7) rather than skipped
+/// silently — the manager's startup sweep can then reap
+/// the `.part` its record vouched for, and the user keeps
+/// the evidence. (A file that cannot even be stat'ed or
+/// read is left alone: another process may hold it, and
+/// absence of evidence is not corruption.) A task that was
+/// `Downloading` on disk loads as `Paused` — nothing is
+/// running after a restart until the user (or the scheduler)
+/// resumes it. Sorted by `added_ms`, then id. A missing
+/// directory is an empty list.
 ///
-/// AUDIT 0.32.1 hardening of the load (P1-20 / P4-A3 /
-/// P4-13): a task persisted as `Queued` ALSO loads as
+/// hardening of the load: a task persisted as `Queued` ALSO loads as
 /// `Paused` (a queued task has no supervisor after a
 /// restart and the panel offers it no resume — parked is
 /// the actionable state, exactly like Downloading); a
@@ -2086,27 +2534,62 @@ pub fn eta_text(eta: Option<u64>) -> String {
 /// (two rows aliasing one task); and a non-Complete task
 /// whose file name is already claimed by an earlier task is
 /// deduped (two live tasks must never share one `.part`).
+/// Sweep crash-leftover save temps in the task dir
+/// (REMASTER 04-F4): `save_task` writes
+/// `<id>.json.tmp-<pid>-<seq>` and a crash between the
+/// fsync and the rename leaves one behind; the loader
+/// below skips them (the extension is not `json`) but
+/// nothing ever deleted them. Same age gate as the
+/// house stale-temp cleaners (>1 h), so a live peer's
+/// in-flight save is never touched. Best-effort.
+fn sweep_stale_task_temps(entries: &[PathBuf]) {
+    const STALE_TEMP: std::time::Duration = std::time::Duration::from_secs(3600);
+    for path in entries {
+        let is_temp = path
+            .file_name()
+            .map(|n| n.to_string_lossy().contains(".json.tmp-"))
+            .unwrap_or(false);
+        if !is_temp {
+            continue;
+        }
+        let stale = std::fs::metadata(path)
+            .and_then(|m| m.modified())
+            .map(|t| t.elapsed().map(|age| age > STALE_TEMP).unwrap_or(false))
+            .unwrap_or(false);
+        if stale {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 pub fn load_tasks(dir: &Path) -> Vec<TaskState> {
     let mut out: Vec<TaskState> = Vec::new();
-    let Ok(entries) = std::fs::read_dir(dir) else {
+    let Ok(entry_list) = std::fs::read_dir(dir) else {
         return out;
     };
+    let entries: Vec<PathBuf> = entry_list.flatten().map(|e| e.path()).collect();
+    sweep_stale_task_temps(&entries);
+    let entries = entries.into_iter();
     let mut seen_ids: HashSet<u64> = HashSet::new();
     let mut claimed_names: HashSet<String> = HashSet::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
+    for path in entries {
         match path.extension() {
             Some(ext) if ext == "json" => {}
             _ => continue,
         }
         match std::fs::metadata(&path) {
             Ok(meta) if meta.len() <= MAX_TASK_FILE_BYTES => {}
-            _ => continue,
+            Ok(_) => {
+                quarantine_task_file(&path);
+                continue;
+            }
+            Err(_) => continue,
         }
         let Ok(text) = std::fs::read_to_string(&path) else {
             continue;
         };
         let Ok(task) = serde_json::from_str::<TaskState>(&text) else {
+            quarantine_task_file(&path);
             continue;
         };
         if let Some(mut task) = task.sanitized() {
@@ -2121,6 +2604,15 @@ pub fn load_tasks(dir: &Path) -> Vec<TaskState> {
             }
             claimed_names.insert(task.file_name.clone());
             out.push(task);
+        } else {
+            // REMASTER 04-F10: a file that parses but
+            // fails sanitized() (a hand-edited URL that is
+            // no longer downloadable, say) gets the same
+            // quarantine as a parse failure — through the
+            // remaster it was silently dropped, the task
+            // vanished, and no evidence remained to explain
+            // where it went.
+            quarantine_task_file(&path);
         }
     }
     out.sort_by(|a, b| a.added_ms.cmp(&b.added_ms).then(a.id.cmp(&b.id)));
@@ -2132,7 +2624,7 @@ pub fn load_tasks(dir: &Path) -> Vec<TaskState> {
 /// `<id>.json` — the same tmp+rename pattern as
 /// `core::state`'s save, so a crash mid-write never tears
 /// the previous file. The `<seq>` is a process-wide atomic
-/// counter (AUDIT 0.32.1, P1-8): the pid alone made every
+/// counter: the pid alone made every
 /// concurrent save of the same task — supervisor, UI action,
 /// shutdown — collide on ONE temp path, losing updates and
 /// occasionally renaming a torn write into place.
@@ -2162,7 +2654,7 @@ pub struct SaveLock {
     path: PathBuf,
     held: bool,
     /// The exact token line this holder wrote at claim
-    /// time (AUDIT 0.41.1, Front D D-4). `Drop` removes
+    /// time. `Drop` removes
     /// the lock file only while it still carries OUR
     /// token: through 0.41.0 the release deleted by path
     /// unconditionally, so a holder whose lock had been
@@ -2187,7 +2679,7 @@ pub fn save_lock_token() -> String {
 }
 
 /// Does the lock file at `path` currently carry `token`?
-/// The claim-confirmation read of AUDIT 0.41.3 (S-2):
+/// The claim-confirmation read of
 /// `SaveLock::acquire_named` re-reads through this after
 /// creating its claim, and the guard's Drop applies the
 /// same comparison before removing the file. A missing
@@ -2200,7 +2692,7 @@ pub fn save_lock_holds_token(path: &Path, token: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// AUDIT 0.41.1 (Front D D-5): the wait budget ran out —
+/// the wait budget ran out —
 /// break the lock and retry, or proceed unlocked? A live
 /// holder's critical section is milliseconds, so a lock
 /// whose mtime has not moved across the WHOLE wait is
@@ -2234,6 +2726,19 @@ impl SaveLock {
         Self::acquire_named(dir, "save.lock")
     }
 
+    /// Did this guard actually take the lock? `acquire`
+    /// deliberately falls back to an UNHELD guard when the
+    /// lock cannot be taken in time (a save must not be
+    /// lost over a stuck lock), but callers doing
+    /// destructive work under the lock's protection — like
+    /// reaping a stale ownership claim — must know the
+    /// difference: unheld means another process may be in
+    /// the same window right now, so the protected action
+    /// is not safe to perform.
+    pub fn is_held(&self) -> bool {
+        self.held
+    }
+
     /// The same lock under a caller-chosen file name —
     /// the nav store's merge-on-save (0.41.1, Front B
     /// F9) guards its own file with the same discipline.
@@ -2253,7 +2758,7 @@ impl SaveLock {
                     let token = save_lock_token();
                     let _ = writeln!(f, "{token}");
                     drop(f);
-                    // AUDIT 0.41.3 (Front B S-2): confirm
+                    // confirm
                     // the claim before trusting it. The
                     // stale-break paths above remove a lock
                     // by PATH — a second process doing the
@@ -2291,7 +2796,7 @@ impl SaveLock {
                     if first_mtime.is_none() {
                         first_mtime = mtime;
                     }
-                    // AUDIT 0.41.1 (Front D D-4): an
+                    // an
                     // mtime in the FUTURE (clock skew)
                     // makes `elapsed()` fail — that is
                     // not evidence of staleness, and
@@ -2343,7 +2848,7 @@ impl SaveLock {
 impl Drop for SaveLock {
     fn drop(&mut self) {
         if self.held {
-            // AUDIT 0.41.1 (Front D D-4): remove the lock
+            // remove the lock
             // only while it still carries OUR token. If
             // the file now holds a successor's token (ours
             // was stale-broken while we worked), it is
@@ -2389,7 +2894,10 @@ pub fn save_task(dir: &Path, t: &TaskState) -> std::io::Result<()> {
             let _ = std::fs::set_permissions(&dest, perms);
         }
     }
-    std::fs::rename(&tmp, dest)
+    // Revamp 09 (G1+G2): durable, retried replace — the
+    // shared helper every writer uses
+    // (`core::persist::durable_replace`).
+    crate::core::persist::durable_replace(&tmp, &dest)
 }
 
 /// Remove a task's state file (best-effort: cancel paths
@@ -2488,4 +2996,70 @@ pub fn resolve_task_part_file(
     file_name: &str,
 ) -> PathBuf {
     resolve_task_file(current_dir, legacy_dir, &format!("{file_name}.part"))
+}
+
+// ---------------------------------------------------------------------------
+// REMASTER 04-F4 / 04-F10: load_tasks evidence discipline.
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod remaster_load_tests {
+    use super::*;
+
+    fn task_json(id: u64, url: &str) -> String {
+        format!(
+            r#"{{"version":1,"id":{id},"url":"{url}","file_name":"f{id}.bin","total":null,"etag":null,"last_modified":null,"connections":1,"status":"paused","added_ms":1,"segments":[{{"start":0,"end":0,"done":0}}],"cookies":[],"error":null}}"#
+        )
+    }
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("pico-remaster-dl-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn remaster_unsanitizable_task_is_quarantined_not_dropped() {
+        let dir = scratch("quarantine");
+        std::fs::write(dir.join("7.json"), task_json(7, "ftp://example.com/f.bin")).unwrap();
+        std::fs::write(
+            dir.join("8.json"),
+            task_json(8, "https://example.com/f.bin"),
+        )
+        .unwrap();
+        let loaded = load_tasks(&dir);
+        assert_eq!(loaded.len(), 1, "only the valid task loads");
+        assert_eq!(loaded[0].id, 8);
+        assert!(
+            dir.join("7.json.corrupt").exists(),
+            "the unsanitizable task's evidence is preserved as .corrupt"
+        );
+        assert!(!dir.join("7.json").exists(), "the original moved aside");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remaster_stale_task_temps_swept_fresh_kept() {
+        let dir = scratch("temps");
+        std::fs::write(
+            dir.join("8.json"),
+            task_json(8, "https://example.com/f.bin"),
+        )
+        .unwrap();
+        let stale = dir.join("8.json.tmp-4242-3");
+        std::fs::write(&stale, b"torn").unwrap();
+        let f = std::fs::File::options().write(true).open(&stale).unwrap();
+        f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(7200))
+            .unwrap();
+        drop(f);
+        let fresh = dir.join("8.json.tmp-4242-4");
+        std::fs::write(&fresh, b"live").unwrap();
+        let loaded = load_tasks(&dir);
+        assert_eq!(loaded.len(), 1);
+        assert!(!stale.exists(), "the stale crash leftover is swept");
+        assert!(fresh.exists(), "a fresh temp may be a live peer's save");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

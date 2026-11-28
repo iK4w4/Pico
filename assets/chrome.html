@@ -38,8 +38,9 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
 
 /* Row 1 (40): brand block · tab strip · window controls. The
    brand block is fixed-size (flex: none, nowrap — it never
-   shrinks); the strip takes the rest and scrolls internally, so
-   the brand and the window controls can never be pushed
+   shrinks); the strip is shrink-to-fit and scrolls internally,
+   and the window controls carry margin-left: auto, so the
+   brand and the window controls can never be pushed
    off-screen. Non-interactive parts of this row (brand text,
    empty strip) are the window-drag region — see the pointerdown
    handler. The row's content starts on the shared 12 DIP page
@@ -58,14 +59,14 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
   background: var(--accent); color: var(--accent-text);
   display: grid; place-items: center; font-size: 12px; font-weight: 800;
   /* v27 glow: the brand mark carries the theme's soft glow —
-     one of the approved --glow selector sites (AUDIT V27-A3). */
+     one of the approved --glow selector sites. */
   box-shadow: var(--neu-raised-sm), var(--glow-soft);
 }
 /* The version badge: a small raised pill of the slab itself,
    accent only in its text. Height is exactly 22px (line-height
    18 + 2x2 padding) so it matches the brand mark. */
 .brand .ver {
-  font-size: 10.5px; font-weight: 650; color: var(--accent);
+  font-size: 11px; font-weight: 650; color: var(--accent);
   background: var(--surface); box-shadow: var(--neu-raised-sm);
   border-radius: var(--r-pill); padding: 2px 6px; line-height: 18px;
 }
@@ -84,7 +85,7 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
    38 DIP boxes, full row height, tiling contiguously to the
    window's top-right corner (gap 0). Their glyphs use the
    shared 16px .ic box, optically centered by the grid. */
-.win-controls { display: flex; gap: 0; flex: none; align-items: stretch; }
+.win-controls { display: flex; gap: 0; flex: none; align-items: stretch; margin-left: auto; }
 .wbtn {
   width: 38px; display: grid; place-items: center;
   color: var(--muted); transition: background 120ms ease, color 120ms ease;
@@ -98,14 +99,14 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
 
 #tabstrip {
   position: relative;
-  flex: 1 1 auto; min-width: 0; height: 40px;
+  flex: 0 1 auto; min-width: 0; height: 40px;
   display: flex; align-items: flex-end; gap: 6px;
-  padding: 0 4px; overflow-x: auto; overflow-y: hidden; scrollbar-width: none;
+  padding: 0 12px; overflow-x: auto; overflow-y: hidden; scrollbar-width: none;
 }
 #tabstrip::-webkit-scrollbar { display: none; }
 .tab {
   position: relative; z-index: 0; display: flex; align-items: center; gap: 8px;
-  min-width: 100px; max-width: 200px; height: 34px; flex: 1 1 0;
+  min-width: 100px; max-width: 200px; height: 34px; flex: 0 1 200px;
   padding: 0 4px 0 12px; border-radius: var(--r-lg) var(--r-lg) 0 0;
   color: var(--muted); font-size: 12px; text-align: left;
   transition: color 120ms ease;
@@ -175,6 +176,7 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
 }
 .tab:hover .x, .tab:focus-visible .x, .tab[aria-selected="true"] .x { opacity: 1; }
 .tab .x:hover { box-shadow: var(--neu-raised-sm); color: var(--text); }
+.tab .x:active { box-shadow: var(--neu-pressed); color: var(--text); }
 /* Tab drag (0.41.0): past the movement threshold the
    dragged tab dims (it is "in the hand") and the drop
    indicator — a 2px accent line in the strip, positioned
@@ -184,7 +186,7 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
    rule touches a --glow token (the census is frozen). */
 .tab.dragging { opacity: 0.5; }
 #tab-drop {
-  position: absolute; top: 4px; height: 28px; width: 2px;
+  position: absolute; left: 0; top: 6px; height: 34px; width: 2px;
   border-radius: var(--r-pill); background: var(--accent);
   display: none; pointer-events: none; z-index: 2;
 }
@@ -195,7 +197,7 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
   box-shadow: var(--neu-raised-sm);
   transition: color 120ms ease, box-shadow 120ms ease;
 }
-#newtab:hover { color: var(--text); }
+#newtab:hover { color: var(--text); box-shadow: var(--neu-raised-sm), var(--glow); }
 #newtab:active { box-shadow: var(--neu-pressed); }
 
 /* Row 2 (46): the address row. Its background paints SOLID
@@ -290,6 +292,7 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
   transition: color 120ms ease;
 }
 #bookmark-star:hover { color: var(--text); }
+#bookmark-star:active { color: var(--accent); }
 #bookmark-star[aria-pressed="true"] { color: var(--accent); }
 #bookmark-star[aria-pressed="true"] svg.ic { fill: var(--accent); }
 /* Suggestions dropdown (0.41.0): ONE card under the
@@ -300,21 +303,22 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
    chrome rect while it is open (layout::SUGGEST_H), and
    the card is top-anchored, never bottom-anchored. */
 #suggest {
-  position: fixed; top: 82px; left: 12px; right: 12px; z-index: 6;
+  position: fixed; top: 80px; left: 12px; right: 12px; z-index: 6;
   display: none; flex-direction: column; gap: 2px;
   max-height: 330px; overflow-y: auto;
   padding: 8px;
   background: var(--surface); border-radius: var(--r-xl);
   box-shadow: var(--neu-raised);
 }
-#suggest.on { display: flex; }
+#suggest.on { display: flex; animation: panel-in 120ms ease; }
 #suggest-list { display: flex; flex-direction: column; gap: 2px; }
 .sug-row {
   display: flex; align-items: center; gap: 8px;
-  padding: 6px 8px; border-radius: var(--r-md);
+  height: 30px; padding: 0 8px; border-radius: var(--r-md);
   cursor: pointer; min-width: 0;
+  transition: box-shadow 120ms ease;
 }
-.sug-row.sel { box-shadow: var(--neu-pressed); }
+.sug-row:hover, .sug-row.sel { box-shadow: var(--neu-pressed); }
 .sug-kind {
   position: relative;
   flex: none; width: 16px; height: 16px; display: grid; place-items: center;
@@ -360,9 +364,17 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
    accent glyph (the --neu-pressed pair); OFF = raised and
    muted, like every other resting button. The count chip next
    to it is a .badge showing the session's blocked total. */
-#shield { color: var(--muted); }
+#shield { color: var(--muted); position: relative; }
 #shield[aria-pressed="true"] { box-shadow: var(--neu-pressed), var(--glow); color: var(--accent); }
 #shield[aria-pressed="false"] { box-shadow: var(--neu-raised-sm); }
+/* On but not protecting (lists missing): the pressed/glow/accent
+   treatment comes off and a warn dot marks the corner instead —
+   the button must not read as protected when no engine is live. */
+#shield.shield-unavailable[aria-pressed="true"] { box-shadow: var(--neu-raised-sm); color: var(--muted); }
+#shield.shield-unavailable::after {
+  content: ""; position: absolute; top: 4px; right: 4px;
+  width: 8px; height: 8px; border-radius: 50%; background: var(--warn);
+}
 /* Lite toggle (v25): the Shield's latching language exactly —
    pressed + accent while ON, raised + muted while OFF. */
 #lite { color: var(--muted); }
@@ -397,31 +409,44 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
    repaints every surface from the new token block, no reload
    anywhere). The two centered panels are mutually exclusive;
    the app enforces it and so does this page's open-state. */
+/* The panel family (theme picker, downloads popover,
+   teleport card): ONE shared shape — card, head, title and
+   close button are declared once here; each panel keeps
+   only its position/width/padding deltas below. Entrance
+   (F12): the four overlay cards (these three + #suggest)
+   fade/slide in over 120ms on .on; the menus stay instant.
+   The shared reduced-motion kill switch flattens this. */
+@keyframes panel-in {
+  from { opacity: 0; transform: translateY(-2px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@keyframes panel-in-c {
+  from { opacity: 0; transform: translate(-50%, -2px); }
+  to { opacity: 1; transform: translate(-50%, 0); }
+}
+.panel { position: fixed; z-index: 6; display: none; flex-direction: column;
+          gap: 8px; background: var(--surface); border-radius: var(--r-xl);
+          box-shadow: var(--neu-raised); }
+.panel.on { display: flex; }
+.panel-head { display: flex; align-items: center; gap: 8px; height: 32px;
+          font-size: 12px; font-weight: 650; letter-spacing: 0.04em; }
+.panel-title { flex: 1; text-transform: uppercase; color: var(--muted); }
+.panel-x { width: 30px; height: 30px; border-radius: var(--r-md); flex: none;
+          display: grid; place-items: center; color: var(--muted);
+          box-shadow: var(--neu-raised-sm);
+          transition: color 120ms ease, box-shadow 120ms ease; }
+.panel-x:hover { color: var(--text); }
+.panel-x:active { box-shadow: var(--neu-pressed); }
+
 #ppanel {
-  position: fixed; top: 80px; left: 50%; transform: translateX(-50%); z-index: 6;
-  /* AUDIT 0.34.2: the height cap also respects the window —
+  top: 80px; left: 50%; transform: translateX(-50%);
+  /* The height cap also respects the window —
      at the 500-DIP minimum height a flat 486px card ran
      off the bottom of the window. */
   width: 400px; max-height: min(486px, calc(100vh - 90px)); overflow-y: auto;
-  display: none; flex-direction: column; gap: 8px;
-  background: var(--surface); border-radius: var(--r-xl);
-  box-shadow: var(--neu-raised);
   padding: 16px;
 }
-#ppanel.on { display: flex; }
-#ppanel .pp-head {
-  display: flex; align-items: center; gap: 8px;
-  font-size: 12px; font-weight: 650; letter-spacing: 0.04em;
-}
-#ppanel .pp-head .pp-title { flex: 1; text-transform: uppercase; color: var(--muted); }
-#ppanel .pp-x {
-  width: 30px; height: 30px; border-radius: var(--r-md); flex: none;
-  display: grid; place-items: center; color: var(--muted);
-  box-shadow: var(--neu-raised-sm);
-  transition: color 120ms ease, box-shadow 120ms ease;
-}
-#ppanel .pp-x:hover { color: var(--text); }
-#ppanel .pp-x:active { box-shadow: var(--neu-pressed); }
+#ppanel.on { animation: panel-in-c 120ms ease; }
 #pp-grid {
   display: grid; grid-template-columns: 1fr 1fr; gap: 8px;
 }
@@ -444,7 +469,6 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
      distinct dots in every derivation. The ring lives in a
      --neu-* token (the shadow-vocabulary contract admits only
      token references in box-shadow declarations). */
-  --neu-pdot-ring: inset 0 0 0 1px rgba(128,128,128,.45);
   box-shadow: var(--neu-pdot-ring), var(--neu-raised-sm);
 }
 
@@ -454,8 +478,8 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
    pointerdown, or a committed navigation (app side). The
    geometry numbers below are the contract shared with
    src/core/layout.rs (DL_POPOVER_* / DL_ROW_* / DL_LIST_MAX_H
-   there): top 78, width 360, padding 10, gap 8, header 26,
-   add row 30, row 76, row gap 6, list max-height 386 — keep
+   there): top 80, width 360, padding 12, gap 8, header 32,
+   add row 30, row 78, row gap 6, list max-height 386 — keep
    both places in sync. Rows are keyed by task id and
    reconciled in place like the tab strip; every dynamic
    string (names, hosts, details — network data) is placed
@@ -464,29 +488,22 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
    The row-action icons are STATIC markup (JS string
    constants), never built from task data. */
 #dpanel {
-  position: fixed; top: 78px; right: 12px; z-index: 6;
+  top: 80px; right: 12px;
   width: 360px;
-  /* AUDIT 0.34.2: the card never outgrows the window — at
-     the 500-DIP minimum height the uncapped card (478px
-     from top 78) ran off the bottom and took the footer
+  /* The card never outgrows the window — at
+     the 500-DIP minimum height the uncapped card ran off
+     the bottom and took the footer
      with it; capped, the list shrinks and scrolls instead
      (see #dl-list's min-height). On tall windows the cap
      never binds (the layout.rs geometry is unchanged). */
   max-height: calc(100vh - 88px);
-  display: none; flex-direction: column; gap: 8px;
-  background: var(--surface); border-radius: var(--r-xl);
-  box-shadow: var(--neu-raised);
-  padding: 10px;
+  padding: 12px;
 }
-#dpanel.on { display: flex; }
-#dpanel .dp-head {
-  display: flex; align-items: center; gap: 8px; height: 26px; flex: none;
-  font-size: 12px; font-weight: 650; letter-spacing: 0.04em;
-}
-#dpanel .dp-head .dp-title { flex: 1; text-transform: uppercase; color: var(--muted); }
+#dpanel.on { animation: panel-in 120ms ease; }
+#dpanel .panel-head { flex: none; }
 /* Aggregate speed (0.35): the summed meter of every
    downloading task, shown only while 2+ are downloading. */
-#dl-agg { font-size: 11.5px; color: var(--muted); flex: none; }
+#dl-agg { font-size: 12px; color: var(--muted); flex: none; }
 #dpanel .dp-conn-label {
   font-size: 11px; font-weight: 600; color: var(--muted); letter-spacing: 0;
 }
@@ -499,21 +516,13 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
 #dpanel select.dl-conn {
   font-size: 11px; padding: 2px 4px; height: 22px; flex: none;
 }
-#dpanel .dp-x {
-  width: 24px; height: 24px; border-radius: var(--r-md); flex: none;
-  display: grid; place-items: center; color: var(--muted);
-  box-shadow: var(--neu-raised-sm);
-  transition: color 120ms ease, box-shadow 120ms ease;
-}
-#dpanel .dp-x:hover { color: var(--text); }
-#dpanel .dp-x:active { box-shadow: var(--neu-pressed); }
 #dpanel .dp-add { display: flex; align-items: center; gap: 8px; height: 30px; flex: none; }
 #dl-add-url {
   flex: 1; height: 30px; border: none; border-radius: var(--r-md);
   padding: 0 8px; color: var(--text); font: inherit; font-size: 12px;
   min-width: 0; user-select: text;
 }
-#dl-add-url:focus-visible { box-shadow: var(--neu-inset), var(--neu-focus); }
+#dl-add-url:focus-visible { box-shadow: var(--neu-inset), var(--neu-focus), var(--glow); }
 #dl-add-btn {
   height: 30px; flex: none; padding: 4px 8px;
   border-radius: var(--r-md); font-size: 12px; font-weight: 600;
@@ -526,7 +535,7 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
   display: flex; flex-direction: column; gap: 6px;
   max-height: 386px; overflow-y: auto;
   /* Flex children do not shrink below content height by
-     default; inside the height-capped card (AUDIT 0.34.2)
+     default; inside the height-capped card
      the list must be allowed to shrink so IT scrolls and
      the header/footer stay on screen. */
   min-height: 0;
@@ -537,18 +546,19 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
 }
 #dl-empty.on { display: block; }
 .dl-row {
-  display: flex; flex-direction: column; gap: 5px;
-  padding: 8px 10px; border-radius: var(--r-lg);
+  display: flex; flex-direction: column; gap: 6px;
+  padding: 8px 12px; border-radius: var(--r-lg);
   background: var(--surface); box-shadow: var(--neu-raised-sm);
 }
-/* Row pricing (0.35, the Rust contract): padding 8/10,
-   flex column gap 5; name-line 24 + bar 4 + prog-line 22
-   = row 76. */
+/* Row pricing (the Rust contract): padding 8/12,
+   flex column gap 6; name-line 24 + bar 4 + prog-line 22
+   = row 78. */
 .dl-name-line { display: flex; align-items: center; gap: 8px; height: 24px; }
 .dl-name {
-  flex: 1; min-width: 0; font-size: 12.5px; font-weight: 650; color: var(--text);
+  flex: 1; min-width: 0; font-size: 12px; font-weight: 650; color: var(--text);
   line-height: 14px;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  unicode-bidi: plaintext;
 }
 .dl-status { flex: none; font-size: 11px; font-weight: 600; color: var(--accent); }
 .dl-bar {
@@ -561,14 +571,14 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
    per-task conn select, on ONE flex line. */
 .dl-prog { display: flex; align-items: center; gap: 6px; height: 22px; }
 .dl-prog-text {
-  flex: 1; min-width: 0; font-size: 11.5px; color: var(--muted);
+  flex: 1; min-width: 0; font-size: 12px; color: var(--muted);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .dl-error {
   font-size: 11px; line-height: 15px; color: var(--warn);
-  /* The flex gap above this line is part of the row's rhythm;
-     the error line's whole cost is its 15px (DL_ROW_ERR_H). */
-  margin-top: -5px;
+  /* The error line's whole cost is the column gap plus its
+     15px (DL_ROW_ERR_H). */
+  margin-top: 0;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 /* Retry countdown line (0.41.3): the popover row carries
@@ -578,7 +588,7 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
    error). */
 .dl-retry {
   font-size: 11px; line-height: 15px; color: var(--muted);
-  margin-top: -5px;
+  margin-top: 0;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .dl-icon-btn {
@@ -590,8 +600,6 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
 }
 .dl-icon-btn:hover { color: var(--text); }
 .dl-icon-btn:active { box-shadow: var(--neu-pressed); }
-.dl-icon-btn svg.ic { width: 14px; height: 14px; }
-.dl-cancel { font-size: 14px; }
 /* Popover footer (0.33): the bridge to the full Downloads
    page — part of the panel, visible whenever it is open. */
 #dpanel .dp-foot { display: flex; flex: none; gap: 8px; align-items: center; }
@@ -614,6 +622,10 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
   transition: box-shadow 120ms ease;
 }
 #dl-clear-finished:active { box-shadow: var(--neu-pressed); }
+/* Panel text buttons share one hover: the text warms and the
+   glow joins the raised shadow (the .nbtn pattern). */
+#dl-add-btn:hover, #dl-all:hover, #dl-clear-finished:hover, #tpanel .tp-copy:hover
+  { color: var(--text); box-shadow: var(--neu-raised-sm), var(--glow); }
 #dl-open-folder {
   width: 28px; height: 28px; border-radius: var(--r-md); flex: none;
   display: grid; place-items: center; color: var(--muted);
@@ -628,14 +640,14 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
    downloadsFailedBadge is above zero. */
 .dl-fail-badge {
   display: none; align-items: center;
-  font-size: 11px; font-weight: 700; color: #ffffff;
+  font-size: 11px; font-weight: 700; line-height: 13px; color: var(--on-warn);
   background: var(--warn);
   border-radius: var(--r-pill); padding: 4px 8px;
 }
 .dl-fail-badge.on { display: inline-flex; }
 
 /* Download toast (0.32.3): the "started / blocked" glance.
-   A small pill at the popover's anchor (top 78, right 12 —
+   A small pill at the popover's anchor (top 80, right 12 —
    the DL_TOAST_* contract in core::layout; the app extends
    the chrome rect by exactly the pill's height while the
    notice is open, so the pill is never clipped by the
@@ -647,15 +659,17 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
    blocked variant leads in the theme's warn color. Every
    string in it is network data and arrives via textContent. */
 #dl-toast {
-  position: fixed; top: 78px; right: 12px; z-index: 7;
+  position: fixed; top: 80px; right: 12px; z-index: 7;
   max-width: 360px;
   display: none; align-items: center; gap: 8px;
   background: var(--surface); border-radius: var(--r-lg);
   box-shadow: var(--neu-raised);
   padding: 8px 12px; cursor: pointer;
   font-size: 12px; line-height: 18px;
+  transition: box-shadow 120ms ease;
 }
 #dl-toast.on { display: flex; }
+#dl-toast:hover { box-shadow: var(--neu-raised), var(--glow); }
 #dl-toast svg.ic { color: var(--accent); }
 #dl-toast .dt-lead { flex: none; font-weight: 650; color: var(--text); }
 #dl-toast .dt-name {
@@ -664,6 +678,16 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
 }
 #dl-toast.warn .dt-lead { color: var(--warn); }
 #dl-toast.warn svg.ic { color: var(--warn); }
+/* Shell-notice variant: wider, and the name wraps instead of
+   ellipsis-truncating, so the actionable tail fits. Download
+   notices keep the base 360px single-line shape above. The
+   shell variant also drops BELOW the panels (z 6): opening a
+   panel dismisses it, and this stacking is the backstop so
+   it can never paint over one. */
+#dl-toast.shell-notice { max-width: min(460px, calc(100vw - 24px)); z-index: 5; }
+#dl-toast.shell-notice .dt-name {
+  white-space: normal; overflow: visible; text-overflow: clip;
+}
 /* The badge pulse (0.32.3): one scale beat when a new
    task appears — driven by the snapshot's notice sequence
    changing, never by a timer in this page. */
@@ -710,7 +734,7 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
 .ctx-row {
   display: flex; align-items: center; gap: 8px; height: 30px;
   padding: 0 8px; border-radius: var(--r-md);
-  font-size: 12.5px; color: var(--text); cursor: pointer; user-select: none;
+  font-size: 12px; color: var(--text); cursor: pointer; user-select: none;
   transition: color 120ms ease, box-shadow 120ms ease;
 }
 .ctx-row:hover:not(.off) { box-shadow: var(--neu-raised-sm); }
@@ -734,32 +758,16 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
    address row, with the QR at 264px. It lives in the chrome
    document but paints in the panel extension of the chrome
    rect (the app grows the chrome HWND downward while it is
-   open — the content underneath never moves; AUDIT V26 D2).
+   open — the content underneath never moves).
    The QR well is WHITE in both themes — a QR's quiet zone is
    part of the symbol, and scanners expect the contrast; the
    one deliberate non-material surface in the app. */
 #tpanel {
-  position: fixed; top: 80px; left: 50%; transform: translateX(-50%); z-index: 6;
+  top: 80px; left: 50%; transform: translateX(-50%);
   width: 400px; max-height: min(486px, calc(100vh - 90px)); overflow-y: auto;
-  display: none; flex-direction: column; gap: 8px;
-  background: var(--surface); border-radius: var(--r-xl);
-  box-shadow: var(--neu-raised);
   padding: 16px;
 }
-#tpanel.on { display: flex; }
-#tpanel .tp-head {
-  display: flex; align-items: center; gap: 8px;
-  font-size: 12px; font-weight: 650; letter-spacing: 0.04em;
-}
-#tpanel .tp-head .tp-title { flex: 1; text-transform: uppercase; color: var(--muted); }
-#tpanel .tp-x {
-  width: 30px; height: 30px; border-radius: var(--r-md); flex: none;
-  display: grid; place-items: center; color: var(--muted);
-  box-shadow: var(--neu-raised-sm);
-  transition: color 120ms ease, box-shadow 120ms ease;
-}
-#tpanel .tp-x:hover { color: var(--text); }
-#tpanel .tp-x:active { box-shadow: var(--neu-pressed); }
+#tpanel.on { animation: panel-in-c 120ms ease; }
 #tpanel .tp-qr {
   background: #ffffff; border-radius: var(--r-lg);
   padding: 12px; display: grid; place-items: center;
@@ -770,6 +778,7 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
   padding: 0 12px; color: var(--text); font: inherit; font-size: 12px;
   text-overflow: ellipsis; user-select: text;
 }
+#tpanel .tp-url:focus-visible { box-shadow: var(--neu-inset), var(--neu-focus), var(--glow); }
 #tpanel .tp-note { font-size: 11px; line-height: 1.5; color: var(--muted); }
 #tpanel .tp-copy {
   align-self: flex-start; padding: 6px 12px;
@@ -781,11 +790,10 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
 #tpanel .tp-copy:active { box-shadow: var(--neu-pressed); }
 .badge {
   display: none; align-items: center; gap: 4px;
-  font-size: 11px; font-weight: 600; color: var(--muted);
+  font-size: 11px; font-weight: 600; line-height: 13px; color: var(--muted);
   border-radius: var(--r-pill); padding: 4px 8px;
 }
 .badge.on { display: inline-flex; }
-.badge.warnb { color: var(--warn); }
 
 /* The feather (the chrome rect's rows 74-86, its bottom 12 DIP
    while the panel is closed):
@@ -797,7 +805,7 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
    ends at — so there is no banding line at the seam. The
    shade layer is the --feather-shade TOKEN: soft blue-gray in
    the light theme, deeper black in the dark. */
-/* AUDIT V26 (D2): anchored by TOP, never bottom. Through v25
+/* Anchored by TOP, never bottom. Through v25
    this strip (and #errbar) were bottom-anchored to the chrome
    VIEWPORT — when the Teleport panel grew the chrome rect,
    the viewport grew with it and both strips re-pinned ~424px
@@ -815,7 +823,7 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
 #errbar {
   position: fixed; left: 12px; right: 12px; top: 92px; z-index: 5;
   display: none; align-items: center; gap: 8px;
-  font-size: 11.5px; color: var(--warn);
+  font-size: 12px; color: var(--warn);
   background: var(--surface); border-radius: var(--r-md); padding: 4px 12px;
   box-shadow: var(--neu-raised-sm);
   pointer-events: none;
@@ -841,13 +849,13 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
 <body>
   <div id="shell">
     <div id="topbar">
-      <div class="brand"><span class="dot">P</span> Pico <span class="ver" id="ver">0.41.5</span><button class="byline" id="brand-by" title="Telegram — @iK4w4" aria-label="Open the author's Telegram">by @iK4w4</button></div>
+      <div class="brand"><span class="dot">P</span> Pico <span class="ver" id="ver">__PICO_VERSION__</span><button class="byline" id="brand-by" title="Telegram — @iK4w4" aria-label="Open the author's Telegram">by @iK4w4</button></div>
       <div id="tabstrip" role="tablist" aria-label="Tabs">
         <div id="tab-drop" aria-hidden="true"></div>
-        <button id="newtab" title="New tab (Ctrl+T)" aria-label="New tab">
-          <svg viewBox="0 0 24 24" class="ic"><path d="M12 5v14M5 12h14"/></svg>
-        </button>
       </div>
+      <button id="newtab" title="New tab (Ctrl+T)" aria-label="New tab">
+        <svg viewBox="0 0 24 24" class="ic"><path d="M12 5v14M5 12h14"/></svg>
+      </button>
       <div class="win-controls">
         <button class="wbtn" id="win-min" title="Minimize" aria-label="Minimize">
           <svg viewBox="0 0 24 24" class="ic"><path d="M4 12h16"/></svg>
@@ -874,7 +882,7 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
         <button class="nbtn" id="reload" title="Reload (Ctrl+R)" aria-label="Reload">
           <svg viewBox="0 0 24 24" class="ic"><path d="M20 12a8 8 0 1 1-2.34-5.66M20 3v4h-4"/></svg>
         </button>
-        <button class="nbtn" id="home" title="Start page" aria-label="Start page">
+        <button class="nbtn" id="home" title="Start page (Alt+Home)" aria-label="Start page">
           <svg viewBox="0 0 24 24" class="ic"><path d="M4 11l8-7 8 7v9a1 1 0 0 1-1 1h-5v-6h-4v6H5a1 1 0 0 1-1-1z"/></svg>
         </button>
         <button class="nbtn" id="openfile" title="Open a local HTML file" aria-label="Open a local HTML file">
@@ -906,7 +914,7 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
       </div>
       <span class="vsep" aria-hidden="true"></span>
       <div class="cluster" role="group" aria-label="Send and appearance">
-        <button class="nbtn" id="downloads" title="Downloads" aria-label="Downloads" aria-expanded="false" aria-controls="dpanel">
+        <button class="nbtn" id="downloads" title="Downloads (Ctrl+J)" aria-label="Downloads" aria-expanded="false" aria-controls="dpanel">
           <svg viewBox="0 0 24 24" class="ic"><path d="M12 3v11M7.5 10L12 14.5 16.5 10M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
         </button>
         <button class="nbtn" id="teleport" title="Send to phone" aria-label="Send this page to your phone" aria-expanded="false" aria-controls="tpanel">
@@ -931,19 +939,19 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
     </div>
 
     <div id="pp-backdrop"></div>
-    <div id="ppanel" role="dialog" aria-label="Choose a theme">
-      <div class="pp-head">
-        <span class="pp-title">Theme</span>
-        <button class="pp-x" id="pp-close" title="Close" aria-label="Close the theme picker">
+    <div class="panel" id="ppanel" role="dialog" aria-label="Choose a theme">
+      <div class="panel-head">
+        <span class="panel-title">Theme</span>
+        <button class="panel-x" id="pp-close" title="Close" aria-label="Close the theme picker">
           <svg viewBox="0 0 24 24" class="ic"><path d="M5 5l14 14M19 5L5 19"/></svg>
         </button>
       </div>
       <div id="pp-grid"></div>
     </div>
 
-    <div id="dpanel" role="dialog" aria-label="Downloads">
-      <div class="dp-head">
-        <span class="dp-title">Downloads</span>
+    <div class="panel" id="dpanel" role="dialog" aria-label="Downloads">
+      <div class="panel-head">
+        <span class="panel-title">Downloads</span>
         <span id="dl-agg" hidden></span>
         <label class="dp-conn-label" for="dl-default-conn">Connections</label>
         <select id="dl-default-conn" aria-label="Default connections for new downloads">
@@ -954,7 +962,7 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
           <option value="16">16</option>
           <option value="32">32</option>
         </select>
-        <button class="dp-x" id="dp-close" title="Close" aria-label="Close the downloads panel">
+        <button class="panel-x" id="dp-close" title="Close" aria-label="Close the downloads panel">
           <svg viewBox="0 0 24 24" class="ic"><path d="M5 5l14 14M19 5L5 19"/></svg>
         </button>
       </div>
@@ -979,10 +987,10 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
     <div id="tabmenu" role="menu" aria-label="Tab menu"></div>
 
     <div id="tp-backdrop"></div>
-    <div id="tpanel" role="dialog" aria-label="Send to phone">
-      <div class="tp-head">
-        <span class="tp-title">Send to phone</span>
-        <button class="tp-x" id="tp-close" title="Close" aria-label="Close the phone panel">
+    <div class="panel" id="tpanel" role="dialog" aria-label="Send to phone">
+      <div class="panel-head">
+        <span class="panel-title">Send to phone</span>
+        <button class="panel-x" id="tp-close" title="Close" aria-label="Close the phone panel">
           <svg viewBox="0 0 24 24" class="ic"><path d="M5 5l14 14M19 5L5 19"/></svg>
         </button>
       </div>
@@ -1028,13 +1036,16 @@ var addr = document.getElementById("addr");
 var addrWrap = document.getElementById("addr-wrap");
 
 /* Refresh one tab element's dynamic face from its snapshot
-   record (AUDIT V28 A1-L6): shared by creation and by the keyed
+   record: shared by creation and by the keyed
    reconciliation in __pico, so an existing element is updated
    in place and never rebuilt. */
 function syncTabEl(el, tab) {
-  el.className = "tab" + (tab.start ? " start" : "") + (tab.loading ? " loading" : "") + (tab.failed ? " failed" : "");
+  /* Polish F21: a process-failed tab reuses the failed-tab
+     visual language (warn favicon via .failed) and says so
+     in its tooltip. */
+  el.className = "tab" + (tab.start ? " start" : "") + (tab.loading ? " loading" : "") + ((tab.failed || tab.procFailed) ? " failed" : "");
   el.setAttribute("aria-selected", tab.id === state.active ? "true" : "false");
-  el.title = tab.url || tab.title || "";
+  el.title = (tab.url || tab.title || "") + (tab.procFailed ? " — this tab's process failed" : "");
   var tt = el.querySelector(".tt");
   if (tt) tt.textContent = tab.title || "Tab";
 }
@@ -1083,16 +1094,47 @@ function stripTabEls() {
   return Array.prototype.slice.call(tabstrip.querySelectorAll(".tab"));
 }
 
+/* Drag geometry cache (research 08 G3/R4): tab offsets
+   are measured ONCE when a drag activates — tab order is
+   app-owned state and this page never reorders its own
+   strip, so offsets cannot change mid-drag. The move
+   handler then does pure arithmetic: no
+   getBoundingClientRect reads (no forced synchronous
+   layout per pointermove), and the indicator is painted
+   with transform: translateX() (a compositor property)
+   instead of `left`. The cache is dropped if the strip's
+   tab count changes mid-drag (a tab opened/closed), in
+   which case it is simply re-measured. */
+var dragGeom = null;
+function measureDragGeom() {
+  var tabs = stripTabEls();
+  var stripRect = tabstrip.getBoundingClientRect();
+  dragGeom = {
+    count: tabs.length,
+    stripLeft: stripRect.left,
+    tabs: tabs.map(function (el) {
+      var r = el.getBoundingClientRect();
+      var id = Number(el.dataset.tabId);
+      return { left: r.left, width: r.width, id: isFinite(id) ? id : null };
+    })
+  };
+}
+function dragGeomFresh() {
+  if (!dragGeom || dragGeom.count !== tabstrip.querySelectorAll(".tab").length) {
+    measureDragGeom();
+  }
+  return dragGeom;
+}
+
 /* The gap index for a pointer x: the first tab whose
    midpoint is past the pointer, else the end gap. The
    new-tab button is NOT a drop target — the strip past
    the last tab's midpoint is simply the end gap, button
    or no button. */
 function dragGapFor(clientX) {
-  var tabs = stripTabEls();
+  var tabs = dragGeomFresh().tabs;
   for (var i = 0; i < tabs.length; i++) {
-    var r = tabs[i].getBoundingClientRect();
-    if (clientX < r.left + r.width / 2) return i;
+    if (clientX < tabs[i].left + tabs[i].width / 2) return i;
   }
   return tabs.length;
 }
@@ -1101,32 +1143,33 @@ function dragGapFor(clientX) {
    neighbour the drop body names — or null when the gap
    is the end of the strip (or names no tab). */
 function dragBeforeFor(insert) {
-  var tabs = stripTabEls();
+  var tabs = dragGeomFresh().tabs;
   if (insert < 0 || insert >= tabs.length) return null;
-  var id = Number(tabs[insert].dataset.tabId);
-  return isFinite(id) ? id : null;
+  return tabs[insert].id;
 }
 
 function paintDropIndicator(insert) {
-  var tabs = stripTabEls();
+  var g = dragGeomFresh();
+  var tabs = g.tabs;
   if (!tabs.length) { tabDropEl.classList.remove("on"); return; }
-  var stripRect = tabstrip.getBoundingClientRect();
   var x;
   if (insert <= 0) {
-    x = tabs[0].getBoundingClientRect().left;
+    x = tabs[0].left;
   } else if (insert >= tabs.length) {
-    var last = tabs[tabs.length - 1].getBoundingClientRect();
+    var last = tabs[tabs.length - 1];
     x = last.left + last.width;
   } else {
-    x = tabs[insert].getBoundingClientRect().left;
+    x = tabs[insert].left;
   }
-  tabDropEl.style.left = (x - stripRect.left + tabstrip.scrollLeft - 1) + "px";
+  tabDropEl.style.transform =
+    "translateX(" + (x - g.stripLeft + tabstrip.scrollLeft - 1) + "px)";
   tabDropEl.classList.add("on");
 }
 
 function endDrag() {
   if (dragTab && dragTab.el) dragTab.el.classList.remove("dragging");
   dragTab = null;
+  dragGeom = null;
   tabDropEl.classList.remove("on");
 }
 
@@ -1134,6 +1177,50 @@ function endDrag() {
    right-click that opened it (its picks name this tab;
    the snapshot's menu card carries no tab id). */
 var tabMenuTabId = null;
+/* The tab element the tab menu was opened for — focus returns
+   to it when the menu closes (see restoreTabMenuFocus). */
+var tabMenuReturnEl = null;
+/* Focus restoration for the panels: the invoking toolbar
+   button remembered at open time, per panel. */
+var dpReturnEl = null;
+var ppReturnEl = null;
+var tpReturnEl = null;
+/* Return focus to `el` only when focus would otherwise be
+   lost: it currently sits inside the closing surface, or has
+   already dropped to <body>. A focus that has legitimately
+   moved elsewhere (another control) is left alone. */
+function returnFocusIfOrphaned(el, surfaceEl) {
+  if (!el || !document.contains(el)) return;
+  var ae = document.activeElement;
+  var orphaned = !ae || ae === document.body ||
+    (surfaceEl && surfaceEl.contains && ae && surfaceEl.contains(ae));
+  if (orphaned) { try { el.focus(); } catch (e) {} }
+}
+function restoreTabMenuFocus() {
+  returnFocusIfOrphaned(tabMenuReturnEl, document.getElementById("tabmenu"));
+}
+
+/* Polish A4: move DOM focus within the strip (Home/End and
+   the focus-follows-activation reconciliation). */
+function focusStripTab(which) {
+  var tabs = stripTabEls();
+  if (!tabs.length) return;
+  var el = which === -1 ? tabs[tabs.length - 1] : tabs[which];
+  if (el) el.focus();
+}
+
+/* Wheel over the strip: its scrollbar is hidden, and a plain
+   vertical wheel does not scroll a horizontal overflow in
+   Chromium — translate it explicitly, only when the strip
+   can actually scroll further in the wheel's direction. */
+tabstrip.addEventListener("wheel", function (ev) {
+  if (ev.deltaX !== 0 || ev.deltaY === 0) return;
+  var maxLeft = tabstrip.scrollWidth - tabstrip.clientWidth;
+  var canScroll = ev.deltaY > 0 ? tabstrip.scrollLeft < maxLeft : tabstrip.scrollLeft > 0;
+  if (!canScroll) return;
+  tabstrip.scrollLeft += ev.deltaY;
+  ev.preventDefault();
+});
 
 function makeTab(tab) {
   var el = document.createElement("button");
@@ -1142,16 +1229,24 @@ function makeTab(tab) {
   var fav = document.createElement("span"); fav.className = "favicon";
   var spin = document.createElement("span"); spin.className = "spin";
   var tt = document.createElement("span"); tt.className = "tt";
+  /* Polish A3: the close control is NOT a nested interactive
+     element — it is a plain span (no role, no listener); the
+     TAB's own delegated click handler below recognizes a
+     press on it (closest(".x")) and closes, keeping the old
+     stopPropagation behaviour by simply not activating.
+     Keyboard users close with Ctrl+W / Delete, as before. */
   var x = document.createElement("span"); x.className = "x"; x.title = "Close tab";
-  x.setAttribute("role", "button"); x.setAttribute("aria-label", "Close tab");
+  x.setAttribute("aria-hidden", "true");
   x.innerHTML = '<svg viewBox="0 0 24 24" class="ic"><path d="M5 5l14 14M19 5L5 19"/></svg>'; /* constant markup only */
-  x.addEventListener("click", function (ev) {
-    ev.stopPropagation();
-    send({ t: "close_tab", tab: tab.id });
-  });
   el.appendChild(fav); el.appendChild(spin); el.appendChild(tt); el.appendChild(x);
   syncTabEl(el, tab);
-  el.addEventListener("click", function () {
+  el.addEventListener("click", function (ev) {
+    /* Polish A3: a press on the close span is delegated
+       here — close, never activate. */
+    if (ev.target && ev.target.closest && ev.target.closest(".x")) {
+      send({ t: "close_tab", tab: tab.id });
+      return;
+    }
     /* The tail click of a finished drag is not an
        activation (see suppressTabClickId above). */
     if (suppressTabClickId === tab.id) { suppressTabClickId = null; return; }
@@ -1172,7 +1267,7 @@ function makeTab(tab) {
      Escape and a window blur (both handled globally). */
   el.addEventListener("pointerdown", function (ev) {
     if (ev.button !== 0) return;
-    /* AUDIT 0.41.2 (Front C F4): a second pointer (a
+    /* A second pointer (a
        touch contact while the mouse holds a press) must
        neither hijack nor strand the first drag: only
        the primary pointer arms one, and arming retires
@@ -1183,7 +1278,7 @@ function makeTab(tab) {
     dragTab = { id: tab.id, el: el, startX: ev.clientX, active: false, insert: -1, before: null };
   });
   el.addEventListener("pointermove", function (ev) {
-    /* AUDIT 0.41.2 (Front C F5): capture is taken only
+    /* Capture is taken only
        past the threshold, so a press released OUTSIDE
        the window before it never delivers a pointerup
        here — without this guard the armed dragTab
@@ -1195,6 +1290,7 @@ function makeTab(tab) {
     if (!dragTab.active) {
       if (Math.abs(ev.clientX - dragTab.startX) < 6) return;
       dragTab.active = true;
+      measureDragGeom();
       el.classList.add("dragging");
       if (el.setPointerCapture && ev.pointerId !== undefined) {
         try { el.setPointerCapture(ev.pointerId); } catch (e) {}
@@ -1225,20 +1321,41 @@ function makeTab(tab) {
   el.addEventListener("contextmenu", function (ev) {
     ev.preventDefault();
     tabMenuTabId = tab.id;
+    tabMenuReturnEl = el;
     send({ t: "tab_menu_open", tab: tab.id, x: Math.round(ev.clientX), y: Math.round(ev.clientY) });
   });
-  /* Keyboard support on the tab itself: arrows move between
-     tabs, Delete closes. */
+  /* Keyboard support on the tab itself (ARIA tablist
+     pattern, polish A4/F19): Left/Right arrows move FOCUS
+     between tabs, cycling relative to THIS (focused) tab —
+     the command names the tab so the shell cycles from it,
+     not from the active tab — and activation follows focus
+     (the shell activates the landing tab; the strip's focus
+     reconciliation in __pico moves DOM focus to it).
+     Home/End jump to the ends. Delete closes this tab.
+     Shift+F10 / the ContextMenu key opens THIS tab's menu
+     (polish F10) — the keyboard opener the tab menu lacked;
+     its rows are focusable and arrow-operable like the
+     content menu's. */
   el.addEventListener("keydown", function (ev) {
     if (ev.key === "Delete") { send({ t: "close_tab", tab: tab.id }); }
-    if (ev.key === "ArrowRight" || ev.key === "ArrowLeft") {
-      send({ t: "cycle_tab", dir: ev.key === "ArrowRight" ? 1 : -1 });
+    else if (ev.key === "ArrowRight" || ev.key === "ArrowLeft") {
+      ev.preventDefault();
+      send({ t: "cycle_tab_from", tab: tab.id, dir: ev.key === "ArrowRight" ? 1 : -1 });
+    }
+    else if (ev.key === "Home") { ev.preventDefault(); focusStripTab(0); }
+    else if (ev.key === "End") { ev.preventDefault(); focusStripTab(-1); }
+    else if ((ev.shiftKey && ev.key === "F10") || ev.key === "ContextMenu") {
+      ev.preventDefault();
+      tabMenuTabId = tab.id;
+      tabMenuReturnEl = el;
+      var r = el.getBoundingClientRect();
+      send({ t: "tab_menu_open", tab: tab.id, x: Math.round(r.left), y: Math.round(r.bottom) });
     }
   });
   return el;
 }
 
-/* AUDIT 0.34.2 — per-section render guards (blast radius).
+/* Per-section render guards (blast radius).
    A snapshot application is a sequence of independent
    section renders (tabs, picker, teleport, downloads,
    context menu, …). Through 0.34.1 an exception in ANY of
@@ -1293,8 +1410,13 @@ window.__pico = function (s) {
   }
 };
 
-function picoApply(s) {
-  state = s;
+/* picoApply section renderers (split for readability: the
+   snapshot applier used to be one ~280-line function; each
+   renderer below owns one surface and runs in the same
+   order picoApply always ran them). */
+
+/* Shell health, theme attributes and the version badge. */
+function applyShellChrome(s) {
   /* Shell health: a snapshot arrived, so the shell IS connected
      — clear the self-diagnosis strip if it ever showed (but
      never wipe a section-error strip: that one clears when
@@ -1311,8 +1433,12 @@ function picoApply(s) {
   /* Badge shows the display version (0.32: the name the
      user gives the release) — the static badge and the
      snapshot-driven badge must agree. */
-  document.getElementById("ver").textContent = String(s.version || "0.41.5");
-  /* Tabs: KEYED reconciliation (AUDIT V28 A1-L6) — an existing
+  document.getElementById("ver").textContent = String(s.version || "__PICO_VERSION__");
+}
+
+/* Tabs: keyed reconciliation of the strip. */
+function renderTabs(s) {
+  /* Tabs: KEYED reconciliation — an existing
      tab's element is updated in place and only moved (via
      insertBefore) when its position actually changes (A1-S1);
      departed tabs are removed; new tabs are created. The v27
@@ -1347,13 +1473,18 @@ function picoApply(s) {
     /* A1-S1: the element is already in place when it sits in
        the strip directly after the previous tab of the new
        order (or first, for the first tab) — skip the move
-       entirely then; otherwise insert it before the new-tab
-       button anchor. */
+       entirely then; otherwise append it into the strip.
+       (REMASTER 03-F5: the new-tab button is no longer a
+       strip child — it sits after the strip in the top row,
+       pinned outside the scroll area — so it can no longer
+       serve as the insertion anchor; appending into the
+       strip lands the tab in the same place, after the
+       previous tab of the new order.) */
     var tabInPlace = tabEl.parentNode === tabstrip &&
       (prevTabEl ? tabEl.previousElementSibling === prevTabEl
                  : (tabEl.previousElementSibling === null ||
                     tabEl.previousElementSibling === tabDropEl));
-    if (!tabInPlace) tabstrip.insertBefore(tabEl, newtabBtn);
+    if (!tabInPlace) tabstrip.appendChild(tabEl);
     prevTabEl = tabEl;
   }
   for (var goneId in existingTabs) {
@@ -1392,11 +1523,23 @@ function picoApply(s) {
      just above on every ordinary snapshot (badge updates…). */
   if (s.active !== lastActiveTabId) {
     lastActiveTabId = s.active;
+    /* Focus follows activation: when DOM focus sits on a tab
+       element, it moves to the newly active tab — otherwise
+       arrow-key cycling keeps firing from the origin tab and
+       can never advance past the next one. */
+    var aeNow = document.activeElement;
+    if (activeEl && aeNow && aeNow.classList && aeNow.classList.contains("tab") && aeNow !== activeEl) {
+      try { activeEl.focus(); } catch (e) {}
+    }
     if (activeEl && activeEl.scrollIntoView) {
       try { activeEl.scrollIntoView({ block: "nearest", inline: "nearest" }); } catch (e) {}
     }
   }
-  /* Address (AUDIT V26, defects D7/D4): never stomp text the
+}
+
+/* Address field sync and the Reload/Stop morph. */
+function renderAddress(s) {
+  /* Address: never stomp text the
      user is actively editing. The snapshot's address is the
      tab's LIVE URL (SourceChanged-fed); while the input is
      focused with unsent edits, the stored value moves on
@@ -1431,6 +1574,25 @@ function picoApply(s) {
        explicitly so the resynced text is ready to replace. */
     if (addr.select) { try { addr.select(); } catch (e) {} }
   }
+  /* Polish F2 (UX): while the ACTIVE tab is loading, the
+     Reload button is a Stop button (icon + title + verb). */
+  var activeTabRec = null;
+  (s.tabs || []).forEach(function (t) { if (t.id === s.active) activeTabRec = t; });
+  var reloadBtn = document.getElementById("reload");
+  var wantStop = !!(activeTabRec && activeTabRec.loading);
+  if (reloadBtn.dataset.stop !== (wantStop ? "1" : "")) {
+    reloadBtn.dataset.stop = wantStop ? "1" : "";
+    reloadBtn.title = wantStop ? "Stop loading" : "Reload (Ctrl+R)";
+    reloadBtn.setAttribute("aria-label", wantStop ? "Stop loading" : "Reload");
+    reloadBtn.innerHTML = wantStop
+      ? '<svg viewBox="0 0 24 24" class="ic"><path d="M5 5l14 14M19 5L5 19"/></svg>'
+      : '<svg viewBox="0 0 24 24" class="ic"><path d="M20 12a8 8 0 1 1-2.34-5.66M20 3v4h-4"/></svg>';
+  }
+}
+
+/* Nav buttons, service/Shield/Lite badges, the palette
+   picker, Teleport and the error bar. */
+function renderStatus(s) {
   document.getElementById("back").disabled = !s.canBack;
   document.getElementById("fwd").disabled = !s.canForward;
   var svc = document.getElementById("svc-badge");
@@ -1442,9 +1604,21 @@ function picoApply(s) {
   }
   var sh = document.getElementById("shield");
   sh.setAttribute("aria-pressed", s.shieldOn ? "true" : "false");
-  sh.title = s.shieldOn
-    ? "Shield is ON — click to turn off"
-    : "Shield is OFF — click to turn on";
+  /* On but listless is NOT the protected look: the class
+     strips the pressed/glow treatment and shows the warn
+     dot instead (CSS above). Off, or on with an engine,
+     renders exactly as before. */
+  sh.classList.toggle("shield-unavailable", !!(s.shieldOn && s.shieldAvailable === false));
+  /* Polish F7: when Shield is on but no engine is installed
+     (lists missing), the title/aria must say so — not "ON". */
+  sh.title = !s.shieldOn
+    ? "Shield is OFF — click to turn on"
+    : (s.shieldAvailable === false)
+      ? "Shield is ON but its filter lists are missing — not protecting yet; still retrying. Click to turn off"
+      : "Shield is ON — click to turn off";
+  sh.setAttribute("aria-label", s.shieldOn && s.shieldAvailable === false
+    ? "Shield on but filter lists missing, not protecting"
+    : "Toggle Shield ad blocker");
   var shb = document.getElementById("shield-badge");
   if (s.shieldOn && s.blockedTotal > 0) {
     shb.classList.add("on");
@@ -1476,11 +1650,13 @@ function picoApply(s) {
   var wantPpOpen = !!s.paletteOpen;
   if (wantPpOpen !== ppOpen) {
     ppOpen = wantPpOpen;
+    if (ppOpen) ppReturnEl = document.getElementById("palette");
     document.getElementById("ppanel").classList.toggle("on", ppOpen);
     document.getElementById("pp-backdrop").classList.toggle("on", ppOpen);
     document.getElementById("palette").setAttribute("aria-expanded", ppOpen ? "true" : "false");
+    if (!ppOpen) returnFocusIfOrphaned(ppReturnEl || document.getElementById("palette"), document.getElementById("ppanel"));
   }
-  /* Teleport (v26, AUDIT V28 A1-H1): the open state is
+  /* Teleport (v26): the open state is
      APP-OWNED and rides the snapshot (`teleportOpen`), exactly
      like the picker's — Rust closes the panel on navigation,
      tab switch and conversion, and the chrome now MIRRORS that
@@ -1499,6 +1675,7 @@ function picoApply(s) {
       if (ppOpen) closePalette();
       if (s.teleport) renderTeleport(s.teleport);
       tpOpen = true;
+      tpReturnEl = document.getElementById("teleport");
       document.getElementById("tpanel").classList.add("on");
       document.getElementById("tp-backdrop").classList.add("on");
       document.getElementById("teleport").setAttribute("aria-expanded", "true");
@@ -1508,6 +1685,7 @@ function picoApply(s) {
       document.getElementById("tpanel").classList.remove("on");
       document.getElementById("tp-backdrop").classList.remove("on");
       document.getElementById("teleport").setAttribute("aria-expanded", "false");
+      returnFocusIfOrphaned(tpReturnEl || document.getElementById("teleport"), document.getElementById("tpanel"));
     }
   } else if (wantTpOpen && s.teleport) {
     /* Still open, fresh payload (a re-request while open). */
@@ -1546,6 +1724,14 @@ function picoApply(s) {
     err.classList.remove("on");
     err.textContent = "";
   }
+}
+
+function picoApply(s) {
+  state = s;
+  applyShellChrome(s);
+  renderTabs(s);
+  renderAddress(s);
+  renderStatus(s);
 }
 
 /* --- Teleport panel (v26) ---------------------------------------------
@@ -1594,7 +1780,7 @@ function renderTeleport(tp) {
   urlInput.style.display = hasUrl ? "" : "none";
   copyBtn.style.display = hasUrl ? "" : "none";
   urlInput.value = tp.url || "";
-  /* AUDIT V26 (D1): the field never hides the URL's start —
+  /* The field never hides the URL's start —
      the full string rides the tooltip, a click selects all
      (below), and the scroll is pinned HOME after rendering:
      an overflow that auto-scrolled to the end was part of
@@ -1614,6 +1800,7 @@ function closeTeleport() {
   document.getElementById("tpanel").classList.remove("on");
   document.getElementById("tp-backdrop").classList.remove("on");
   document.getElementById("teleport").setAttribute("aria-expanded", "false");
+  returnFocusIfOrphaned(tpReturnEl || document.getElementById("teleport"), document.getElementById("tpanel"));
   send({ t: "teleport_close" });
 }
 
@@ -1631,7 +1818,7 @@ document.getElementById("tp-copy").addEventListener("click", function () {
   var urlInput = document.getElementById("tp-url");
   var btn = document.getElementById("tp-copy");
   var text = urlInput.value;
-  /* AUDIT V28 A1-L7: "Copied" (and the Rust-side log line) only
+  /* "Copied" (and the Rust-side log line) only
      on an actual success — the v27 handler reported success on
      every path, including clipboard rejection + fallback
      failure, leaving the user with an empty clipboard and a
@@ -1676,7 +1863,7 @@ var ppRenderKey = "";
 
 function renderPicker(s) {
   if (!s.themes || !s.themes.length) return;
-  /* AUDIT V28 A3-LOW-1: the rebuild key is the CATALOGUE (ids +
+  /* The rebuild key is the CATALOGUE (ids +
      names + slot hexes), not the selection. A palette switch
      used to rebuild the whole grid just to move `aria-pressed`,
      destroying the focused card mid-interaction; the selection
@@ -1730,6 +1917,7 @@ function closePalette() {
   document.getElementById("ppanel").classList.remove("on");
   document.getElementById("pp-backdrop").classList.remove("on");
   document.getElementById("palette").setAttribute("aria-expanded", "false");
+  returnFocusIfOrphaned(ppReturnEl || document.getElementById("palette"), document.getElementById("ppanel"));
   send({ t: "palette_close" });
 }
 
@@ -1773,6 +1961,23 @@ var dpOpen = false;
    from the snapshot's notice, like dpOpen. */
 var dlToastSeq = 0;
 var dlToastShown = false;
+/* Shell notice (tab-cap / bookmark-cap refusals): its OWN
+   lifecycle, distinct from download notices — separate seq,
+   a ~6 s auto-expiry, retirement when any panel opens, and
+   a dedicated dismiss verb the Rust side clears state on. */
+var shellNoticeSeq = 0;
+var shellNoticeShown = false;
+var shellNoticeTimer = null;
+function dismissShellNotice(notify) {
+  if (!shellNoticeShown) return;
+  shellNoticeShown = false;
+  if (shellNoticeTimer !== null) { clearTimeout(shellNoticeTimer); shellNoticeTimer = null; }
+  var toast = document.getElementById("dl-toast");
+  toast.classList.remove("on");
+  toast.classList.remove("shell-notice");
+  toast.title = "Open Downloads";
+  if (notify) send({ t: "shell_notice_dismiss" });
+}
 
 function sendDl(payload) {
   var obj = { kind: "dl" };
@@ -1818,7 +2023,7 @@ var suggestGen = 0;        /* bumped on every input event (0.41.2) */
 var suggestPaintGen = -1;  /* the generation the painted rows answer */
 
 function closeSuggest(notify) {
-  /* AUDIT 0.41.2 (Front B F6): a pending debounce timer
+  /* A pending debounce timer
      dies with the close — through 0.41.0 Escape closed
      the dropdown and the timer fired anyway 60ms later,
      its answer passing both staleness guards (same
@@ -1927,7 +2132,7 @@ suggestListEl.addEventListener("mousedown", function (ev) {
 });
 
 function acceptSuggest(idx) {
-  /* AUDIT 0.41.2 (Front B F7): rows painted for an
+  /* Rows painted for an
      older query are not acceptable — during the 60ms
      debounce window the box already holds a newer
      query, and accepting a stale row navigates
@@ -2004,14 +2209,19 @@ function syncDownloads(s) {
       if (ppOpen) closePalette();
       if (tpOpen || tpAwaiting) closeTeleport();
       dpOpen = true;
+      dpReturnEl = document.getElementById("downloads");
       document.getElementById("dpanel").classList.add("on");
       document.getElementById("downloads").setAttribute("aria-expanded", "true");
     } else {
       dpOpen = false;
       document.getElementById("dpanel").classList.remove("on");
       document.getElementById("downloads").setAttribute("aria-expanded", "false");
+      returnFocusIfOrphaned(dpReturnEl || document.getElementById("downloads"), document.getElementById("dpanel"));
     }
   }
+  /* A panel opening retires a showing shell notice instead
+     of painting over the panel. */
+  if ((wantOpen || ppOpen || tpOpen) && shellNoticeShown) dismissShellNotice(true);
   /* Toast: the notice mirrors like the panel — app-owned
      open state plus a sequence number. A NEW sequence
      (re)renders the pill and pulses the badge once; the
@@ -2024,6 +2234,17 @@ function syncDownloads(s) {
   if (notice && notice.open && !wantOpen) {
     if (notice.seq !== dlToastSeq) {
       dlToastSeq = notice.seq;
+      /* A download notice displaces a showing shell notice
+         locally (no dismiss verb — the shell notice is not
+         consumed; its seq resets so a later snapshot can
+         paint it again once this notice retires). */
+      if (shellNoticeShown) {
+        shellNoticeShown = false;
+        shellNoticeSeq = 0;
+        if (shellNoticeTimer !== null) { clearTimeout(shellNoticeTimer); shellNoticeTimer = null; }
+        toast.classList.remove("shell-notice");
+        toast.title = "Open Downloads";
+      }
       var blocked = notice.kind === "blocked";
       var failedNotice = notice.kind === "failed";
       document.getElementById("dl-toast-lead").textContent =
@@ -2044,6 +2265,40 @@ function syncDownloads(s) {
     toast.classList.remove("on");
     dlToastShown = false;
   }
+  /* Polish F9/F11: the shell notice rides the SAME toast
+     pill when no download notice is showing — refusals
+     (tab cap, bookmark cap) get the existing notice
+     channel, no new UI. Distinguishable by its lead text,
+     and it does not retire on the download notice's timers:
+     it stays until the next snapshot without it or a newer
+     notice; a click dismisses it locally like the toast. */
+  var shellNotice = s.shellNotice || null;
+  if (shellNotice && !(notice && notice.open) && !wantOpen && !ppOpen && !tpOpen) {
+    if (shellNotice.seq !== shellNoticeSeq) {
+      shellNoticeSeq = shellNotice.seq;
+      shellNoticeShown = true;
+      document.getElementById("dl-toast-lead").textContent =
+        shellNotice.kind === "tab-cap" ? "Tab limit reached"
+        : shellNotice.kind === "bookmark-cap" ? "Bookmark limit reached"
+        : shellNotice.kind === "bookmark-secret" ? "Can't bookmark this page"
+        : "Notice";
+      document.getElementById("dl-toast-name").textContent = shellNotice.text || "";
+      toast.classList.add("warn");
+      toast.classList.add("shell-notice");
+      toast.title = "Dismiss";
+      toast.classList.add("on");
+      if (shellNoticeTimer !== null) clearTimeout(shellNoticeTimer);
+      shellNoticeTimer = setTimeout(function () {
+        shellNoticeTimer = null;
+        dismissShellNotice(true);
+      }, 6000);
+    }
+  } else if (!shellNotice) {
+    /* Rust cleared it (our dismiss landed, or a success
+       retired it): mirror the clear locally, no verb. */
+    shellNoticeSeq = 0;
+    if (shellNoticeShown) dismissShellNotice(false);
+  }
   /* Global default connections: never revalue while focused. */
   var defSel = document.getElementById("dl-default-conn");
   var defConn = snap.settings.default_connections;
@@ -2060,25 +2315,16 @@ function syncDownloads(s) {
       defSel.value = String(defConn);
     }
   }
-  /* Task rows via the shared renderer. While a row's conn
-     select holds focus, its value + focus are restored
-     after the re-render so a snapshot can never revalue
-     the select the user is interacting with. */
-  var list = document.getElementById("dl-list");
-  var focusConnId = null;
-  var focusConnVal = null;
-  var ae = document.activeElement;
-  if (ae && list.contains(ae) && ae.classList && ae.classList.contains("dl-conn")) {
-    focusConnId = ae.getAttribute("data-dl-id");
-    focusConnVal = ae.value;
-  }
-  list.innerHTML = DlRows.renderTaskList(snap, "popover");
-  if (focusConnId !== null) {
-    var sel = list.querySelector('select.dl-conn[data-dl-id="' + focusConnId + '"]');
-    if (sel) {
-      sel.value = focusConnVal;
-      try { sel.focus(); } catch (e) {}
-    }
+  /* Task rows via the shared renderer's keyed
+     reconciliation (research 08 G1/R1+R2): unchanged rows
+     keep their DOM nodes, so a focused conn select is
+     never revalued or rebuilt — the old save/restore
+     scaffold is retired. While the popover is CLOSED the
+     list render is skipped entirely; it renders once on
+     open (badges/toast above read the snapshot, not the
+     list DOM, so nothing visible changes). */
+  if (dpOpen) {
+    DlRows.syncTaskList(document.getElementById("dl-list"), snap, "popover");
   }
   document.getElementById("dl-empty").classList.toggle("on", snap.tasks.length === 0);
   /* Aggregate speed (0.35): with 2+ tasks downloading,
@@ -2117,6 +2363,7 @@ function closeDownloads() {
   dpOpen = false;
   document.getElementById("dpanel").classList.remove("on");
   document.getElementById("downloads").setAttribute("aria-expanded", "false");
+  returnFocusIfOrphaned(dpReturnEl || document.getElementById("downloads"), document.getElementById("dpanel"));
   sendDl({ action: "close-panel" });
 }
 
@@ -2131,6 +2378,10 @@ document.getElementById("dp-close").addEventListener("click", function () { clos
    downloads page in response (0.34: the single
    dismiss-notice verb replaces the per-kind routing). */
 document.getElementById("dl-toast").addEventListener("click", function () {
+  /* A shell notice dismisses ONLY: no downloads dismiss
+     verb, no Downloads page. A download notice keeps the
+     path below. */
+  if (shellNoticeShown) { dismissShellNotice(true); return; }
   document.getElementById("dl-toast").classList.remove("on");
   dlToastShown = false;
   sendDl({ action: "dismiss-notice" });
@@ -2216,6 +2467,43 @@ function closeCtxMenu() {
   send({ t: "ctx_close" });
 }
 
+/* Polish F10: keyboard operation for Pico's menus. Rows
+   are focusable (roving tabindex), ArrowUp/Down moves
+   between enabled rows (wrapping), Enter/Space activates
+   the focused row (its existing click listener runs), and
+   opening a menu focuses its first enabled row. Escape
+   still dismisses through the document chain. */
+function wireCtxMenu(el) {
+  var rows = Array.prototype.slice.call(el.querySelectorAll(".ctx-row:not(.off)"));
+  rows.forEach(function (row, i) {
+    row.tabIndex = i === 0 ? 0 : -1;
+    row.addEventListener("keydown", function (ev) {
+      var idx = rows.indexOf(row);
+      if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
+        ev.preventDefault();
+        var d = ev.key === "ArrowDown" ? 1 : -1;
+        var next = rows[(idx + d + rows.length) % rows.length];
+        rows.forEach(function (r) { r.tabIndex = -1; });
+        next.tabIndex = 0;
+        next.focus();
+      } else if (ev.key === "Enter" || ev.key === " ") {
+        ev.preventDefault();
+        row.click();
+      } else if (ev.key === "Home") {
+        ev.preventDefault();
+        if (rows[0]) rows[0].focus();
+      } else if (ev.key === "End") {
+        ev.preventDefault();
+        if (rows.length) rows[rows.length - 1].focus();
+      }
+    });
+  });
+}
+function focusFirstCtxRow(el) {
+  var row = el.querySelector(".ctx-row:not(.off)");
+  if (row) row.focus();
+}
+
 function syncContextMenu(s) {
   var el = document.getElementById("ctxmenu");
   var cm = s.contextMenu;
@@ -2242,6 +2530,7 @@ function syncContextMenu(s) {
       var row = document.createElement("div");
       row.className = "ctx-row" + (item.enabled ? "" : " off");
       row.setAttribute("role", "menuitem");
+      if (item.enabled) row.tabIndex = -1;
       if (!item.enabled) row.setAttribute("aria-disabled", "true");
       var label = document.createElement("span");
       label.className = "ctx-label";
@@ -2260,9 +2549,19 @@ function syncContextMenu(s) {
       }
       el.appendChild(row);
     });
+    /* Keyboard wiring lives at BUILD time (inside this
+       signature-change block, with the click listeners):
+       wiring per snapshot stacked duplicate keydown
+       listeners on the same rows, and one Enter/Space
+       pick then fired once per accumulated listener. The
+       roving-tabindex reset inside wireCtxMenu likewise
+       runs only here, never per snapshot. */
+    wireCtxMenu(el);
   }
+  var wasOpen = ctxOpen;
   el.classList.add("on");
   ctxOpen = true;
+  if (!wasOpen) focusFirstCtxRow(el);
 }
 
 /* --- Tab context menu (0.41.0) --------------------------------------
@@ -2275,7 +2574,9 @@ function syncContextMenu(s) {
    A pick is a TAB body naming the right-clicked tab
    (tabMenuTabId): move_left/move_right ride the
    `move-step` verb, open_new_pico the `open-in-new-pico`
-   verb. The pick hides the menu locally; the app retires
+   verb, and reopen_closed the argument-free
+   `reopen-closed` verb (it acts on the shell's
+   closed-tab stack, not on the right-clicked tab). The pick hides the menu locally; the app retires
    its own state when the pick executes and the next
    snapshot confirms. A dismissal (Escape, outside
    pointerdown) tells Rust with {t:"tab_menu_close"} — a
@@ -2288,6 +2589,7 @@ function closeTabMenu() {
   if (!tabCtxOpen) return;
   tabCtxOpen = false;
   document.getElementById("tabmenu").classList.remove("on");
+  restoreTabMenuFocus();
   send({ t: "tab_menu_close" });
 }
 
@@ -2295,9 +2597,11 @@ function syncTabMenu(s) {
   var el = document.getElementById("tabmenu");
   var cm = s.tabContextMenu;
   if (!cm) {
+    var wasTabCtxOpen = tabCtxOpen;
     el.classList.remove("on");
     tabCtxOpen = false;
     tabCtxSig = "";
+    if (wasTabCtxOpen) restoreTabMenuFocus();
     return;
   }
   var sig = JSON.stringify([cm.x, cm.y, cm.items]);
@@ -2317,6 +2621,7 @@ function syncTabMenu(s) {
       var row = document.createElement("div");
       row.className = "ctx-row" + (item.enabled ? "" : " off");
       row.setAttribute("role", "menuitem");
+      if (item.enabled) row.tabIndex = -1;
       if (!item.enabled) row.setAttribute("aria-disabled", "true");
       var label = document.createElement("span");
       label.className = "ctx-label";
@@ -2327,23 +2632,39 @@ function syncTabMenu(s) {
           var id = tabMenuTabId;
           el.classList.remove("on");
           tabCtxOpen = false;
+          restoreTabMenuFocus();
           if (item.id === "move_left") sendTab({ action: "move-step", tab: id, dir: -1 });
           else if (item.id === "move_right") sendTab({ action: "move-step", tab: id, dir: 1 });
           else if (item.id === "open_new_pico") sendTab({ action: "open-in-new-pico", tab: id });
+          else if (item.id === "reopen_closed") sendTab({ action: "reopen-closed" });
         });
       }
       el.appendChild(row);
     });
+    /* Wired once at build time, like the content menu's
+       rows (see syncContextMenu) — never per snapshot. */
+    wireCtxMenu(el);
   }
+  var wasTabOpen = tabCtxOpen;
   el.classList.add("on");
   tabCtxOpen = true;
+  if (!wasTabOpen) {
+    if (!tabMenuReturnEl && tabMenuTabId !== null && tabMenuTabId !== undefined) {
+      tabMenuReturnEl = tabstrip.querySelector('.tab[data-tab-id="' + tabMenuTabId + '"]');
+    }
+    focusFirstCtxRow(el);
+  }
 }
 
 /* --- commands ------------------------------------------------------- */
 newtabBtn.addEventListener("click", function () { send({ t: "new_tab" }); });
 document.getElementById("back").addEventListener("click", function () { send({ t: "back" }); });
 document.getElementById("fwd").addEventListener("click", function () { send({ t: "forward" }); });
-document.getElementById("reload").addEventListener("click", function () { send({ t: "reload" }); });
+document.getElementById("reload").addEventListener("click", function () {
+  var btn = document.getElementById("reload");
+  if (btn.dataset.stop === "1") send({ t: "stop_load" });
+  else send({ t: "reload" });
+});
 document.getElementById("home").addEventListener("click", function () { send({ t: "home" }); });
 document.getElementById("openfile").addEventListener("click", function () { send({ t: "open_file" }); });
 /* Branding: the byline in the brand block opens the author's
@@ -2376,7 +2697,7 @@ topbar.addEventListener("dblclick", function (ev) {
 
 addr.addEventListener("input", function () {
   addrDirty = true;
-  /* AUDIT 0.41.2 (Front B F7): a new keystroke retires
+  /* A new keystroke retires
      the painted rows' authority (see acceptSuggest)
      and any keyboard selection into them. */
   suggestGen++;
@@ -2462,7 +2783,7 @@ window.addEventListener("blur", function () { if (dragTab) endDrag(); });
 document.addEventListener("keydown", function (ev) {
   /* Escape cancels an in-flight tab drag first (0.41.0):
      the drag restores, no body is sent. */
-  /* AUDIT 0.41.2 (Front C S2): Escape cancels an ARMED
+  /* Escape cancels an ARMED
      press too, not only an active drag — through
      0.41.0 a sub-threshold press survived Escape and a
      later 6px move started the drag the user had just
@@ -2474,6 +2795,13 @@ document.addEventListener("keydown", function (ev) {
   if (ev.key === "Escape" && dpOpen) { closeDownloads(); return; }
   if (ev.key === "Escape" && ppOpen) { closePalette(); return; }
   if (ev.key === "Escape" && (tpOpen || tpAwaiting)) { closeTeleport(); return; }
+  /* Polish F2 (UX): Escape's LAST job — when no UI layer
+     claimed it above, stop the active tab's load. */
+  if (ev.key === "Escape") {
+    var at = null;
+    if (state) (state.tabs || []).forEach(function (t) { if (t.id === state.active) at = t; });
+    if (at && at.loading) { send({ t: "stop_load" }); return; }
+  }
   var mod = ev.ctrlKey || ev.metaKey;
   /* 0.41.0: Ctrl+Shift+PageUp / PageDown moves the ACTIVE
      tab one position (clamped at the ends by core). No
@@ -2487,6 +2815,7 @@ document.addEventListener("keydown", function (ev) {
     ev.preventDefault();
     if (state) sendTab({ action: "move-step", tab: state.active, dir: ev.key === "PageUp" ? -1 : 1 });
   }
+  else if (mod && ev.shiftKey && (ev.key === "t" || ev.key === "T")) { ev.preventDefault(); sendTab({ action: "reopen-closed" }); }
   else if (mod && (ev.key === "t" || ev.key === "T")) { ev.preventDefault(); send({ t: "new_tab" }); }
   else if (mod && (ev.key === "w" || ev.key === "W")) {
     ev.preventDefault();
@@ -2507,6 +2836,7 @@ document.addEventListener("keydown", function (ev) {
   else if (ev.key === "F5") { ev.preventDefault(); send({ t: "reload" }); }
   else if (ev.altKey && ev.key === "ArrowLeft") { ev.preventDefault(); send({ t: "back" }); }
   else if (ev.altKey && ev.key === "ArrowRight") { ev.preventDefault(); send({ t: "forward" }); }
+  else if (ev.altKey && ev.key === "Home") { ev.preventDefault(); send({ t: "home" }); }
 });
 
 send({ t: "ready" });

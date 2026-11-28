@@ -25,24 +25,28 @@ use pico_core::core::ipc::SocialSite;
 fn start_at_start() -> Requester {
     Requester {
         is_start_tab: true,
+        is_internal_tab: true,
         current_url: "pico://start".to_string(),
     }
 }
 fn start_at_start_slash() -> Requester {
     Requester {
         is_start_tab: true,
+        is_internal_tab: true,
         current_url: "pico://start/".to_string(),
     }
 }
 fn start_at_website() -> Requester {
     Requester {
         is_start_tab: true,
+        is_internal_tab: true,
         current_url: "https://example.com/".to_string(),
     }
 }
 fn other_at_website() -> Requester {
     Requester {
         is_start_tab: false,
+        is_internal_tab: false,
         current_url: "https://example.com/".to_string(),
     }
 }
@@ -51,6 +55,7 @@ fn other_at_start() -> Requester {
     // the start page) — the gate must deny it anyway.
     Requester {
         is_start_tab: false,
+        is_internal_tab: false,
         current_url: "pico://start".to_string(),
     }
 }
@@ -101,6 +106,61 @@ fn recent_valid_index_opens_the_path_via_both_transports() {
 }
 
 #[test]
+fn ipc_parser_rejects_unknown_fields_and_duplicate_keys() {
+    // Worker F (research 10 §3.3): parse_ipc is at family
+    // strictness — an extra field or a repeated top-level key
+    // is Malformed, never silently tolerated / last-wins.
+    let r = recents();
+    for body in [
+        r#"{"kind":"action","action":"pick-file","extra":1}"#,
+        r#"{"kind":"action","action":"recent","action":"recents-clear","index":0}"#,
+        r#"{"kind":"action","kind":"action","action":"pick-file"}"#,
+    ] {
+        assert_eq!(
+            dispatch(&ipc(body), &start_at_start(), &r),
+            Decision::Deny(DenyReason::Malformed),
+            "{body} must be denied as malformed"
+        );
+    }
+}
+
+#[test]
+fn ipc_parser_still_accepts_every_valid_action_shape() {
+    // The strictness parity above must not break any
+    // currently-valid message: one body per action verb,
+    // in the exact shapes the start page emits.
+    let r = recents();
+    for (body, want) in [
+        (
+            r#"{"kind":"action","action":"pick-file"}"#,
+            Decision::OpenPicker,
+        ),
+        (
+            r#"{"kind":"action","action":"recent","index":1}"#,
+            Decision::OpenRecent(PathBuf::from(&r[1])),
+        ),
+        (
+            r#"{"kind":"action","action":"recent-remove","index":"0"}"#,
+            Decision::RemoveRecent(0),
+        ),
+        (
+            r#"{"kind":"action","action":"recents-clear"}"#,
+            Decision::ClearRecents,
+        ),
+        (
+            r#"{"kind":"action","action":"stats-reset"}"#,
+            Decision::ResetStats,
+        ),
+        (
+            r#"{"kind":"action","action":"recents-visibility","hidden":true}"#,
+            Decision::SetRecentsHidden(true),
+        ),
+    ] {
+        assert_eq!(dispatch(&ipc(body), &start_at_start(), &r), want, "{body}");
+    }
+}
+
+#[test]
 fn pick_file_opens_the_picker_via_both_transports() {
     let r = recents();
     assert_eq!(
@@ -127,6 +187,7 @@ fn pick_file_opens_the_picker_via_both_transports() {
     ] {
         let req = Requester {
             is_start_tab: true,
+            is_internal_tab: true,
             current_url: spelling.to_string(),
         };
         assert_eq!(
@@ -137,6 +198,7 @@ fn pick_file_opens_the_picker_via_both_transports() {
     }
     let dotted = Requester {
         is_start_tab: true,
+        is_internal_tab: true,
         current_url: "pico://start.".to_string(),
     };
     assert_eq!(
@@ -165,6 +227,50 @@ fn service_opens_via_both_transports() {
         dispatch(&url("http://localhost:5173/"), &start_at_start(), &r),
         want
     );
+}
+
+#[test]
+fn service_opens_from_the_history_tab_but_nothing_else_does() {
+    // ROUND 3 (history background-open): the History page posts
+    // the same service action as the start page (Ctrl/middle-
+    // click opens a background tab). An internal tab showing
+    // the history page is admitted for Service ONLY — every
+    // other action kind still needs the start tab on the start
+    // page — and a web-content requester is denied as before.
+    let r = recents();
+    let history_tab = Requester {
+        is_start_tab: false,
+        is_internal_tab: true,
+        current_url: "pico://history".to_string(),
+    };
+    assert_eq!(
+        dispatch(
+            &ipc(
+                r#"{"kind":"action","action":"service","url":"http://localhost:5173/","open":"background"}"#
+            ),
+            &history_tab,
+            &r
+        ),
+        Decision::OpenService("http://localhost:5173/".to_string())
+    );
+    assert!(matches!(
+        dispatch(
+            &ipc(r#"{"kind":"action","action":"pick-file"}"#),
+            &history_tab,
+            &r
+        ),
+        Decision::Deny(_)
+    ));
+    assert!(matches!(
+        dispatch(
+            &ipc(
+                r#"{"kind":"action","action":"service","url":"http://localhost:5173/","open":"background"}"#
+            ),
+            &other_at_website(),
+            &r
+        ),
+        Decision::Deny(_)
+    ));
 }
 
 #[test]
@@ -712,10 +818,12 @@ fn v26_converted_start_tab_loses_the_gate() {
     let r = recents();
     let before = Requester {
         is_start_tab: true,
+        is_internal_tab: true,
         current_url: "pico://start".to_string(),
     };
     let after = Requester {
         is_start_tab: false,
+        is_internal_tab: false,
         current_url: "https://www.google.com/search?q=hello".to_string(),
     };
     for src in [

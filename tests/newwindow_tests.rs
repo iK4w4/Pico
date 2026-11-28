@@ -146,8 +146,25 @@ fn the_shell_wires_the_pure_router_and_logs_decisions() {
     // Source pins: the event arm must call the pure function
     // (not re-implement the policy inline, as v21 did) and must
     // log both outcomes.
-    let app = std::fs::read_to_string(format!("{}/src/app.rs", env!("CARGO_MANIFEST_DIR")))
-        .expect("read src/app.rs");
+    let app = {
+        let root = env!("CARGO_MANIFEST_DIR");
+        let mut out = String::new();
+        for rel in [
+            "src/app.rs",
+            "src/app/attach.rs",
+            "src/app/dlevents.rs",
+            "src/app/visglue.rs",
+        ] {
+            out.push_str(
+                &std::fs::read_to_string(format!("{root}/{rel}")).expect("read app module"),
+            );
+            out.push('\n');
+        }
+        // The split child modules declare moved items
+        // pub(super); the pins scan plain `fn` shapes.
+        out = out.replace("pub(super) fn ", "fn ");
+        out
+    };
     assert!(
         app.contains("route_new_window(&raw_url)"),
         "the NewWindow event arm must use core::addr::route_new_window"

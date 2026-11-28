@@ -19,7 +19,7 @@
      set. A contract test greps both pages: a raw shadow
      literal cannot come back.
 
-   v27 (AUDIT V27-A): THE THEME SYSTEM. Through v26 this file
+   v27: THE THEME SYSTEM. Through v26 this file
    carried two hand-written [data-theme] blocks for the single
    violet palette. The user supplied NINE palettes in v27 (SEVEN more in 0.31) and asked
    for all of them as switchable themes, so the per-theme
@@ -56,6 +56,11 @@
   --neu-pressed: inset 3px 3px 8px var(--shadow-dark), inset -3px -3px 8px var(--shadow-light);
   --neu-focus: 0 0 8px 0 var(--focus-glow);
   --neu-focus-ring: 0 0 0 2px var(--focus-outline);
+  /* Palette-dot ring (chrome picker): a subtle neutral inset
+     ring so pale dots on pale cards and deep dots on deep
+     cards stay visible in every derivation. Theme-independent
+     geometry, like the rest of this block. */
+  --neu-pdot-ring: inset 0 0 0 1px rgba(128,128,128,.45);
   /* --danger lives in the generated theme blocks: it is a
      per-palette step (accent-2 where the stack supplies one,
      a standing red hue otherwise). */
@@ -94,6 +99,19 @@ button {
   padding: 0;
   cursor: pointer;
 }
+
+/* The hidden attribute must win over every author display
+   rule (flex / inline-flex heads and buttons toggle it):
+   without this guard the UA's normal [hidden] declaration
+   loses the cascade to any author display declaration and
+   "hidden" sections stay visible. */
+[hidden] { display: none !important; }
+
+/* Page scrollbars: part of the design system — a slim bar
+   whose thumb is the theme's inset line, on no track. */
+::-webkit-scrollbar { width: 10px; }
+::-webkit-scrollbar-thumb { background: var(--inset-line); border-radius: var(--r-pill); }
+::-webkit-scrollbar-track { background: transparent; }
 
 /* Keyboard focus: no outline anywhere in the app — focus is a
    soft accent ring drawn by the shadow system, the only shadow

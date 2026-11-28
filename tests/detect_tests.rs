@@ -3,8 +3,9 @@
 //! real `python3 -m http.server` fixture end to end.
 
 use pico_core::core::detect::{
-    guess_service, listener_probe_ips, normalize_targets, parse_title, scan_services, signature,
-    Listener, ScanOutcome, Service, ServiceKind, TitleCache,
+    guess_service, is_dev_process, listener_probe_ips, normalize_targets, parse_title,
+    process_label, scan_services, signature, Listener, ScanOutcome, Service, ServiceKind,
+    TitleCache,
 };
 use std::io::{Read, Write};
 use std::net::{IpAddr, TcpListener};
@@ -582,4 +583,100 @@ fn titled_cards_sort_before_untitled() {
     assert_eq!(found.cards.len(), 2, "{found:?}");
     assert_eq!(found.cards[0].port, titled_port, "titled card first");
     assert_eq!(found.cards[1].port, json_port);
+}
+
+// ---------------------------------------------------------------------------
+// Area 06: F4 IIS inputs, F11 card URL uses the answering IP.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn iis_processes_are_dev_processes() {
+    // Area 06 F4: the detector knew `dotnet` but not the
+    // processes IIS actually serves through.
+    assert!(is_dev_process(Some("iisexpress.exe")));
+    assert!(is_dev_process(Some("w3wp.exe")));
+    assert!(is_dev_process(Some("IISExpress.EXE")));
+    assert_eq!(process_label("iisexpress.exe"), "IIS Express");
+    assert_eq!(process_label("w3wp.exe"), "IIS");
+}
+
+/// A stub that behaves like a host-name-scoped IIS Express
+/// binding: an IP-literal Host gets HTTP.sys's title-less 400;
+/// `Host: localhost…` reaches the app and gets its real page.
+fn host_scoped_stub() -> u16 {
+    let ln = TcpListener::bind(("127.0.0.1", 0)).expect("bind host stub");
+    let port = ln.local_addr().expect("addr").port();
+    std::thread::spawn(move || {
+        for mut s in ln.incoming().flatten() {
+            let mut buf = [0u8; 2048];
+            let n = s.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).to_lowercase();
+            let reply = if req.contains("host: localhost") {
+                http_reply(
+                    "200 OK",
+                    "text/html",
+                    "<html><head><title>IIS App</title></head></html>",
+                )
+            } else {
+                http_reply(
+                    "400 Bad Request",
+                    "text/html",
+                    "<html><body>Bad Request</body></html>",
+                )
+            };
+            let leaked: &'static [u8] = Box::leak(reply.into_bytes().into_boxed_slice());
+            let _ = s.write_all(leaked);
+            let _ = s.flush();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
+    port
+}
+
+#[test]
+fn host_scoped_iis_site_cards_via_localhost_retry() {
+    // Area 06 F4: without the localhost-Host retry this scan
+    // harvests only the title-less 400 and (with an unknown
+    // process) cards nothing at all.
+    let port = host_scoped_stub();
+    let found = scan_one(port, Some("iisexpress.exe"));
+    assert_eq!(
+        found.cards.len(),
+        1,
+        "IIS Express site must card: {found:?}"
+    );
+    assert_eq!(found.cards[0].title.as_deref(), Some("IIS App"));
+    assert_eq!(found.cards[0].label, "IIS App");
+    assert_eq!(found.cards[0].kind, ServiceKind::Http);
+}
+
+#[test]
+fn card_url_uses_the_answering_loopback_ip() {
+    // Area 06 F11: a service bound to 127.0.0.2 only must not
+    // card a URL pointing at 127.0.0.1 (localhost), where
+    // nothing listens.
+    let ln = TcpListener::bind(("127.0.0.2", 0)).expect("bind 127.0.0.2 stub");
+    let port = ln.local_addr().expect("addr").port();
+    std::thread::spawn(move || {
+        for mut s in ln.incoming().flatten() {
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf);
+            let _ = s.write_all(
+                b"HTTP/1.0 200 OK\r\nContent-Type: text/html\r\n\r\n<html><head><title>Second Loopback</title></head></html>",
+            );
+            let _ = s.flush();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
+    let listeners = vec![listener("127.0.0.2", port, 4242)];
+    let mut cache = TitleCache::new();
+    let found = scan_services(
+        &listeners,
+        999_999,
+        Duration::from_millis(600),
+        &mut cache,
+        &|_| None,
+    );
+    assert_eq!(found.cards.len(), 1, "{found:?}");
+    assert_eq!(found.cards[0].url, format!("http://127.0.0.2:{port}"));
 }

@@ -1,7 +1,7 @@
 //! Savings statistics (0.30): what the Shield and Lite
-//! prevented, shown on the start page's savings band — Brave's
-//! New Tab trio (items blocked, estimated bandwidth saved,
-//! estimated time saved) under Pico's honesty discipline.
+//! prevented, shown on the start page's savings band — the
+//! three savings figures (items blocked, estimated bandwidth
+//! saved, estimated time saved) under Pico's honesty discipline.
 //!
 //! WHAT IS EXACT AND WHAT IS ESTIMATED — the distinction is
 //! the feature:
@@ -31,7 +31,7 @@
 //!   downloaded (inside the JSON the prune cleaned), so
 //!   they are displayed as their own sub-line and never
 //!   added into the ≈ estimate. What the figure IS —
-//!   stated precisely (AUDIT 0.30.1, correcting 0.30's
+//!   stated precisely (correcting 0.30's
 //!   "exact / byte for byte" wording, which overstated it):
 //!   the sum of removed VALUE bytes, counted once per
 //!   removal operation. It is not a wire byte count: keys
@@ -187,8 +187,7 @@ pub const PRUNE_MIN_INTERVAL_MS: u64 = 1_000;
 /// lifetime figure past a bound the reset control cures.
 pub const PRUNE_SESSION_BYTE_CAP: u64 = 1 << 40;
 
-/// Session ceiling for accepted prune EVENTS (AUDIT 0.30,
-/// A1-3: bytes had a session cap, events did not). Far past
+/// Session ceiling for accepted prune EVENTS (bytes had a session cap, events did not). Far past
 /// honest reach (a thousand maximum-size reports), it exists
 /// so a forged-report flood is bounded in both dimensions.
 pub const PRUNE_SESSION_EVENT_CAP: u64 = 100_000_000;
@@ -201,7 +200,7 @@ pub const PRUNE_LOG_SAMPLE: usize = 20;
 /// a chunked response teaches duration but not bytes, and a
 /// correlation miss teaches bytes but not duration.
 ///
-/// Every field carries a serde default (AUDIT 0.30.1): a
+/// Every field carries a serde default: a
 /// stats object missing any one field — a hand-trimmed or
 /// partially-written state file — must load with that field
 /// at zero, not fail the whole state parse and take every
@@ -241,7 +240,7 @@ impl TypeLedger {
         // capped at samples × the per-sample ceilings (and at
         // zero when there are no samples at all).
         //
-        // AUDIT 0.30 (A5): sample counts are additionally
+        // sample counts are additionally
         // scaled down past a billion — a count no honest book
         // reaches — with the totals scaled PROPORTIONALLY
         // (u128), so the measured average survives the cap;
@@ -276,7 +275,7 @@ impl TypeLedger {
 /// module header); `pruned_*` are the Shield's in-page removal
 /// figures (always zero for Lite) — see the module header for
 /// exactly what they count. Field-level serde defaults, like
-/// [`TypeLedger`]'s (AUDIT 0.30.1).
+/// [`TypeLedger`]'s.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct EngineStats {
     pub blocked: u64,
@@ -306,7 +305,7 @@ impl EngineStats {
 /// `PersistState` under a serde default, so every pre-0.30
 /// state file loads with a zero book (the app then seeds the
 /// Shield's blocked count from the legacy `blocked_total`,
-/// once — see `App` startup and AUDIT 0.30).
+/// once — see `App` startup and).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct Savings {
     pub shield: EngineStats,
@@ -315,7 +314,7 @@ pub struct Savings {
 }
 
 // ---------------------------------------------------------------------------
-// Tolerant deserialization (AUDIT 0.31, A5-M1)
+// Tolerant deserialization
 // ---------------------------------------------------------------------------
 //
 // Through 0.30.1 these three types derived Deserialize over
@@ -491,7 +490,7 @@ pub fn classify_response_bucket(content_type: Option<&str>) -> Option<ResourceTy
         return None;
     }
     let (main, sub) = ct.split_once('/')?;
-    // AUDIT 0.30 (A2b): malformed-but-slashy values teach
+    // malformed-but-slashy values teach
     // nothing either — an empty side, embedded whitespace, a
     // comma-joined duplicate, or a second slash means the
     // header was not a usable media type.
@@ -540,7 +539,7 @@ pub fn humanize_bytes(n: u64) -> String {
     if n < 1000 {
         return format!("{n} B");
     }
-    // AUDIT 0.31 (A5-L13): EB added — through 0.30.1 the unit
+    // EB added — through 0.30.1 the unit
     // table stopped at PB, so a figure at the 2^62 sanitize
     // cap printed as "4611 PB" instead of ~4.61 EB.
     const UNITS: [&str; 6] = ["KB", "MB", "GB", "TB", "PB", "EB"];
@@ -592,7 +591,7 @@ pub fn humanize_duration(ms: u64) -> String {
 /// promote units before this matters.
 fn sig_figs(v: f64) -> String {
     // Rounding is HALF-UP at the kept digit in every branch
-    // (AUDIT 0.30, A2b): the JS mirror formats with
+    // the JS mirror formats with
     // `toFixed`, whose ties go up, while Rust's `{:.1}` /
     // `{:.2}` formatting rounds exact ties half-to-EVEN —
     // the two diverged at values like 12.25 ("12.2 KB" here
@@ -636,7 +635,7 @@ pub const PENDING_TTL_MS: u64 = 180_000;
 /// requests and never reads responses cannot grow this map.
 #[derive(Debug, Default)]
 pub struct PendingTimings {
-    // (noted-at ms, request type, is_head) — AUDIT 0.31
+    // (noted-at ms, request type, is_head) —
     // (A2-F9): a HEAD entry's response must not teach the
     // ledger (its Content-Length describes the body a GET
     // would have returned, not bytes actually transferred),
@@ -665,10 +664,9 @@ impl PendingTimings {
         self.note_head(token, rtype, now_ms, false);
     }
 
-    /// [`note`](Self::note) with the request's HEAD flag
-    /// (AUDIT 0.31, A2-F9).
+    /// [`note`](Self::note) with the request's HEAD flag.
     pub fn note_head(&mut self, token: u64, rtype: ResourceType, now_ms: u64, is_head: bool) {
-        // AUDIT 0.30 (A2b): re-noting a token already present
+        // re-noting a token already present
         // only overwrites it — running the cap eviction for an
         // insert that cannot grow the map threw away an
         // unrelated live entry for nothing.
@@ -700,13 +698,13 @@ impl PendingTimings {
 
     /// Take a completed request's entry: its type, its
     /// duration when the correlation is still fresh, and its
-    /// HEAD flag (AUDIT 0.31, A2-F9). The
+    /// HEAD flag. The
     /// type is returned even for a STALE entry (the response
     /// is known to belong to that class, so its bytes still
     /// calibrate the right slot) — but a duration older than
     /// [`PENDING_TTL_MS`] is forgotten, per the header law:
     /// slow outliers are exactly what the TTL exists to keep
-    /// out of the averages (AUDIT 0.30, A2b — the first cut
+    /// out of the averages (the first cut
     /// enforced only the 600 s sample ceiling here, so a
     /// 181–600 s response silently counted). `None` only for
     /// a true miss (never noted, or evicted).
@@ -798,14 +796,14 @@ impl StatsBook {
     /// not pretend the user's history never happened. Bytes
     /// and time honestly start at zero — they were never
     /// measured.
-    /// AUDIT 0.31 (A5-L4): returns true iff the seed was
+    /// returns true iff the seed was
     /// actually applied — through 0.30.1 the caller could not
     /// tell a seeded migration from a no-op (non-empty book /
     /// zero legacy total), so its log line claimed a carry-over
     /// that may never have happened.
     pub fn seed_shield_blocked(&self, legacy_total: u64) -> bool {
         let mut inner = self.lock();
-        // AUDIT 0.30 (A2b): the seed fires only into a
+        // the seed fires only into a
         // COMPLETELY empty book (the genuine pre-0.30 shape —
         // any 0.30-written book is authoritative as it stands)
         // and takes the engine figures' sanitize cap itself.
@@ -821,7 +819,7 @@ impl StatsBook {
     /// v22-9 law). The credit is computed from the ledger as
     /// it stands at this instant.
     ///
-    /// AUDIT 0.30.1 (A2-C10): the request's method matters
+    /// the request's method matters
     /// for exactly one case — a blocked HEAD request. It
     /// counts (the block is exact, like every block), but it
     /// earns ZERO byte and time credit: a HEAD response
@@ -859,7 +857,7 @@ impl StatsBook {
     }
 
     /// [`note_request`](Self::note_request) with the
-    /// request's method (AUDIT 0.31, A2-F9): a HEAD request's
+    /// request's method: a HEAD request's
     /// response carries a Content-Length for a body that was
     /// never transferred, so its entry must not teach the
     /// ledger bytes or duration — `note_response` consumes
@@ -881,8 +879,7 @@ impl StatsBook {
     /// Record one allowed response. With a correlation hit,
     /// the sample lands in the REQUEST's type slot (its true
     /// class) with duration, plus bytes when the response
-    /// carried a valid Content-Length. A HEAD entry (AUDIT
-    /// 0.31, A2-F9) is consumed and teaches nothing. A stale hit (past the
+    /// carried a valid Content-Length. A HEAD entry is consumed and teaches nothing. A stale hit (past the
     /// correlation TTL) still lands its bytes in the request's
     /// slot but contributes no duration. On a true miss, bytes
     /// alone calibrate — bucketed by the response's
@@ -894,7 +891,7 @@ impl StatsBook {
         content_type: Option<&str>,
         now_ms: u64,
     ) {
-        // AUDIT 0.31 (A2-F9): validate the byte sample HERE,
+        // validate the byte sample HERE,
         // like record_sample and parse_content_length already
         // did at their own seams — through 0.30.1 a caller
         // handing note_response an unvalidated Content-Length
@@ -907,7 +904,7 @@ impl StatsBook {
         };
         let mut inner = self.lock();
         if let Some((rtype, duration, is_head)) = inner.pending.take(token, now_ms) {
-            // AUDIT 0.31 (A2-F9): a HEAD response teaches
+            // a HEAD response teaches
             // NOTHING — its Content-Length names the body a
             // GET would have returned and its duration is a
             // headers-only exchange. The correlation entry
@@ -920,7 +917,7 @@ impl StatsBook {
             // A zero-millisecond "duration" teaches nothing
             // (a same-tick cache hit is not evidence a blocked
             // copy would have been free) — the same doctrine
-            // as zero bytes (AUDIT 0.30, A2b).
+            // as zero bytes.
             if let Some(d) = duration {
                 if d > 0 && d <= MAX_SAMPLE_DURATION_MS {
                     slot.total_duration_ms = slot.total_duration_ms.saturating_add(d);
@@ -972,7 +969,7 @@ impl StatsBook {
         if bytes > MAX_PRUNE_REPORT_BYTES || events > MAX_PRUNE_REPORT_EVENTS {
             return false;
         }
-        // AUDIT 0.30 (A1-3): a 0/0 report is never the honest
+        // a 0/0 report is never the honest
         // runtime's (it posts only when something accumulated)
         // — refuse it BEFORE it can consume the tab's rate
         // slot or a log sample. (Bytes 0 with events > 0 is
@@ -1003,7 +1000,7 @@ impl StatsBook {
         true
     }
 
-    /// Drop a closed tab's prune gate (AUDIT 0.30, A2b: the
+    /// Drop a closed tab's prune gate (the
     /// map otherwise keeps one entry per tab for the whole
     /// process). Tab ids are never recycled, so this is pure
     /// hygiene — a forgotten tab can never report again.
@@ -1229,7 +1226,7 @@ mod tests {
 
     #[test]
     fn head_blocks_count_but_earn_no_credit() {
-        // AUDIT 0.30.1 (A2-C10): a HEAD response has no body
+        // a HEAD response has no body
         // by definition; through 0.30 a blocked HEAD request
         // was credited the full per-type body average.
         let book = StatsBook::new();
@@ -1337,11 +1334,11 @@ mod tests {
         assert_eq!(p.take(7, 1_600), Some((Image, Some(600), false)));
         assert_eq!(p.take(7, 1_700), None, "a token is consumed once");
         assert_eq!(p.take(99, 1_700), None, "unknown token");
-        // AUDIT 0.31 (A2-F9): a HEAD-noted entry carries its
+        // a HEAD-noted entry carries its
         // flag back out of take.
         p.note_head(11, Image, 2_000, true);
         assert_eq!(p.take(11, 2_300), Some((Image, Some(300), true)));
-        // AUDIT 0.30 (A2b): past the TTL the duration is
+        // past the TTL the duration is
         // forgotten (not clamped, not counted) — but the type
         // still returns, so the response's bytes calibrate
         // the right slot.
@@ -1399,7 +1396,7 @@ mod tests {
         book.note_response(44, Some(80_000), None, 11_000);
         let lt2 = book.lifetime();
         assert_eq!(lt2.ledger, lt.ledger);
-        // Stale correlation (AUDIT 0.30, A2b): the bytes land
+        // Stale correlation: the bytes land
         // in the REQUEST's slot, but no duration is recorded.
         book.note_request(45, Font, 0);
         book.note_response(45, Some(40_000), Some("text/html"), PENDING_TTL_MS + 5_000);
@@ -1432,7 +1429,7 @@ mod tests {
         assert_eq!(v.shield.pruned_bytes, 3_500);
         assert_eq!(v.shield.pruned_events, 8);
         assert_eq!(v.lite.pruned_bytes, 0, "prune is the Shield's alone");
-        // AUDIT 0.30 (A1-3): a 0/0 report is refused AND does
+        // a 0/0 report is refused AND does
         // not consume the tab's rate slot — a real report
         // 100 ms later is still accepted.
         assert!(!book.record_prune(9, 0, 0, 30_000));
@@ -1473,7 +1470,7 @@ mod tests {
         let mut s2 = Savings::default();
         s2.ledger[type_index(Font)].total_bytes = 5_000;
         assert_eq!(s2.sanitized().ledger[type_index(Font)].total_bytes, 0);
-        // AUDIT 0.30 (A5): absurd sample counts scale down
+        // absurd sample counts scale down
         // proportionally — the measured average survives, the
         // figures stay bounded.
         let mut s3 = Savings::default();
@@ -1531,7 +1528,7 @@ mod tests {
             (999_950_000, "1 GB"),
             (5_500_000_000_000, "5.5 TB"),
             (42, "42 B"),
-            // Exact rounding ties (AUDIT 0.30, A2b): half-up
+            // Exact rounding ties: half-up
             // in BOTH implementations.
             (12_250, "12.3 KB"),
             (10_250, "10.3 KB"),

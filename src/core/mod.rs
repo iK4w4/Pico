@@ -2,7 +2,7 @@
 //! decision that can be made without a window lives here and is
 //! covered by the integration suites in `tests/`.
 
-/// The version the USER names this release by: **0.41.5**.
+/// The version the USER names this release by: **0.42.0**.
 /// Every user-visible string — the chrome badge, the start
 /// page, the log banner — shows exactly this. The display
 /// form is the name the user gives the release: a feature
@@ -30,7 +30,19 @@
 /// form must be the Cargo version or a dotted prefix of
 /// it — so a Cargo bump without a display bump (or the
 /// reverse) fails the suite.
-pub const DISPLAY_VERSION: &str = "0.41.5";
+pub const DISPLAY_VERSION: &str = "0.42.0";
+
+/// Wall-clock unix milliseconds — the ONE shared clock
+/// helper for the shell-side modules (the download manager
+/// and the log). Callers that need a wider type cast the
+/// result. (The core's own cookie-expiry clock in
+/// `core::download` predates this helper and is unchanged.)
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
 
 #[cfg(test)]
 mod tests {
@@ -43,6 +55,25 @@ mod tests {
             "DISPLAY_VERSION ({display}) must be the Cargo version ({cargo}) \
              or its dotted prefix (the name the user gives the release)"
         );
+    }
+
+    #[test]
+    fn remaster_no_hardcoded_pico_version_in_shell_uas() {
+        // REMASTER 05-F1: both shell User-Agent strings
+        // must derive from DISPLAY_VERSION — a hardcoded
+        // `Pico/0.` literal in either shell file is a
+        // drift waiting to ship (the list-download UA
+        // already shipped two releases stale once).
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        for rel in ["src/winhttp.rs", "src/app.rs"] {
+            let text = std::fs::read_to_string(root.join(rel))
+                .unwrap_or_else(|e| panic!("read {rel}: {e}"));
+            assert!(
+                !text.contains("Pico/0."),
+                "{rel} contains a hardcoded Pico/<version> literal; \
+                 derive it from DISPLAY_VERSION instead"
+            );
+        }
     }
 }
 
@@ -66,8 +97,11 @@ pub mod lite;
 // lists instead and has no such module.
 pub mod lists;
 pub mod media;
+pub mod migrate;
 pub mod navcmd;
 pub mod navstore;
+pub mod persist;
+pub mod procfail;
 pub mod qr;
 pub mod redact;
 pub mod server;

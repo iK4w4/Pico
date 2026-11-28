@@ -4,12 +4,29 @@ Pico's Shield does not bundle any filter lists. On first run
 it downloads the four lists below from their canonical
 sources — the same distribution points uBlock Origin and
 other ad-blockers fetch from — and caches them as plain text
-in `%LOCALAPPDATA%\Pico\lists\`. Nothing else is ever
-downloaded; the URL set is a closed constant in
-`src/core/lists.rs`, and every downloaded byte is validated
-before the Shield compiles it (a failed download leaves the
-Shield idle and is retried on the next launch, plus once
-after 60 s).
+in `%LOCALAPPDATA%\Pico\lists\`. The URL set is a closed
+table in `src/core/lists.rs`, extended by one directory
+rule: a list's own `!#include` sublists are fetched as
+sibling files from that list's directory (the way uBlock
+Origin resolves them) — nothing outside the four canonical
+directories is ever requested. Every downloaded byte is
+validated before the Shield compiles it (a failed download
+leaves the Shield idle and is retried on the next launch,
+plus once after 60 s).
+
+Cached lists refresh on their own declared cadence: each
+list's `! Expires:` header (4/5/7 days across the set) is
+honored per list, a stale list is re-downloaded in the
+background at launch, and the refreshed set replaces the
+cache only after it validates and compiles — a failed
+refresh changes nothing and the standing cache keeps
+serving.
+
+One list feature is only partly honored: uBlock Privacy's
+`$removeparam` tracking-parameter stripping works for
+plain parameter names (the request URL is rewritten before
+it is sent); the `/regex/` form is not implemented, like
+regex filter rules generally.
 
 | File cached | Canonical source |
 |---|---|

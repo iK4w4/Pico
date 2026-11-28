@@ -601,6 +601,24 @@ fn nav_notes_parse_and_classify() {
 }
 
 #[test]
+fn nav_notes_reject_unknown_fields_and_duplicate_keys() {
+    // Worker F (research 10 §3.4): parse_nav_note is at
+    // family strictness, like its sibling report parsers.
+    for bad in [
+        r#"{"kind":"nav","how":"push","href":"http://a.test/x","title":"T","extra":1}"#,
+        r#"{"kind":"nav","how":"push","how":"pop","href":"http://a.test/x"}"#,
+    ] {
+        assert!(parse_nav_note(bad).is_none(), "{bad} must be dropped");
+    }
+    // The observer script's exact valid shapes still parse.
+    assert!(
+        parse_nav_note(r#"{"kind":"nav","how":"push","href":"http://a.test/x","title":"T"}"#)
+            .is_some()
+    );
+    assert!(parse_nav_note(r#"{"kind":"nav","how":"pop","href":"https://a.test/"}"#).is_some());
+}
+
+#[test]
 fn nav_notes_reject_non_web_and_oversize() {
     for bad in [
         r#"{"kind":"nav","how":"push","href":"file:///etc/passwd"}"#,

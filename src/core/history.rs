@@ -28,7 +28,7 @@
 pub const MAX_ENTRIES: usize = 100;
 
 /// How long a back/forward intent may await its landing
-/// before the shell treats it as dead (AUDIT 0.30.1). A real
+/// before the shell treats it as dead. A real
 /// landing — commit, pop, or the SourceChanged traversal
 /// confirmation — arrives in the same event-loop breath as
 /// the `history.back()` call that caused it; five seconds is
@@ -52,12 +52,12 @@ pub struct TabHistory {
     index: Option<usize>,
     pending: Option<Pending>,
     /// When the pending intent was declared, on the caller's
-    /// injected clock (AUDIT 0.30.1). Set only by
+    /// injected clock. Set only by
     /// [`TabHistory::go_back`] / [`TabHistory::go_forward`],
     /// cleared wherever `pending` is.
     pending_at: Option<u64>,
     /// The URL a document load STARTED at, remembered between
-    /// the load's start and its commit (AUDIT 0.31, A6-F1).
+    /// the load's start and its commit.
     /// Set by [`TabHistory::note_commit_start`], taken by
     /// [`TabHistory::record_commit`], and dropped by any
     /// same-document signal (push / replace / pop /
@@ -117,7 +117,7 @@ impl TabHistory {
     /// target. The index does not move until a pop/commit
     /// confirms the landing. `now_ms` is the caller's monotonic
     /// clock, stamped so [`Self::pending_expired`] can later
-    /// tell a live intent from a dead one (AUDIT 0.30.1).
+    /// tell a live intent from a dead one.
     pub fn go_back(&mut self, now_ms: u64) -> Option<&str> {
         if !self.can_go_back() {
             return None;
@@ -150,7 +150,7 @@ impl TabHistory {
     }
 
     /// Whether the pending intent has outlived
-    /// [`INTENT_TTL_MS`] with no landing (AUDIT 0.30.1, the
+    /// [`INTENT_TTL_MS`] with no landing (the
     /// A6-MED residue): through 0.30 an intent whose signal
     /// never arrived wedged Back/Forward for the tab — the
     /// shell's no-stacking guard refused every later traversal
@@ -171,7 +171,7 @@ impl TabHistory {
 
     /// Whether a back/forward intent is still awaiting its
     /// landing. The shell refuses to stack a second intent on top
-    /// of the first (AUDIT V28 A6-7): the single pending slot
+    /// of the first: the single pending slot
     /// cannot represent two traversals, and overwriting it made
     /// the eventual landing reconcile against the wrong branch.
     pub fn has_pending(&self) -> bool {
@@ -185,7 +185,7 @@ impl TabHistory {
     /// side, and a coalesced multi-step traversal's landing
     /// is the nearest match beyond it), otherwise the nearest
     /// matching entry, ties preferring the earlier entry.
-    /// (AUDIT 0.30.1: this doc said "furthest" through 0.30;
+    /// (this doc said "furthest" through 0.30;
     /// the code has always taken the nearest — the doc now
     /// agrees with the code and with the tests that pin it.)
     fn landing_index(&self, url: &str) -> Option<usize> {
@@ -229,8 +229,8 @@ impl TabHistory {
         }
     }
 
-    /// Remember the URL a document load STARTED at (AUDIT
-    /// 0.31, A6-F1). The shell calls this at page-load start
+    /// Remember the URL a document load STARTED at.
+    /// The shell calls this at page-load start
     /// so [`Self::record_commit`] can reconcile a coalesced
     /// traversal landing against the entry the load actually
     /// departed from, not just the entry it finished on.
@@ -247,7 +247,7 @@ impl TabHistory {
         if url.is_empty() {
             return;
         }
-        // AUDIT 0.31 (A6-F1, the core half): take the
+        // take the
         // remembered commit-start FIRST. With an intent in
         // flight, a coalesced traversal's load may START at
         // an entry far from the intent's one-step target and
@@ -267,7 +267,7 @@ impl TabHistory {
             if let Some(s) = commit_start.as_deref() {
                 if s != url {
                     if let Some(j) = self.landing_index(s) {
-                        // AUDIT 0.40.2: never replace the slot
+                        // never replace the slot
                         // with a URL the list already holds —
                         // above all not with a NEIGHBOUR's URL,
                         // which mints consecutive duplicates
@@ -289,7 +289,7 @@ impl TabHistory {
                 }
             }
         }
-        // AUDIT V29 (A6-M2): with an intent in flight, consult
+        // with an intent in flight, consult
         // the landing search FIRST (while `pending` is still
         // set, so the search is direction-aware) — a coalesced
         // multi-step landing (the page raced our intent with
@@ -356,7 +356,7 @@ impl TabHistory {
     }
 
     /// A SourceChanged event landed exactly on the pending
-    /// traversal's target (AUDIT V28 A6-1). This is the third
+    /// traversal's target. This is the third
     /// signal that can satisfy an intent, beside pop and commit:
     /// the index moves to the pending neighbour (a redirect
     /// during the traversal replaces the destination entry with
@@ -368,7 +368,7 @@ impl TabHistory {
         if url.is_empty() {
             return;
         }
-        // AUDIT 0.31 (A6-F1): a same-document signal
+        // a same-document signal
         // supersedes any started load.
         self.commit_start = None;
         let Some(i) = self.index else {
@@ -379,7 +379,7 @@ impl TabHistory {
             self.clear_pending();
             return;
         }
-        // AUDIT 0.30.1 (A6 HIGH — the seam the v29 fix missed):
+        // (the seam the v29 fix missed):
         // `record_commit` received the A6-M2 landing search in
         // v29 and `record_pop` always had one, but this third
         // consumer of a pending intent still stepped ONE entry
@@ -428,7 +428,7 @@ impl TabHistory {
         if url.is_empty() {
             return;
         }
-        // AUDIT 0.31 (A6-F1): a same-document signal
+        // a same-document signal
         // supersedes any started load.
         self.commit_start = None;
         if self.current() == Some(url) {
@@ -438,7 +438,7 @@ impl TabHistory {
         self.push_new(url);
     }
 
-    /// Remove the CURRENT entry (AUDIT 0.33): the repair for a
+    /// Remove the CURRENT entry: the repair for a
     /// download navigation that polluted history via
     /// [`Self::record_push`] (WS1) — the shell drops the file
     /// entry the push created so the tab's history is what it
@@ -460,7 +460,7 @@ impl TabHistory {
             return;
         }
         self.entries.remove(i);
-        // AUDIT 0.40.2: the removal can splice two EQUAL
+        // the removal can splice two EQUAL
         // neighbours together ([a,b,a] at b drops to [a,a])
         // — the same consecutive duplicate the A6-L6 second
         // drop prevents in `record_replace`. Drop the
@@ -502,14 +502,14 @@ impl TabHistory {
         if url.is_empty() {
             return;
         }
-        // AUDIT 0.31 (A6-F1): a same-document signal
+        // a same-document signal
         // supersedes any started load.
         self.commit_start = None;
         // A replace rewrites the CURRENT entry — possibly
         // collapsing it into a neighbour, which moves the index.
         // A pending traversal aimed from the old index would
         // afterwards point at a different entry than the user
-        // asked for, so the intent is dropped (AUDIT V28 A6-7);
+        // asked for, so the intent is dropped;
         // if the traversal still lands, its pop/commit reconciles
         // by URL via the landing search.
         self.clear_pending();
@@ -520,7 +520,7 @@ impl TabHistory {
                 if i > 0 && self.entries.get(i - 1).map(String::as_str) == Some(url) {
                     self.entries.remove(i);
                     self.index = Some(i - 1);
-                    // AUDIT V29 (A6-L6): the entry that shifted
+                    // the entry that shifted
                     // into the vacated slot can be the same URL
                     // again ([a,b,a] replacing b with a left
                     // [a,a]) — drop it too, keeping the
@@ -548,7 +548,7 @@ impl TabHistory {
         if url.is_empty() {
             return;
         }
-        // AUDIT 0.31 (A6-F1): a same-document signal
+        // a same-document signal
         // supersedes any started load.
         self.commit_start = None;
         let Some(i) = self.index else {
@@ -556,7 +556,7 @@ impl TabHistory {
             return;
         };
         if self.entries.get(i).map(String::as_str) == Some(url) {
-            // AUDIT 0.31 (A6-F5): the same-URL early return
+            // the same-URL early return
             // must consume a pending intent like both sibling
             // branches below do — through 0.30.1 a hash-only
             // pop at the current entry left the intent
@@ -568,7 +568,7 @@ impl TabHistory {
         if let Some(j) = self.landing_index(url) {
             // A neighbour — or, for a coalesced multi-step
             // traversal (double-Back, `history.go(-2)`), the
-            // matching entry however far away (AUDIT V28 A6-7).
+            // matching entry however far away.
             self.index = Some(j);
             self.clear_pending();
         } else {

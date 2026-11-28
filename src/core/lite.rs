@@ -1,12 +1,11 @@
 //! Lite Mode (v25): block the heavy resource classes — images,
 //! fonts, media — on public pages to save data on slow links.
 //!
-//! Design laws (AUDIT V25, test-pinned):
+//! Design laws (test-pinned):
 //! 1. Lite is a *class* filter, not a site filter: it applies the
 //!    same rule to every public page and never special-cases a
 //!    host. Predictability is the feature.
-//!    AUDIT V29 (Lite semantics v2, user-overruled): the v28
-//!    uniform "video never plays" law is REPLACED — the video
+//!    The v28 uniform "video never plays" law is REPLACED —
 //!    the user chose to watch plays (see `filterpipe` and the
 //!    play-gate runtime for the chosen-video model); hover
 //!    previews and every other unsolicited playback stay dead,
@@ -51,7 +50,7 @@ pub fn is_lite_class(rtype: ResourceType) -> bool {
 ///
 /// - the URL path (everything before `?`/`#`, lowercased,
 ///   percent-decoded per segment, with `;` terminating a
-///   segment's name — AUDIT 0.31, A2-F12) contains
+///   segment's name — A2-F12) contains
 ///   `/videoplayback` (the segmented-stream endpoint
 ///   shape), or
 /// - the path ends in a streaming/media container extension:
@@ -66,7 +65,7 @@ pub fn is_lite_class(rtype: ResourceType) -> bool {
 /// near-misses (`/videoplayback-guide`, `file.mp4.json`,
 /// `.ts` in a query string only).
 /// Percent-decode one path segment for the stream matcher
-/// (AUDIT 0.31, A2-F12): a `%XX` with two hex digits becomes
+/// a `%XX` with two hex digits becomes
 /// its byte when that byte is ASCII; anything else (a stray
 /// `%`, non-hex digits, a non-ASCII byte) is left exactly as
 /// written, so only spellings that decode to the matcher's
@@ -107,7 +106,7 @@ fn percent_decode_segment(seg: &str) -> String {
 pub fn is_media_stream_url(url: &str) -> bool {
     let lower = url.to_ascii_lowercase();
     let raw_path = lower.split(['?', '#']).next().unwrap_or(lower.as_str());
-    // AUDIT 0.31 (A2-F12): the checks below run on the DECODED
+    // the checks below run on the DECODED
     // path, segment by segment. `;` is a path-segment
     // terminator (matrix parameters: `/videoplayback;session=…`
     // is the videoplayback endpoint carrying a parameter), and
@@ -147,7 +146,7 @@ pub fn is_media_stream_url(url: &str) -> bool {
         .any(|ext| path.ends_with(ext))
 }
 
-/// Path segments that make a page "watch-shaped" (AUDIT V29):
+/// Path segments that make a page "watch-shaped"
 /// a page whose job is to present ONE main video. The corpus
 /// is deliberately small and exact-segment (never substring):
 /// `watch`, `video`, `view`, `play`, `episode`, `clip`. The
@@ -167,7 +166,7 @@ pub const WATCH_PATH_SEGMENTS: &[&str] = &["watch", "video", "view", "play", "ep
 /// watch pages; `/WATCH` and `/shows/episode/3` are).
 pub fn is_watch_shaped_url(url: &str) -> bool {
     let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
-    // AUDIT 0.30.1 (A2-C3): the query/fragment are stripped
+    // the query/fragment are stripped
     // BEFORE the path is located. Through 0.30 the first `/`
     // was found in the unstripped remainder, so a host-only
     // URL whose QUERY held the first slash
@@ -188,8 +187,8 @@ pub fn is_watch_shaped_url(url: &str) -> bool {
 }
 
 /// The identity of a watch-shaped URL, for chosen-flag
-/// survival across same-document URL changes (AUDIT 0.30.1,
-/// A2-C4): the path, plus the video id — the `v` query
+/// survival across same-document URL changes:
+/// the path, plus the video id — the `v` query
 /// parameter when one is present (YouTube's shape; its
 /// volatile companions — `t`, `list`, `feature` — change the
 /// presentation, not which video the page is), else the
@@ -225,8 +224,7 @@ pub fn watch_identity(url: &str) -> Option<String> {
 }
 
 /// May a tab's chosen-video designation survive a
-/// same-document URL change from `old` to `new` (AUDIT
-/// 0.30.1, A2-C4)?
+/// same-document URL change from `old` to `new`?
 ///
 /// The host flag mirrors the document gate's designation,
 /// and the gate resets that designation on EVERY route
@@ -272,7 +270,7 @@ pub fn chosen_survives_url_change(old: &str, new: &str) -> bool {
     }
 }
 
-/// AUDIT V28 (A2, dead-code sweep): this module used to carry
+/// this module used to carry
 /// its own boolean `decide` and `is_local_url` as a "spec
 /// seam" beside the production pipeline. Neither had a caller
 /// — production decides in `filterpipe::decide` — and the
@@ -296,10 +294,10 @@ pub struct LiteRuntime {
     pub session_blocked: AtomicU64,
     log_sample_left: Mutex<usize>,
     /// Tabs whose page has designated its chosen video
-    /// (AUDIT V29): set only by the validated `lite_chosen`
+    /// set only by the validated `lite_chosen`
     /// content report, read by the request handler as a
     /// `filterpipe` fact, and cleared on full navigation,
-    /// Lite toggle and tab close — and, since AUDIT 0.30.1
+    /// Lite toggle and tab close — and, since
     /// (A2-C4), on same-document URL changes the designation
     /// does not survive (see
     /// [`chosen_survives_url_change`]). Runtime state only —
@@ -423,7 +421,7 @@ mod tests {
 
     #[test]
     fn stream_url_corpus_semicolon_and_percent_forms() {
-        // AUDIT 0.31 (A2-F12): matrix parameters and
+        // matrix parameters and
         // percent-escapes must not hide a stream shape from
         // the matcher — CDNs spell real segment URLs all
         // three ways.
@@ -505,7 +503,7 @@ mod tests {
         ] {
             assert!(!is_watch_shaped_url(url), "{url} must NOT be watch-shaped");
         }
-        // AUDIT 0.30.1 (A2-C3): host-only URLs whose query or
+        // host-only URLs whose query or
         // fragment holds the first slash — through 0.30 these
         // read watch-shaped in Rust while the document gate
         // (location.pathname) never saw a path at all.

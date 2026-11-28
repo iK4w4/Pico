@@ -119,8 +119,25 @@ fn source_scan_nav_surface_gates_enforced() {
     // must consult the surface table for Chrome and
     // require the envelope; the page handler must run
     // BOTH conjunctive gates before parsing.
-    let path = format!("{}/src/app.rs", env!("CARGO_MANIFEST_DIR"));
-    let app = std::fs::read_to_string(&path).expect("read src/app.rs");
+    let app = {
+        let root = env!("CARGO_MANIFEST_DIR");
+        let mut out = String::new();
+        for rel in [
+            "src/app.rs",
+            "src/app/attach.rs",
+            "src/app/dlevents.rs",
+            "src/app/visglue.rs",
+        ] {
+            out.push_str(
+                &std::fs::read_to_string(format!("{root}/{rel}")).expect("read app module"),
+            );
+            out.push('\n');
+        }
+        // The split child modules declare moved items
+        // pub(super); the pins scan plain `fn` shapes.
+        out = out.replace("pub(super) fn ", "fn ");
+        out
+    };
     let span_of = |name: &str| -> String {
         let start = app.find(name).unwrap_or_else(|| panic!("{name} exists"));
         let end = app[start..]
@@ -349,6 +366,9 @@ fn merge_unions_two_processes_without_double_counting() {
         title: "Old title".into(),
         last_visited: 100,
         visits: 3,
+        recent_visits: Vec::new(),
+        typed_visits: 0,
+        unproven: false,
     });
     let mut disk = NavStore::default();
     disk.bookmarks.push(Bookmark {
@@ -361,6 +381,9 @@ fn merge_unions_two_processes_without_double_counting() {
         title: "New title".into(),
         last_visited: 200,
         visits: 5,
+        recent_visits: Vec::new(),
+        typed_visits: 0,
+        unproven: false,
     });
     let merged = merge_nav_stores(&ours, &disk);
     assert_eq!(merged.bookmarks.len(), 2, "bookmarks union");
@@ -399,12 +422,15 @@ fn save_merged_preserves_the_other_processs_records() {
 }
 
 #[test]
-fn sanitizer_prunes_bookmarks_by_added_at_and_clamps_the_future() {
-    // AUDIT 0.41.1 (Front B S1 + S2).
+fn sanitizer_sorts_bookmarks_by_added_at_and_clamps_the_future() {
+    // AUDIT 0.41.1 (Front B S1 + S2); revamp 03 (R5)
+    // supersedes the S1 pruning half: bookmarks are
+    // never auto-pruned, so an over-cap file loads
+    // whole — the cap now bites only as a refusal in
+    // `toggle_bookmark`. The sort half of S1 stands.
     let now = 1_000_000_000_000u64;
     let mut s = NavStore::default();
-    // Over the cap, added_at ASCENDING in file order —
-    // file-position pruning would keep the OLDEST.
+    // Over the cap, added_at ASCENDING in file order.
     for i in 0..(pico_core::core::navstore::MAX_BOOKMARKS + 5) {
         s.bookmarks.push(Bookmark {
             url: format!("https://example.com/{i}"),
@@ -417,13 +443,20 @@ fn sanitizer_prunes_bookmarks_by_added_at_and_clamps_the_future() {
         title: "F".into(),
         last_visited: now + 999_999_999_999,
         visits: 1,
+        recent_visits: Vec::new(),
+        typed_visits: 0,
+        unproven: false,
     });
     let s = s.sanitized(now);
-    assert_eq!(s.bookmarks.len(), pico_core::core::navstore::MAX_BOOKMARKS);
+    assert_eq!(
+        s.bookmarks.len(),
+        pico_core::core::navstore::MAX_BOOKMARKS + 5,
+        "revamp 03 (R5): the sanitizer never prunes bookmarks"
+    );
     assert_eq!(
         s.bookmarks[0].added_at,
         (pico_core::core::navstore::MAX_BOOKMARKS + 4) as u64,
-        "the newest-added survive, most recent first"
+        "sorted most-recently-added first"
     );
     assert_eq!(s.history[0].last_visited, now, "future timestamps clamp");
 }
@@ -501,12 +534,12 @@ impl RecordFlow {
     fn commit(&mut self, url: &str) {
         self.next_id += 1;
         self.last_id = self.next_id;
-        if let Some(evicted) = self.pending.note_candidate(self.last_id, url) {
-            self.store.record_visit(&evicted, "", self.now);
+        if let Some(evicted) = self.pending.note_candidate(self.last_id, url, false) {
+            self.store.record_visit(&evicted.url, "", self.now);
         }
     }
     fn verdict(&mut self, success: bool, http_status: i32) {
-        if let VerdictOutcome::Record(url) =
+        if let VerdictOutcome::Record { url, .. } =
             self.pending
                 .note_verdict(self.last_id, success, http_status)
         {
@@ -514,8 +547,8 @@ impl RecordFlow {
         }
     }
     fn start(&mut self) {
-        for url in self.pending.flush_all() {
-            self.store.record_visit(&url, "", self.now);
+        for rec in self.pending.flush_all() {
+            self.store.record_visit(&rec.url, "", self.now);
         }
     }
     fn urls(&self) -> Vec<String> {
@@ -818,4 +851,194 @@ fn canonical_key_unifies_bare_host_and_slash() {
     assert!(s.record_visit("https://example.com/", "A", now + 1));
     assert_eq!(s.history.len(), 1, "bare and slashed are one visit");
     assert_eq!(s.history[0].visits, 2);
+}
+
+#[test]
+fn revamp_coalesced_deletion_never_resurrects_across_an_intervening_save() {
+    // Revamp 03 (R4): nav saves are coalesced in the
+    // shell, so a deletion can sit in process A's memory
+    // while process B's save lands first. When A's
+    // batched flush finally runs `save_merged`, the
+    // deletion must still win — the tombstone rides A's
+    // in-memory store into the merge, and B's intervening
+    // whole-store write (which still contains the entry)
+    // must not resurrect it.
+    let dir = nav_tmp("revamp-coalesce");
+    let path = dir.join("nav.json");
+    let t = now_ms();
+    // Both processes start from a store holding the entry.
+    let mut base = NavStore::default();
+    base.record_visit("https://example.com/doomed", "Doomed", t + 1_000);
+    base.record_visit("https://example.com/kept", "Kept", t + 1_000);
+    save_to(&path, &base).expect("seed save");
+    let mut process_a = base.clone();
+    let process_b = base.clone();
+    // A deletes the entry — in memory only (the coalesce
+    // window: no save has run yet).
+    assert!(process_a.remove_history("https://example.com/doomed", t + 2_000));
+    // B saves first, still holding the entry.
+    save_merged(&path, &process_b, t + 3_000).expect("B saves inside A's window");
+    // A's batched flush lands.
+    save_merged(&path, &process_a, t + 4_000).expect("A flushes");
+    match load_from_checked(&path, t + 5_000) {
+        NavLoadOutcome::Loaded(s) => {
+            let urls: Vec<&str> = s.history.iter().map(|e| e.url.as_str()).collect();
+            assert!(
+                !urls.contains(&"https://example.com/doomed"),
+                "the deleted entry must never resurrect: {urls:?}"
+            );
+            assert!(urls.contains(&"https://example.com/kept"), "{urls:?}");
+        }
+        other => panic!("expected Loaded, got {other:?}"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// Lane D — F1: nav-save stat-guard fast path
+// ---------------------------------------------------------------------------
+
+#[test]
+fn lane_d_f1_fast_path_taken_when_file_untouched() {
+    use pico_core::core::navstore::{nav_fast_path_saves, save_merged_adopt};
+    let dir = nav_tmp("lane-d-f1-fast");
+    let path = dir.join("nav.json");
+    let now = now_ms();
+    let mut store = NavStore::default();
+    store.record_visit("https://example.com/one", "One", now);
+    // First save: no guard memory yet — full path, and the
+    // caller adopts the written store.
+    save_merged_adopt(&path, &mut store, now).expect("first save");
+    let hits_before = nav_fast_path_saves();
+    store.record_visit("https://example.com/two", "Two", now + 1);
+    save_merged_adopt(&path, &mut store, now + 2).expect("second save");
+    assert!(
+        nav_fast_path_saves() > hits_before,
+        "the untouched file must take the fast path"
+    );
+    match load_from_checked(&path, now + 2) {
+        NavLoadOutcome::Loaded(s) => {
+            let urls: Vec<&str> = s.history.iter().map(|e| e.url.as_str()).collect();
+            assert!(urls.contains(&"https://example.com/one"), "{urls:?}");
+            assert!(urls.contains(&"https://example.com/two"), "{urls:?}");
+        }
+        other => panic!("expected Loaded, got {other:?}"),
+    }
+}
+
+#[test]
+fn lane_d_f1_external_modification_forces_merge_and_preserves_records() {
+    use pico_core::core::navstore::save_merged_adopt;
+    let dir = nav_tmp("lane-d-f1-ext");
+    let path = dir.join("nav.json");
+    let now = now_ms();
+    let mut store = NavStore::default();
+    store.record_visit("https://example.com/ours", "Ours", now);
+    save_merged_adopt(&path, &mut store, now).expect("our save");
+    // Another writer replaces the file (a direct save_to —
+    // exactly how a second process's save would land).
+    let mut other = NavStore::default();
+    other.record_visit("https://example.com/theirs", "Theirs", now + 1);
+    other.record_visit("https://example.com/ours", "Ours", now);
+    save_to(&path, &other).expect("external save");
+    // Our next save must NOT take the direct-write fast
+    // path over their file: the merge must preserve their
+    // record alongside our new one.
+    store.record_visit("https://example.com/new", "New", now + 2);
+    save_merged_adopt(&path, &mut store, now + 3).expect("merged save");
+    match load_from_checked(&path, now + 3) {
+        NavLoadOutcome::Loaded(s) => {
+            let urls: Vec<&str> = s.history.iter().map(|e| e.url.as_str()).collect();
+            assert!(urls.contains(&"https://example.com/theirs"), "{urls:?}");
+            assert!(urls.contains(&"https://example.com/ours"), "{urls:?}");
+            assert!(urls.contains(&"https://example.com/new"), "{urls:?}");
+        }
+        other => panic!("expected Loaded, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lane D — source-scan pins for the app-side perf guarantees
+// ---------------------------------------------------------------------------
+
+fn lane_d_app_source() -> String {
+    // The app module as one text: app.rs plus its split
+    // child modules (attach / dlevents / visglue).
+    let root = env!("CARGO_MANIFEST_DIR");
+    let mut out = String::new();
+    for rel in [
+        "src/app.rs",
+        "src/app/attach.rs",
+        "src/app/dlevents.rs",
+        "src/app/visglue.rs",
+    ] {
+        out.push_str(&std::fs::read_to_string(format!("{root}/{rel}")).expect("read app module"));
+        out.push('\n');
+    }
+    // The split child modules declare moved items
+    // pub(super); the pins scan plain `fn` shapes.
+    out = out.replace("pub(super) fn ", "fn ");
+    out
+}
+
+#[test]
+fn lane_d_f2_history_push_is_active_only_and_activation_refreshes() {
+    let app = lane_d_app_source();
+    assert!(
+        app.contains("t.is_history && t.id == self.active"),
+        "push_history_page must push only to the active history tab"
+    );
+    // The activation guarantee: `activate` force-pushes the
+    // history page for a history tab, so a background
+    // history tab is never stale once shown.
+    let activate_at = app.find("fn activate(").expect("activate fn");
+    let activate_body = &app[activate_at..activate_at + 6000];
+    assert!(
+        activate_body.contains("self.push_history_page(true)"),
+        "activate must refresh a history tab on activation"
+    );
+}
+
+#[test]
+fn lane_d_f4_start_push_early_outs_before_json_when_no_start_tab() {
+    let app = lane_d_app_source();
+    let at = app
+        .find("fn push_nav_to_start_tabs")
+        .expect("push_nav_to_start_tabs fn");
+    let body = &app[at..at + 4000];
+    let early = body
+        .find("!self.tabs.iter().any(|t| t.is_start)")
+        .expect("early-out check");
+    let json_build = body
+        .find("bookmarks_json(&self.nav.bookmarks")
+        .expect("bookmarks json build");
+    assert!(
+        early < json_build,
+        "the no-start-tab early-out must precede any JSON building"
+    );
+    assert!(
+        body.contains("nav_mirror_dirty = true"),
+        "the early-out must mark the serve-time mirror dirty"
+    );
+}
+
+#[test]
+fn lane_d_f5_f6_f7_seams_present() {
+    let app = lane_d_app_source();
+    assert!(
+        app.contains("dl_last_progress_push_ms") && app.contains(">= 1000"),
+        "F5: progress ticks must coalesce to ~1 Hz when no downloads surface is visible"
+    );
+    assert!(
+        app.contains("LayoutWitnessFlush") && app.contains("layout_witness_pending"),
+        "F6: the layout witness must be rate-limited with a trailing flush"
+    );
+    let at = app
+        .find("fn notify_parent_moved")
+        .expect("notify_parent_moved");
+    let body = &app[at..at + 1500];
+    assert!(
+        body.contains("t.id == self.active") && body.contains("gate_target"),
+        "F7: move notify must reach only chrome + active view + gate target"
+    );
 }

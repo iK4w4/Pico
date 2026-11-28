@@ -10,13 +10,13 @@
 //! can see the listening port cannot enumerate the user's opened
 //! folders by guessing `1, 2, 3…`.
 //!
-//! Lifecycle (AUDIT M2): roots are reference-counted by the tabs
+//! Lifecycle: roots are reference-counted by the tabs
 //! that show them. [`FileServer::register_root`] takes a
 //! reference; [`FileServer::release_root`] drops one; at zero the
 //! root stops being served and its reload subscribers are
 //! dropped.
 //!
-//! Live reload (AUDIT M1): reload events are scoped per root. A
+//! Live reload: reload events are scoped per root. A
 //! page served from root R subscribes to `/__pico/events/<R>`
 //! and is only reloaded when R changes.
 //!
@@ -36,7 +36,7 @@
 //!   filesystem is touched, and the canonical target must
 //!   remain inside the canonical root.
 //!
-//! v22 protocol fix (AUDIT V22-1/2): HEAD responses never carry
+//! v22 protocol fix: HEAD responses never carry
 //! a body — the 416 responder and the events-branch error
 //! responses now thread `send_body` through like every other
 //! responder. (The malformed-head error responses keep their
@@ -56,8 +56,19 @@ use std::time::{Duration, Instant};
 use crate::core::addr::is_safe_local_path;
 
 /// URL prefix of the live-reload event endpoint. The full path
-/// is `/__pico/events/<root-token>` (AUDIT M1: per-root events).
+/// is `/__pico/events/<root-token>` (per-root events).
 pub const EVENTS_PREFIX: &str = "/__pico/events/";
+
+/// URL prefix of the live-reload client script. The full path
+/// is `/__pico/reload.js/<root-token>`. The client is served as
+/// a same-origin *file* (Area 06 F3): the previous inline
+/// `<script>` injection was silently blocked by any served page
+/// carrying its own `script-src 'self'` CSP, which killed live
+/// reload for exactly the pages most likely to have one. A
+/// `src` reference to our own origin is permitted by
+/// `script-src 'self'`, and the URL stays token-scoped like the
+/// events endpoint it connects to.
+pub const RELOAD_SCRIPT_PREFIX: &str = "/__pico/reload.js/";
 
 /// Total request-head budget (request line + all headers).
 pub const MAX_HEADER_BYTES: usize = 16 * 1024;
@@ -75,16 +86,24 @@ const HEAD_TOTAL_DEADLINE: Duration = Duration::from_secs(5);
 const KEEPALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The script injected into served HTML for root `root_id`. It
-/// connects an `EventSource` to *that root's* reload endpoint
-/// and reloads the page on a reload event. `EventSource`
-/// reconnects automatically with backoff when the connection
-/// drops, so no client-side retry loop is needed.
+/// The tag injected into served HTML for root `root_id`: a
+/// `src` reference to the reload client served by this server
+/// (see [`RELOAD_SCRIPT_PREFIX`] — Area 06 F3).
 pub fn reload_script(root_id: u64) -> String {
+    format!("<script src=\"{RELOAD_SCRIPT_PREFIX}{root_id}\"></script>")
+}
+
+/// The live-reload client itself, served at
+/// `/__pico/reload.js/<root_id>`. It connects an `EventSource`
+/// to *that root's* reload endpoint and reloads the page on a
+/// reload event. `EventSource` reconnects automatically with
+/// backoff when the connection drops, so no client-side retry
+/// loop is needed.
+pub fn reload_client_js(root_id: u64) -> String {
     format!(
-        "<script>(function(){{try{{var es=new EventSource(\"{EVENTS_PREFIX}{root_id}\");\
+        "(function(){{try{{var es=new EventSource(\"{EVENTS_PREFIX}{root_id}\");\
          es.onmessage=function(ev){{if(ev.data===\"reload\"){{location.reload();}}}};\
-         }}catch(e){{}})();</script>"
+         }}catch(e){{}})();"
     )
 }
 
@@ -119,7 +138,13 @@ fn rfind_ascii_ci(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 /// otherwise. Idempotent — a document that already references
 /// the events endpoint is returned unchanged.
 pub fn inject_reload_script(html: &[u8], root_id: u64) -> Vec<u8> {
-    if rfind_ascii_ci(html, EVENTS_PREFIX.as_bytes()).is_some() {
+    // Idempotence: a document already carrying our client —
+    // the current `src` form, or an events-endpoint reference
+    // from a page saved with the pre-F3 inline injection — is
+    // returned unchanged.
+    if rfind_ascii_ci(html, RELOAD_SCRIPT_PREFIX.as_bytes()).is_some()
+        || rfind_ascii_ci(html, EVENTS_PREFIX.as_bytes()).is_some()
+    {
         return html.to_vec();
     }
     let script = reload_script(root_id);
@@ -137,7 +162,7 @@ pub fn inject_reload_script(html: &[u8], root_id: u64) -> Vec<u8> {
 }
 
 // ---------------------------------------------------------------------------
-// Live-reload hub (per-root channels — AUDIT M1)
+// Live-reload hub (per-root channels)
 // ---------------------------------------------------------------------------
 
 /// One SSE subscription. Dropping it removes the sender from the
@@ -164,8 +189,8 @@ impl Drop for ReloadSubscription {
 
 /// Fan-out hub for live-reload events, keyed by root: the
 /// watcher for root R broadcasts only to R's subscribers.
-/// The hub's mutable state under ONE lock (AUDIT 0.31,
-/// A5-L1): the subscriber map and the dropped-root tombstone
+/// The hub's mutable state under ONE lock:
+/// the subscriber map and the dropped-root tombstone
 /// set together, so a subscribe's dropped-check and its
 /// insertion are atomic against a concurrent `drop_root` —
 /// with two locks the check could pass, the drop could run
@@ -173,7 +198,7 @@ impl Drop for ReloadSubscription {
 /// both, resurrecting a dead root's entry.
 struct HubState {
     subs: HashMap<u64, HashMap<u64, std::sync::mpsc::Sender<()>>>,
-    /// Tombstones of dropped roots (AUDIT V29, A5-6). Root ids
+    /// Tombstones of dropped roots. Root ids
     /// are random 64-bit tokens that are never reused, so a
     /// tombstone is permanent and the set is session-bounded.
     dropped: std::collections::HashSet<u64>,
@@ -197,7 +222,7 @@ impl ReloadHub {
 
     /// Subscribe to one root's events, unless that root's
     /// subscriber cap is already reached — or the root is
-    /// already gone. AUDIT V29 (A5-6): through v28 a subscribe
+    /// already gone. through v28 a subscribe
     /// racing `drop_root` landed AFTER the drop had swept the
     /// map, resurrecting an entry nobody would ever remove:
     /// the subscription hung forever, holding one of the
@@ -207,7 +232,7 @@ impl ReloadHub {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = std::sync::mpsc::channel();
         {
-            // AUDIT 0.31 (A5-L1): the dropped check and the
+            // the dropped check and the
             // insertion happen under the SAME lock acquisition
             // that `drop_root` takes — no window between them.
             let mut state = lock(&self.state);
@@ -241,7 +266,7 @@ impl ReloadHub {
     /// Drop every subscriber of a root (the root went away; their
     /// SSE handlers see the channel disconnect and close) and
     /// tombstone it against late subscribes (A5-6) — atomically,
-    /// under the one lock (AUDIT 0.31, A5-L1): a subscribe
+    /// under the one lock: a subscribe
     /// racing the drop either lands before it (and is swept)
     /// or after it (and sees the tombstone) — never between.
     pub fn drop_root(&self, root_id: u64) {
@@ -298,7 +323,26 @@ pub fn mime_for(path: &Path) -> &'static str {
         "pdf" => "application/pdf",
         "mp4" => "video/mp4",
         "webm" => "video/webm",
+        "mov" => "video/quicktime",
         "mp3" => "audio/mpeg",
+        // Area 06 F8: formats the frozen table missed. Under
+        // `nosniff` a wrong type is a refusal, not a cosmetic
+        // issue — an unmapped `.vtt` means captions silently
+        // never appear, and unmapped HLS/DASH manifests fail
+        // their players' MIME checks outright.
+        "vtt" => "text/vtt",
+        "m3u8" => "application/vnd.apple.mpegurl",
+        "mpd" => "application/dash+xml",
+        "opus" | "oga" => "audio/ogg",
+        "flac" => "audio/flac",
+        "m4a" => "audio/mp4",
+        "aac" => "audio/aac",
+        "yaml" | "yml" => "application/yaml",
+        "csv" => "text/csv; charset=utf-8",
+        "toml" => "application/toml",
+        "webmanifest" => "application/manifest+json",
+        "bmp" => "image/bmp",
+        "xhtml" => "application/xhtml+xml",
         _ => "application/octet-stream",
     }
 }
@@ -308,7 +352,7 @@ fn is_html(path: &Path) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Connection gate (a counter + RAII permit — AUDIT L8)
+// Connection gate (a counter + RAII permit)
 // ---------------------------------------------------------------------------
 
 struct ConnectionGate {
@@ -410,9 +454,21 @@ impl FileServer {
         let thread_hub = Arc::clone(&hub);
         let thread_gate = Arc::clone(&gate);
         thread::spawn(move || {
-            for stream in listener.incoming() {
-                match stream {
-                    Ok(s) => {
+            // Perf (Lane D, F9): the listener is BLOCKING, so
+            // `accept` itself is the idle state — the thread
+            // wakes only when a connection arrives (there is
+            // no polling loop and no shutdown/stop flag for
+            // this process-lifetime server, so a self-connect
+            // wakeup has nothing to hook into). The sleep
+            // below runs only on accept ERRORS: consecutive
+            // errors back off from 10 ms up to 100 ms instead
+            // of spinning at a flat 10 ms, and any successful
+            // accept resets the backoff.
+            let mut error_backoff = Duration::from_millis(10);
+            loop {
+                match listener.accept() {
+                    Ok((s, _)) => {
+                        error_backoff = Duration::from_millis(10);
                         let Some(permit) = thread_gate.try_acquire() else {
                             // At capacity: refuse immediately
                             // rather than queueing threads.
@@ -426,7 +482,10 @@ impl FileServer {
                             handle_conn(s, port, r, h);
                         });
                     }
-                    Err(_) => thread::sleep(Duration::from_millis(10)),
+                    Err(_) => {
+                        thread::sleep(error_backoff);
+                        error_backoff = (error_backoff * 2).min(Duration::from_millis(100));
+                    }
                 }
             }
         });
@@ -557,7 +616,7 @@ impl FileServer {
         self.url_parts(url).map(|(id, _)| id)
     }
 
-    /// Structured parse of a Pico server URL (AUDIT L14): the
+    /// Structured parse of a Pico server URL: the
     /// root token and the percent-decoded relative path, or
     /// `None` when the URL is not one of this server's
     /// `/r/<token>/…` URLs. Positional parsing — no substring
@@ -582,7 +641,7 @@ impl FileServer {
 }
 
 /// Is `url` a URL served by a Pico static server on `port`?
-/// (AUDIT 0.31, A4-F1.) PARSED, not string-matched: through
+/// PARSED, not string-matched: through
 /// 0.30 the app compared against its own canonical
 /// `http://127.0.0.1:<port>` prefix, so the same server
 /// reached as `localhost`, with userinfo, or with a
@@ -729,6 +788,14 @@ pub struct ParsedRequest {
     /// Raw `Range` header value, if any (parsed later, when the
     /// target file's length is known).
     pub range: Option<String>,
+    /// Raw `If-None-Match` value, if any (Area 06 F2: cache
+    /// validators — evaluated against the target file's ETag).
+    pub if_none_match: Option<String>,
+    /// Raw `If-Modified-Since` value, if any (Area 06 F2).
+    pub if_modified_since: Option<String>,
+    /// Raw `If-Range` value, if any (Area 06 F2: a range resume
+    /// applies only while the validator still matches).
+    pub if_range: Option<String>,
 }
 
 /// Validate a `Host` header value against this server. Only the
@@ -833,6 +900,9 @@ pub fn parse_request_head(block: &[u8], expected_port: u16) -> Result<ParsedRequ
     let mut connection_keep_alive = false;
     let mut has_body = false;
     let mut range: Option<String> = None;
+    let mut if_none_match: Option<String> = None;
+    let mut if_modified_since: Option<String> = None;
+    let mut if_range: Option<String> = None;
     let mut header_count = 0usize;
     let mut terminated = false;
     for raw_line in lines {
@@ -882,6 +952,12 @@ pub fn parse_request_head(block: &[u8], expected_port: u16) -> Result<ParsedRequ
             has_body = true;
         } else if name.eq_ignore_ascii_case("range") && range.is_none() {
             range = Some(value.to_string());
+        } else if name.eq_ignore_ascii_case("if-none-match") && if_none_match.is_none() {
+            if_none_match = Some(value.to_string());
+        } else if name.eq_ignore_ascii_case("if-modified-since") && if_modified_since.is_none() {
+            if_modified_since = Some(value.to_string());
+        } else if name.eq_ignore_ascii_case("if-range") && if_range.is_none() {
+            if_range = Some(value.to_string());
         }
     }
     if !terminated {
@@ -904,11 +980,14 @@ pub fn parse_request_head(block: &[u8], expected_port: u16) -> Result<ParsedRequ
         version: version.to_string(),
         keep_alive,
         range,
+        if_none_match,
+        if_modified_since,
+        if_range,
     })
 }
 
 /// Outcome of parsing a `Range` header value against a body
-/// length (AUDIT M3).
+/// length.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RangeOutcome {
     /// Malformed, multi-range, or a unit we do not speak: ignore
@@ -939,15 +1018,19 @@ pub fn parse_range(value: &str, len: u64) -> RangeOutcome {
     {
         return RangeOutcome::Ignore;
     }
-    if len == 0 {
-        return RangeOutcome::Unsatisfiable;
-    }
     if a.is_empty() {
         // Suffix range: the last b bytes. The digit check above
         // means this parse can only fail on u64 overflow — a
         // suffix longer than any file — so clamp to whole.
         let n: u64 = b.parse().unwrap_or(u64::MAX);
         if n == 0 {
+            // Area 06 F9 (RFC 9110 §14): a zero suffix length is
+            // an *invalid* range-set — ignore the header and
+            // serve the full body. 416 is reserved for valid
+            // range-sets that do not overlap the representation.
+            return RangeOutcome::Ignore;
+        }
+        if len == 0 {
             return RangeOutcome::Unsatisfiable;
         }
         if n >= len {
@@ -959,10 +1042,10 @@ pub fn parse_range(value: &str, len: u64) -> RangeOutcome {
         Ok(n) => n,
         Err(_) => return RangeOutcome::Ignore, // overflow: nonsense value
     };
-    if start >= len {
-        return RangeOutcome::Unsatisfiable;
-    }
     if b.is_empty() {
+        if start >= len {
+            return RangeOutcome::Unsatisfiable;
+        }
         return RangeOutcome::Slice(start, len - 1);
     }
     let end: u64 = match b.parse() {
@@ -970,9 +1053,191 @@ pub fn parse_range(value: &str, len: u64) -> RangeOutcome {
         Err(_) => return RangeOutcome::Ignore,
     };
     if end < start {
+        // Area 06 F9 (RFC 9110 §14): last-byte-pos before
+        // first-byte-pos is an invalid range-set — ignore the
+        // header (serve 200), never 416.
+        return RangeOutcome::Ignore;
+    }
+    if start >= len {
         return RangeOutcome::Unsatisfiable;
     }
     RangeOutcome::Slice(start, end.min(len - 1))
+}
+
+// ---------------------------------------------------------------------------
+// Cache validators (Area 06 F2 — RFC 9110 §13)
+// ---------------------------------------------------------------------------
+
+/// The cache validators for one served representation: an ETag
+/// and the file's modification time (whole seconds, the
+/// granularity HTTP dates carry). File responses are
+/// `Cache-Control: no-cache` — the client may store them but
+/// must revalidate — so a live reload of an unchanged page
+/// answers 304 instead of re-sending every asset, and only an
+/// actually-edited file is re-downloaded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileValidators {
+    pub etag: String,
+    pub last_modified_secs: Option<u64>,
+}
+
+/// Weak ETag for a file from its metadata: length + mtime in
+/// nanoseconds. Weak because two reads of the same path are
+/// not guaranteed byte-identical across a concurrent edit; the
+/// pair changes on any edit that moves either value.
+pub fn validators_for_metadata(meta: &std::fs::Metadata) -> FileValidators {
+    let (secs, nanos) = match meta.modified() {
+        Ok(t) => match t.duration_since(std::time::UNIX_EPOCH) {
+            Ok(d) => (Some(d.as_secs()), d.subsec_nanos()),
+            Err(_) => (None, 0),
+        },
+        Err(_) => (None, 0),
+    };
+    let nanos_total = secs.unwrap_or(0) as u128 * 1_000_000_000 + nanos as u128;
+    FileValidators {
+        etag: format!("W/\"{}-{}\"", meta.len(), nanos_total),
+        last_modified_secs: secs,
+    }
+}
+
+/// Strong ETag for an in-memory body (the injected HTML): the
+/// SHA-256 of the exact bytes served, so a same-second,
+/// same-length edit can never revalidate to a stale page.
+pub fn strong_etag_for_bytes(body: &[u8]) -> String {
+    let mut h = crate::core::sha256::Sha256::new();
+    h.update(body);
+    format!("\"{}\"", h.finalize_hex())
+}
+
+const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// Format epoch seconds as an IMF-fixdate (`Sun, 06 Nov 1994
+/// 08:49:37 GMT`) — the only date format HTTP senders generate.
+pub fn format_http_date(epoch_secs: u64) -> String {
+    let days = (epoch_secs / 86_400) as i64;
+    let secs_of_day = epoch_secs % 86_400;
+    let (y, m, d) = civil_from_days(days);
+    // 1970-01-01 was a Thursday (index 4 with Sunday = 0).
+    let weekday = WEEKDAYS[((days + 4).rem_euclid(7)) as usize];
+    format!(
+        "{weekday}, {d:02} {} {y} {:02}:{:02}:{:02} GMT",
+        MONTHS[(m - 1) as usize],
+        secs_of_day / 3600,
+        (secs_of_day % 3600) / 60,
+        secs_of_day % 60
+    )
+}
+
+/// Days since 1970-01-01 → (year, month, day). Howard
+/// Hinnant's `civil_from_days` algorithm.
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// Days since 1970-01-01 for a civil date (inverse of
+/// [`civil_from_days`]).
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let mp = if m > 2 { m - 3 } else { m + 9 } as u64;
+    let doy = (153 * mp + 2) / 5 + (d as u64 - 1);
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
+
+/// Parse an IMF-fixdate back to epoch seconds. Anything else
+/// (RFC 850 dates, asctime, garbage) returns `None` and the
+/// header is ignored, which RFC 9110 permits recipients to do
+/// for formats they do not generate.
+pub fn parse_http_date(text: &str) -> Option<u64> {
+    // Shape: "Sun, 06 Nov 1994 08:49:37 GMT" — fixed fields.
+    let text = text.trim();
+    let (_, rest) = text.split_once(", ")?;
+    let mut parts = rest.split(' ');
+    let day: u32 = parts.next()?.parse().ok()?;
+    let month_name = parts.next()?;
+    let month = MONTHS.iter().position(|m| *m == month_name)? as u32 + 1;
+    let year: i64 = parts.next()?.parse().ok()?;
+    let mut hms = parts.next()?.split(':');
+    let hh: u64 = hms.next()?.parse().ok()?;
+    let mm: u64 = hms.next()?.parse().ok()?;
+    let ss: u64 = hms.next()?.parse().ok()?;
+    if parts.next()? != "GMT" || !(1..=31).contains(&day) || hh > 23 || mm > 59 || ss > 60 {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    if days < 0 {
+        return None;
+    }
+    Some(days as u64 * 86_400 + hh * 3600 + mm * 60 + ss)
+}
+
+/// The opaque tag of an ETag value, with any weak indicator
+/// stripped — the basis of weak comparison (RFC 9110 §8.8.3).
+fn etag_opaque(etag: &str) -> &str {
+    let t = etag.trim();
+    t.strip_prefix("W/").unwrap_or(t)
+}
+
+/// Does an `If-None-Match` header match `etag`? Weak
+/// comparison over the comma-separated list; `*` matches any
+/// current representation.
+pub fn if_none_match_matches(header: &str, etag: &str) -> bool {
+    header.split(',').any(|candidate| {
+        let candidate = candidate.trim();
+        candidate == "*" || etag_opaque(candidate) == etag_opaque(etag)
+    })
+}
+
+/// Evaluate a conditional GET/HEAD (RFC 9110 §13.2.2):
+/// `If-None-Match` takes precedence; `If-Modified-Since` is
+/// consulted only in its absence. True = the client's copy is
+/// fresh, answer 304.
+pub fn is_fresh(
+    if_none_match: Option<&str>,
+    if_modified_since: Option<&str>,
+    validators: &FileValidators,
+) -> bool {
+    if let Some(inm) = if_none_match {
+        return if_none_match_matches(inm, &validators.etag);
+    }
+    if let (Some(ims), Some(mtime)) = (if_modified_since, validators.last_modified_secs) {
+        if let Some(since) = parse_http_date(ims) {
+            return mtime <= since;
+        }
+    }
+    false
+}
+
+/// Does an `If-Range` value still match the representation
+/// (RFC 9110 §13.1.5)? An ETag value demands *strong*
+/// comparison — a weak ETag (ours, for streamed files) never
+/// matches, so the range is dropped and the full body is sent.
+/// A date value matches when it equals the representation's
+/// Last-Modified second.
+pub fn if_range_matches(value: &str, validators: &FileValidators) -> bool {
+    let value = value.trim();
+    if value.starts_with('"') || value.starts_with("W/") {
+        !validators.etag.starts_with("W/") && etag_opaque(value) == etag_opaque(&validators.etag)
+    } else {
+        match (parse_http_date(value), validators.last_modified_secs) {
+            (Some(date), Some(mtime)) => date == mtime,
+            _ => false,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -983,7 +1248,7 @@ pub fn parse_range(value: &str, len: u64) -> RangeOutcome {
 /// more than the global head budget. 431 when the budget is
 /// exceeded, 400 on EOF before the line completes or when the
 /// total head deadline passes mid-line (a byte-dribbling peer
-/// must not stretch one line past the deadline — AUDIT L1).
+/// must not stretch one line past the deadline).
 fn read_header_line(
     reader: &mut impl BufRead,
     budget: &mut usize,
@@ -1029,7 +1294,7 @@ enum HeadRead {
     Closed,
     /// Head exceeded the byte budget.
     TooLarge,
-    /// Total deadline hit mid-head (slow-loris — AUDIT L1).
+    /// Total deadline hit mid-head (slow-loris).
     TimedOut,
 }
 
@@ -1122,7 +1387,7 @@ fn handle_conn(
         };
         served += 1;
         let close_after = !req.keep_alive || served >= MAX_REQUESTS_PER_CONNECTION;
-        // AUDIT 0.40.2: the body is suppressed for HEAD only.
+        // the body is suppressed for HEAD only.
         // This used to be `method == "GET"`, which made the
         // error arms ABOVE the method gate (events, the
         // reserved prefix) advertise a Content-Length they
@@ -1132,165 +1397,277 @@ fn handle_conn(
         // unchanged.
         let send_body = req.method != "HEAD";
 
-        let path = req.target.split(['?', '#']).next().unwrap_or("/");
+        if dispatch_request(&mut writer, &req, &roots, &hub, close_after, send_body) {
+            return;
+        }
+        // Keep-alive: loop for the next request. Any buffered
+        // pipelined bytes stay in `reader` — correct.
+    }
+}
 
-        // Live-reload event stream for one root (GET only, held
-        // open; the connection ends with the stream). v22: the
-        // error arms honor send_body, so a HEAD request here gets
-        // headers only (AUDIT V22-2).
-        if let Some(id_str) = path.strip_prefix(EVENTS_PREFIX) {
-            match id_str.parse::<u64>() {
-                Ok(root_id) if req.method == "GET" && rw_read(&roots).contains_key(&root_id) => {
-                    serve_events(&mut writer, &hub, root_id);
-                }
-                Ok(_) if req.method == "GET" => {
-                    let _ = respond_bytes(
-                        &mut writer,
-                        404,
-                        "text/plain; charset=utf-8",
-                        b"404 Not Found",
-                        send_body,
-                        true,
-                    );
-                }
-                Ok(_) => {
-                    // Non-GET on the events endpoint: 405; for
-                    // HEAD, send_body is false, so headers only.
-                    let _ = respond_bytes(
-                        &mut writer,
-                        405,
-                        "text/plain; charset=utf-8",
-                        status_message(405),
-                        send_body,
-                        true,
-                    );
-                }
-                Err(_) => {
-                    let _ = respond_bytes(
-                        &mut writer,
-                        404,
-                        "text/plain; charset=utf-8",
-                        b"404 Not Found",
-                        send_body,
-                        true,
-                    );
+/// Dispatch one parsed request (split out of `handle_conn`:
+/// the connection loop above owns reading and keep-alive;
+/// this owns where a request goes). Returns true when the
+/// connection is finished — every dispatch arm closes after
+/// itself except a completed file serve, which ends the
+/// connection only when `close_after` says so.
+fn dispatch_request(
+    writer: &mut TcpStream,
+    req: &ParsedRequest,
+    roots: &Arc<RwLock<HashMap<u64, RootEntry>>>,
+    hub: &Arc<ReloadHub>,
+    close_after: bool,
+    send_body: bool,
+) -> bool {
+    let path = req.target.split(['?', '#']).next().unwrap_or("/");
+
+    // Live-reload event stream for one root (GET only, held
+    // open; the connection ends with the stream). v22: the
+    // error arms honor send_body, so a HEAD request here gets
+    // headers only.
+    if let Some(id_str) = path.strip_prefix(EVENTS_PREFIX) {
+        match id_str.parse::<u64>() {
+            Ok(root_id) if req.method == "GET" && rw_read(roots).contains_key(&root_id) => {
+                serve_events(writer, hub, root_id);
+            }
+            Ok(_) if req.method == "GET" => {
+                let _ = respond_bytes(
+                    writer,
+                    404,
+                    "text/plain; charset=utf-8",
+                    b"404 Not Found",
+                    send_body,
+                    true,
+                );
+            }
+            Ok(_) => {
+                // Non-GET on the events endpoint: 405; for
+                // HEAD, send_body is false, so headers only.
+                let _ = respond_bytes(
+                    writer,
+                    405,
+                    "text/plain; charset=utf-8",
+                    status_message(405),
+                    send_body,
+                    true,
+                );
+            }
+            Err(_) => {
+                let _ = respond_bytes(
+                    writer,
+                    404,
+                    "text/plain; charset=utf-8",
+                    b"404 Not Found",
+                    send_body,
+                    true,
+                );
+            }
+        }
+        return true;
+    }
+    // The live-reload client as a served file (Area 06
+    // F3), token-scoped exactly like the events endpoint.
+    if let Some(id_str) = path.strip_prefix(RELOAD_SCRIPT_PREFIX) {
+        match id_str.parse::<u64>() {
+            Ok(root_id)
+                if (req.method == "GET" || req.method == "HEAD")
+                    && rw_read(roots).contains_key(&root_id) =>
+            {
+                let js = reload_client_js(root_id);
+                let _ = respond_bytes(
+                    writer,
+                    200,
+                    "text/javascript; charset=utf-8",
+                    js.as_bytes(),
+                    send_body,
+                    true,
+                );
+            }
+            Ok(_) if req.method == "GET" || req.method == "HEAD" => {
+                let _ = respond_bytes(
+                    writer,
+                    404,
+                    "text/plain; charset=utf-8",
+                    b"404 Not Found",
+                    send_body,
+                    true,
+                );
+            }
+            Ok(_) => {
+                let _ = respond_bytes(
+                    writer,
+                    405,
+                    "text/plain; charset=utf-8",
+                    status_message(405),
+                    send_body,
+                    true,
+                );
+            }
+            Err(_) => {
+                let _ = respond_bytes(
+                    writer,
+                    404,
+                    "text/plain; charset=utf-8",
+                    b"404 Not Found",
+                    send_body,
+                    true,
+                );
+            }
+        }
+        return true;
+    }
+    if path == "/__pico/events" || path.starts_with("/__pico/") {
+        // The v12 global endpoint is gone (M1); anything else
+        // under the reserved prefix is a 404, never a lookup.
+        let _ = respond_bytes(
+            writer,
+            404,
+            "text/plain; charset=utf-8",
+            b"404 Not Found",
+            send_body,
+            true,
+        );
+        return true;
+    }
+
+    if req.method != "GET" && req.method != "HEAD" {
+        let _ = respond_bytes(
+            writer,
+            405,
+            "text/plain; charset=utf-8",
+            b"Method Not Allowed",
+            true,
+            true,
+        );
+        return true;
+    }
+    match resolve_file(path, roots) {
+        Ok((file, root_id)) => {
+            let meta = std::fs::metadata(&file).ok();
+            let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+            // Area 06 F2: cache validators for this file.
+            let validators = meta.as_ref().map(validators_for_metadata);
+            // Range applies to streamed bodies. HTML small
+            // enough for injection is never range-served: a
+            // partial HTML body must not ship without its
+            // reload-script logic being whole-document.
+            let injectable = is_html(&file) && len <= MAX_INJECT_HTML_BYTES;
+            // Area 06 F2 (If-Range, RFC 9110 §13.1.5): a
+            // range resume applies only while the validator
+            // still matches; a changed file is re-sent whole
+            // rather than spliced from two versions.
+            let mut range_applies = !injectable;
+            if range_applies {
+                if let (Some(v), Some(ir)) = (&validators, req.if_range.as_deref()) {
+                    if !if_range_matches(ir, v) {
+                        range_applies = false;
+                    }
                 }
             }
-            return;
-        }
-        if path == "/__pico/events" || path.starts_with("/__pico/") {
-            // The v12 global endpoint is gone (M1); anything else
-            // under the reserved prefix is a 404, never a lookup.
-            let _ = respond_bytes(
-                &mut writer,
-                404,
-                "text/plain; charset=utf-8",
-                b"404 Not Found",
-                send_body,
-                true,
-            );
-            return;
-        }
-
-        if req.method != "GET" && req.method != "HEAD" {
-            let _ = respond_bytes(
-                &mut writer,
-                405,
-                "text/plain; charset=utf-8",
-                b"Method Not Allowed",
-                true,
-                true,
-            );
-            return;
-        }
-        match resolve_file(path, &roots) {
-            Ok((file, root_id)) => {
-                let len = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
-                // Range applies to streamed bodies. HTML small
-                // enough for injection is never range-served: a
-                // partial HTML body must not ship without its
-                // reload-script logic being whole-document.
-                let want_range = if is_html(&file) && len <= MAX_INJECT_HTML_BYTES {
-                    None
-                } else {
-                    req.range.as_deref()
-                };
+            let want_range = if range_applies {
+                req.range.as_deref()
+            } else {
+                None
+            };
+            // Conditional requests for streamed bodies are
+            // answered here; injectable HTML is evaluated
+            // inside respond_file, over the exact injected
+            // bytes (its ETag is a hash of those bytes).
+            let fresh = !injectable
+                && validators.as_ref().is_some_and(|v| {
+                    is_fresh(
+                        req.if_none_match.as_deref(),
+                        req.if_modified_since.as_deref(),
+                        v,
+                    )
+                });
+            if fresh {
+                match validators.as_ref() {
+                    Some(v) => {
+                        if respond_not_modified(writer, v, close_after).is_err() {
+                            return true;
+                        }
+                    }
+                    None => return true,
+                }
+            } else {
                 match want_range.map(|r| parse_range(r, len)) {
                     Some(RangeOutcome::Unsatisfiable) => {
-                        // AUDIT V22-1: send_body threaded through —
+                        // send_body threaded through —
                         // a HEAD 416 no longer carries a body.
-                        // AUDIT 0.40.2 (A5-3): a failed write here
+                        // a failed write here
                         // closes the connection like every other
                         // response site — never loop keep-alive on
                         // a desynced stream.
-                        if respond_range_unsatisfiable(&mut writer, len, close_after, send_body)
-                            .is_err()
+                        if respond_range_unsatisfiable(writer, len, close_after, send_body).is_err()
                         {
-                            return;
+                            return true;
                         }
                     }
                     Some(RangeOutcome::Slice(start, end)) => {
-                        // AUDIT V29 (A5-3): a mid-stream error
+                        // a mid-stream error
                         // (above all: the file shrank under the
                         // promised Content-Length) closes the
                         // connection — never loop keep-alive on
                         // a desynced stream.
                         if respond_file(
-                            &mut writer,
+                            writer,
                             &file,
                             len,
                             Some((start, end)),
                             send_body,
                             close_after,
                             root_id,
+                            validators.clone(),
+                            req.if_none_match.as_deref(),
+                            req.if_modified_since.as_deref(),
                         )
                         .is_err()
                         {
-                            return;
+                            return true;
                         }
                     }
                     Some(RangeOutcome::Ignore) | None => {
                         if respond_file(
-                            &mut writer,
+                            writer,
                             &file,
                             len,
                             None,
                             send_body,
                             close_after,
                             root_id,
+                            validators.clone(),
+                            req.if_none_match.as_deref(),
+                            req.if_modified_since.as_deref(),
                         )
                         .is_err()
                         {
-                            return;
+                            return true;
                         }
                     }
                 }
             }
-            Err(status) => {
-                // AUDIT 0.40.2 (A5-3): same rule as the 416 arm
-                // above — a failed write closes the connection
-                // instead of looping keep-alive on a desynced
-                // stream.
-                if respond_bytes(
-                    &mut writer,
-                    status,
-                    "text/plain; charset=utf-8",
-                    status_message(status),
-                    send_body,
-                    close_after,
-                )
-                .is_err()
-                {
-                    return;
-                }
+        }
+        Err(status) => {
+            // same rule as the 416 arm
+            // above — a failed write closes the connection
+            // instead of looping keep-alive on a desynced
+            // stream.
+            if respond_bytes(
+                writer,
+                status,
+                "text/plain; charset=utf-8",
+                status_message(status),
+                send_body,
+                close_after,
+            )
+            .is_err()
+            {
+                return true;
             }
         }
-        if close_after {
-            return;
-        }
-        // Keep-alive: loop for the next request. Any buffered
-        // pipelined bytes stay in `reader` — correct.
     }
+    close_after
 }
 
 fn status_message(status: u16) -> &'static [u8] {
@@ -1301,6 +1678,8 @@ fn status_message(status: u16) -> &'static [u8] {
         405 => b"405 Method Not Allowed",
         416 => b"416 Range Not Satisfiable",
         431 => b"431 Request Header Fields Too Large",
+        // Polish F16: the busy/locked body — plain and retryable.
+        503 => BUSY_BODY,
         _ => b"404 Not Found",
     }
 }
@@ -1354,7 +1733,7 @@ fn serve_events(writer: &mut TcpStream, hub: &Arc<ReloadHub>, root_id: u64) {
 const WINDOWS_DEVICE_NAMES: &[&str] = &[
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
     "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
-    // AUDIT 0.40.1: the console device aliases are reserved too.
+    // the console device aliases are reserved too.
     "CONIN$", "CONOUT$",
 ];
 
@@ -1390,11 +1769,69 @@ pub fn normalize_relative_path(decoded: &str) -> Result<Vec<String>, u16> {
     Ok(out)
 }
 
+/// Sensitive-file deny list (Area 06 F1), adapted from Vite's
+/// default `server.fs.deny` as extended in current versions:
+/// basenames `.env`, `.env.*`, `.npmrc`, `.yarnrc.yml`;
+/// extensions `crt/pem/key/p12/pfx/cer/der`; and any `.git`
+/// path component. A served page is same-origin with its whole
+/// root — and opening one file serves its entire parent folder
+/// — so without this list an untrusted previewed page could
+/// `fetch()` a sibling `.env` or the project's `.git` tree and
+/// POST it out. Name-based and checked on the normalized
+/// segments, before any filesystem access (the watcher already
+/// special-cases `.git` the same way). Matching is
+/// case-insensitive: Windows filesystems are.
+pub fn is_sensitive_path(segments: &[String]) -> bool {
+    const DENIED_EXTS: &[&str] = &["crt", "pem", "key", "p12", "pfx", "cer", "der"];
+    for seg in segments {
+        if seg.eq_ignore_ascii_case(".git") {
+            return true;
+        }
+    }
+    let Some(name) = segments.last() else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    if lower == ".env" || lower.starts_with(".env.") || lower == ".npmrc" || lower == ".yarnrc.yml"
+    {
+        return true;
+    }
+    match lower.rsplit_once('.') {
+        Some((_, ext)) => DENIED_EXTS.contains(&ext),
+        None => false,
+    }
+}
+
 /// Resolve a request path to a regular file inside a registered
 /// root, plus the root token it belongs to (for reload-script
 /// injection). Err(status) is 400 for undecodable/unsafe paths,
 /// 404 for everything else (missing files, traversal attempts,
 /// directories without index, unregistered roots).
+/// Polish F16: is this io failure a BUSY/LOCKED condition on
+/// a path that exists, rather than a missing file? Windows
+/// sharing violations (raw OS 32/33) and the cross-platform
+/// kinds that mean "there, but not openable right now" map to
+/// a retryable 503; NotFound stays 404.
+pub fn open_error_status(e: &std::io::Error, path_exists: bool) -> u16 {
+    if e.kind() == std::io::ErrorKind::NotFound && !path_exists {
+        return 404;
+    }
+    #[cfg(windows)]
+    if matches!(e.raw_os_error(), Some(32) | Some(33)) {
+        return 503;
+    }
+    if path_exists {
+        return 503;
+    }
+    match e.kind() {
+        std::io::ErrorKind::PermissionDenied => 503,
+        _ => 404,
+    }
+}
+
+/// The plain retryable body for a busy/locked file (F16).
+pub const BUSY_BODY: &[u8] = b"503 Service Unavailable - file is busy; retry shortly";
+
 fn resolve_file(
     path: &str,
     roots: &RwLock<HashMap<u64, RootEntry>>,
@@ -1411,11 +1848,20 @@ fn resolve_file(
         .ok_or(404u16)?;
     let rel_decoded = percent_decode(rel_raw).ok_or(400u16)?;
     let segments = normalize_relative_path(&rel_decoded)?;
+    // Area 06 F1: sensitive files are refused as if absent,
+    // before the filesystem is touched (see is_sensitive_path).
+    if is_sensitive_path(&segments) {
+        return Err(404);
+    }
     let mut target = root.clone();
     for seg in &segments {
         target.push(seg);
     }
-    let canon = target.canonicalize().map_err(|_| 404u16)?;
+    let canon = target.canonicalize().map_err(|e| {
+        // Polish F16: canonicalize failing on a path that
+        // EXISTS (locked/busy) is a retryable 503, not a 404.
+        open_error_status(&e, target.exists())
+    })?;
     if !canon.starts_with(&root) {
         return Err(404);
     }
@@ -1440,6 +1886,7 @@ fn reason_phrase(status: u16) -> &'static str {
     match status {
         200 => "OK",
         206 => "Partial Content",
+        304 => "Not Modified",
         400 => "Bad Request",
         403 => "Forbidden",
         404 => "Not Found",
@@ -1496,8 +1943,65 @@ fn respond_range_unsatisfiable(
         connection_token(close_after)
     );
     stream.write_all(head.as_bytes())?;
-    // AUDIT V22-1: headers advertise the body a GET would have
+    // headers advertise the body a GET would have
     // received; a HEAD response must not carry the bytes.
+    if send_body {
+        stream.write_all(body)?;
+    }
+    stream.flush()
+}
+
+/// A 304 response (Area 06 F2): validators only, never a
+/// body. Carries the representation's ETag / Last-Modified so
+/// the client's cache entry is refreshed in place.
+fn respond_not_modified(
+    stream: &mut TcpStream,
+    validators: &FileValidators,
+    close_after: bool,
+) -> std::io::Result<()> {
+    let mut head = format!(
+        "HTTP/1.1 304 {}\r\nETag: {}\r\nCache-Control: no-cache\r\n",
+        reason_phrase(304),
+        validators.etag
+    );
+    if let Some(secs) = validators.last_modified_secs {
+        head.push_str(&format!("Last-Modified: {}\r\n", format_http_date(secs)));
+    }
+    head.push_str(security_headers());
+    head.push_str(&format!(
+        "Connection: {}\r\n\r\n",
+        connection_token(close_after)
+    ));
+    stream.write_all(head.as_bytes())?;
+    stream.flush()
+}
+
+/// A 200 response for an in-memory body with cache validators
+/// (Area 06 F2): `no-cache` + ETag + Last-Modified, so the
+/// next load revalidates instead of re-downloading.
+fn respond_bytes_validated(
+    stream: &mut TcpStream,
+    ctype: &str,
+    body: &[u8],
+    validators: &FileValidators,
+    send_body: bool,
+    close_after: bool,
+) -> std::io::Result<()> {
+    let mut head = format!(
+        "HTTP/1.1 200 {}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nETag: {}\r\nCache-Control: no-cache\r\n",
+        reason_phrase(200),
+        body.len(),
+        validators.etag
+    );
+    if let Some(secs) = validators.last_modified_secs {
+        head.push_str(&format!("Last-Modified: {}\r\n", format_http_date(secs)));
+    }
+    head.push_str(security_headers());
+    head.push_str(&format!(
+        "Connection: {}\r\n\r\n",
+        connection_token(close_after)
+    ));
+    stream.write_all(head.as_bytes())?;
     if send_body {
         stream.write_all(body)?;
     }
@@ -1506,7 +2010,11 @@ fn respond_range_unsatisfiable(
 
 /// Serve a resolved file: injected-in-memory for small HTML,
 /// streamed (with optional single-range window) for everything
-/// else.
+/// else. `validators`/`if_*` carry Area 06 F2's conditional
+/// state: streamed bodies were already evaluated by the
+/// caller; the injected-HTML branch evaluates here, over the
+/// exact injected bytes.
+#[allow(clippy::too_many_arguments)]
 fn respond_file(
     stream: &mut TcpStream,
     file_path: &Path,
@@ -1515,33 +2023,54 @@ fn respond_file(
     send_body: bool,
     close_after: bool,
     root_id: u64,
+    validators: Option<FileValidators>,
+    if_none_match: Option<&str>,
+    if_modified_since: Option<&str>,
 ) -> std::io::Result<()> {
     if range.is_none() && is_html(file_path) && len <= MAX_INJECT_HTML_BYTES {
         match std::fs::read(file_path) {
             Ok(bytes) => {
                 let body = inject_reload_script(&bytes, root_id);
-                return respond_bytes(
+                // The validator covers the INJECTED bytes
+                // (strong ETag = their SHA-256), so a
+                // same-second same-length edit can never
+                // revalidate to a stale page.
+                let v = FileValidators {
+                    etag: strong_etag_for_bytes(&body),
+                    last_modified_secs: validators.as_ref().and_then(|v| v.last_modified_secs),
+                };
+                if is_fresh(if_none_match, if_modified_since, &v) {
+                    return respond_not_modified(stream, &v, close_after);
+                }
+                return respond_bytes_validated(
                     stream,
-                    200,
                     mime_for(file_path),
                     &body,
+                    &v,
                     send_body,
                     close_after,
                 );
             }
-            Err(_) => {
+            Err(e) => {
+                // Polish F16: a read failure on the resolved
+                // (existing) file is busy/locked, not missing.
+                let status = open_error_status(&e, file_path.exists());
                 return respond_bytes(
                     stream,
-                    404,
+                    status,
                     "text/plain; charset=utf-8",
-                    b"404 Not Found",
+                    if status == 503 {
+                        BUSY_BODY
+                    } else {
+                        b"404 Not Found"
+                    },
                     send_body,
                     close_after,
                 );
             }
         }
     }
-    // AUDIT V28 (A5-L1): an open failure here (the file lost a
+    // an open failure here (the file lost a
     // canonicalize→open race, an AV lock, a vanished temp) must
     // still produce a RESPONSE. Through v27 the error
     // propagated and both call sites discarded it — zero bytes
@@ -1551,18 +2080,28 @@ fn respond_file(
     // is not there.
     let mut file = match std::fs::File::open(file_path) {
         Ok(f) => f,
-        Err(_) => {
+        Err(e) => {
+            // Polish F16: the file resolved (it exists); an
+            // open failure here is a lock/busy condition on
+            // Windows (sharing violation) — answer a plain
+            // retryable 503, not "404 Not Found". A file that
+            // truly vanished in the race stays 404.
+            let status = open_error_status(&e, file_path.exists());
             return respond_bytes(
                 stream,
-                404,
+                status,
                 "text/plain; charset=utf-8",
-                b"404 Not Found",
+                if status == 503 {
+                    BUSY_BODY
+                } else {
+                    b"404 Not Found"
+                },
                 send_body,
                 close_after,
             );
         }
     };
-    // AUDIT V29 (A5-3): the length that governs the head is
+    // the length that governs the head is
     // the OPENED handle's, not the caller's pre-open metadata
     // — a file that shrinks between the two (the live-edit
     // workload exactly) otherwise gets a head promising bytes
@@ -1572,7 +2111,15 @@ fn respond_file(
     // past the shrunken end degrades to a full 200 of what
     // exists now. Both are honest answers; a short body on a
     // reusable connection is not (see the read loop).
-    let len = file.metadata().map(|m| m.len()).unwrap_or(len);
+    let handle_meta = file.metadata().ok();
+    let len = handle_meta.as_ref().map(|m| m.len()).unwrap_or(len);
+    // Validators from the OPENED handle, like the length
+    // above (Area 06 F2): they describe the bytes actually
+    // being streamed, not a pre-open snapshot.
+    let validators = handle_meta
+        .as_ref()
+        .map(validators_for_metadata)
+        .or(validators);
     let (start, end, status) = match range {
         Some((s, e)) if s < len => (s, e.min(len - 1), 206u16),
         Some(_) if len > 0 => (0, len - 1, 200u16),
@@ -1581,12 +2128,18 @@ fn respond_file(
     };
     let body_len = if len == 0 { 0 } else { end - start + 1 };
     let mut head = format!(
-        "HTTP/1.1 {status} {}\r\nContent-Type: {}\r\nContent-Length: {body_len}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\n{}Connection: {}\r\n",
+        "HTTP/1.1 {status} {}\r\nContent-Type: {}\r\nContent-Length: {body_len}\r\nAccept-Ranges: bytes\r\nCache-Control: no-cache\r\n{}Connection: {}\r\n",
         reason_phrase(status),
         mime_for(file_path),
         security_headers(),
         connection_token(close_after)
     );
+    if let Some(v) = &validators {
+        head.push_str(&format!("ETag: {}\r\n", v.etag));
+        if let Some(secs) = v.last_modified_secs {
+            head.push_str(&format!("Last-Modified: {}\r\n", format_http_date(secs)));
+        }
+    }
     if status == 206 {
         head.push_str(&format!("Content-Range: bytes {start}-{end}/{len}\r\n"));
     }
@@ -1600,7 +2153,7 @@ fn respond_file(
             let want = (remaining as usize).min(buf.len());
             let n = file.read(&mut buf[..want])?;
             if n == 0 {
-                // AUDIT V29 (A5-3): EOF before the promised
+                // EOF before the promised
                 // length (the file shrank mid-stream). The
                 // head already promised body_len bytes, so the
                 // only honest move left is to CLOSE: returning
@@ -1617,4 +2170,78 @@ fn respond_file(
         }
     }
     stream.flush()
+}
+
+// ---------------------------------------------------------------------------
+// Watcher relevance + batching (Area 06 F6/F7)
+// ---------------------------------------------------------------------------
+
+/// Quiet period for watcher batching (Area 06 F6): a batch
+/// closes only after this long with no new event — a sliding
+/// window, not the fixed 120 ms delay it replaces, so a write
+/// still in progress keeps the batch open and the reload
+/// never fires mid-write. Sized for reload latency, not for
+/// upload safety (chokidar's `awaitWriteFinish` default is
+/// 2000 ms; Pico's hard cap below bounds the worst case).
+pub const WATCH_QUIET_PERIOD: Duration = Duration::from_millis(200);
+/// Hard cap on one watcher batch: a continuous event stream
+/// (a bundler writing non-stop) still reloads within ~1 s.
+pub const WATCH_BATCH_CAP: Duration = Duration::from_secs(1);
+
+/// Should a change under this relative path trigger a reload?
+/// Directories that never affect the rendered page are ignored
+/// (dependency trees and VCS internals are the watcher-flood
+/// sources), and so are editor save artifacts (Area 06 F7 —
+/// the set chokidar filters by default: Vim swap files,
+/// `~` backups, Sublime temp files, generic `.tmp` files and
+/// `#…#` autosaves), which otherwise each cost a full reload.
+pub fn is_relevant_change(rel: &Path) -> bool {
+    const IGNORED: &[&str] = &["node_modules", ".git"];
+    for c in rel.components() {
+        let name = c.as_os_str().to_string_lossy();
+        if IGNORED.iter().any(|i| *i == name) {
+            return false;
+        }
+    }
+    if let Some(name) = rel.file_name() {
+        if is_editor_temp_name(&name.to_string_lossy()) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_editor_temp_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".swp")
+        || lower.ends_with(".swx")
+        || lower.ends_with('~')
+        || lower.ends_with(".tmp")
+        || lower.contains(".subl")
+        || (name.len() > 2 && name.starts_with('#') && name.ends_with('#'))
+}
+
+/// Collect one watcher batch starting from `first`: keep
+/// receiving until the channel has been quiet for
+/// [`WATCH_QUIET_PERIOD`], with the whole batch capped at
+/// [`WATCH_BATCH_CAP`] from the first event (Area 06 F6).
+/// A disconnected channel closes the batch immediately.
+pub fn collect_watch_batch(
+    rx: &std::sync::mpsc::Receiver<(u64, Vec<PathBuf>)>,
+    first: (u64, Vec<PathBuf>),
+) -> Vec<(u64, Vec<PathBuf>)> {
+    let mut batch = vec![first];
+    let started = Instant::now();
+    loop {
+        let elapsed = started.elapsed();
+        if elapsed >= WATCH_BATCH_CAP {
+            break;
+        }
+        let wait = WATCH_QUIET_PERIOD.min(WATCH_BATCH_CAP - elapsed);
+        match rx.recv_timeout(wait) {
+            Ok(m) => batch.push(m),
+            Err(_) => break,
+        }
+    }
+    batch
 }

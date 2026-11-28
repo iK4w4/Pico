@@ -58,7 +58,7 @@ impl ManagerBackend {
 
 /// Convert one manager view into the coordinator's task
 /// view, field for field (the two structs carry the same
-/// twenty fields by design).
+/// twenty-one fields by design).
 fn to_dl_view(v: DownloadView) -> DlTaskView {
     DlTaskView {
         id: v.id,
@@ -81,6 +81,7 @@ fn to_dl_view(v: DownloadView) -> DlTaskView {
         refreshing: v.refreshing,
         speed_bps: v.speed_bps,
         eta_secs: v.eta_secs,
+        foreign: v.foreign,
     }
 }
 

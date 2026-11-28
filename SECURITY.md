@@ -1,6 +1,6 @@
 # Pico — Security Model
 
-This document describes the **public build** of Pico 0.41.5 —
+This document describes the **public build** of Pico 0.42.0 —
 the one built from this source tree. The `Pico.exe` attached
 to this repository's releases is built from this tree.
 
@@ -29,14 +29,13 @@ dragging and handed to a new Pico window.
 
 Pico is a young, one-person project for **local
 development**. For banking, email and anything else
-sensitive, use a mainstream browser (Edge, Firefox,
-Chrome).
+sensitive, use a mainstream browser.
 
 ## Verifying the release download
 
-The `Pico.exe` attached to the 0.41.5 release is 1,935,360
+The `Pico.exe` attached to the 0.42.0 release is 2,129,408
 bytes with SHA-256
-`20741f2ed130c40cfd2259904a9a0b7df047780a4f309b539993243666a75d22`.
+`2d7c571fd41daf4a3455a1bb257945f9203058db63a57fdca539ce3f191616b4`.
 If your copy's hash differs, it is not the file published
 from this tree.
 
@@ -291,7 +290,7 @@ product token removed. Several sign-in flows — notably
 Google's — reject or degrade the Edge token; this is
 a compatibility choice, disclosed here rather than
 hidden. Pico's own requests (the filter-list download
-and the download engine) identify as `Pico/0.41.5`.
+and the download engine) identify as `Pico/0.42.0`.
 
 ## Phone Teleport
 
@@ -306,16 +305,16 @@ Teleport on networks you trust.
 
 ## Dependency audit
 
-Checked **2026-11-11** for this release, on top of a
+Checked **2026-11-28** for this release, on top of a
 six-front audit of Pico's own code (IPC gates, the
 download engine, the WinHTTP transport, the local
 server, the Shield, the shell and the parsers — the
 last also fuzz-probed with 574 malformed inputs, zero
 panics). The shipped dependency graph
-(`x86_64-pc-windows-msvc`) is **104 crates**; every one
+(`x86_64-pc-windows-msvc`) is **95 crates**; every one
 was checked against the **RustSec advisory database**.
 
-Result: **no known vulnerabilities** in the shipped
+Result: `cargo audit` reports **0 known vulnerabilities** in the shipped
 graph. One "unmaintained" notice — `instant` 0.1.13,
 a transitive dependency of `notify` (the file
 watcher) — is accepted and tracked upstream; it is

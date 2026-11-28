@@ -1,4 +1,22 @@
-//! Measured-perf harness for the 0.41.2 perf pass (subagent copy).
+//! Measured-perf harness for Pico's hot paths. It times, as
+//! medians of repeated batches on this host:
+//!
+//! - the Shield's per-request decision (`core::shield`) over
+//!   benign, tracker, anchored and many-token URLs;
+//! - the nav store (`core::navstore`): suggestions, history
+//!   search, visit/title recording, sanitizing, store merge,
+//!   serialization, and the save / save-merged write paths;
+//! - persisted state (`core::state`): serialization, save and
+//!   sanitizing;
+//! - the downloads surface: the speed meter, the coordinator's
+//!   card view (`core::dlcoord`), and loading a full set of
+//!   persisted task files (`core::download`);
+//! - localhost service detection (`core::detect`): target
+//!   normalization, service signatures and HTTP response
+//!   parsing;
+//! - the favicon cache (`core::icons`): URI-map construction
+//!   over a full cache.
+//!
 //! Run: cargo run --release --locked --no-default-features --example perf_bench
 //! Every figure is a median of repeated batch timings on this host.
 
@@ -170,6 +188,9 @@ fn full_store() -> NavStore {
             title: format!("Article number {i} about topic {}", i % 40),
             last_visited: NOW - i * 60_000,
             visits: (i % 17 + 1) as u32,
+            recent_visits: vec![NOW - i * 60_000],
+            typed_visits: 0,
+            unproven: false,
         });
     }
     for i in 0..200u64 {
@@ -247,6 +268,9 @@ fn bench_nav() {
                 title: format!("Other {i}"),
                 last_visited: NOW - i * 1000,
                 visits: 1,
+                recent_visits: vec![NOW - i * 1000],
+                typed_visits: 0,
+                unproven: false,
             });
         }
         bench_total("nav merge_nav_stores(ours full, disk full+50)", 5, || {
@@ -426,6 +450,7 @@ fn task_views(n: usize) -> Vec<DlTaskView> {
             refreshing: false,
             speed_bps: Some(1_200_000),
             eta_secs: Some(4),
+            foreign: false,
         })
         .collect()
 }
@@ -535,6 +560,130 @@ fn bench_detect() {
     });
 }
 
+// ---------------------------------------------------------------- nav save / load (Worker F, research 07 §5.4)
+
+fn bench_nav_save_load() {
+    let store = full_store();
+    let dir = std::env::temp_dir().join(format!("pico-perf-navsave-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("nav.json");
+    pico_core::core::navstore::save_to(&path, &store).unwrap();
+    // The startup load path: read + parse + sanitize the
+    // pretty file at store caps (research 07 §4 gap 1).
+    bench_total(
+        "nav load_from_checked (read+parse+sanitize, full store)",
+        7,
+        || {
+            let out = pico_core::core::navstore::load_from_checked(&path, NOW);
+            std::hint::black_box(matches!(
+                out,
+                pico_core::core::navstore::NavLoadOutcome::Loaded(_)
+            ));
+        },
+    );
+    // The per-navigation write path at cap (research 07
+    // §5.1's measured pair, pinned as its own section):
+    // save_merged plus the title-note find.
+    bench_total("nav save_merged (per-navigation write path)", 5, || {
+        pico_core::core::navstore::save_merged(&path, &store, NOW).unwrap();
+    });
+    {
+        let mut s = store.clone();
+        let tail_url = s.history.last().unwrap().url.clone();
+        bench_total(
+            "nav note_title tail entry x100 (write path pair)",
+            5,
+            || {
+                for i in 0..100 {
+                    std::hint::black_box(s.note_title(&tail_url, &format!("Title {i}")));
+                }
+            },
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------- icons (Worker F, research 07 §5.4)
+
+fn bench_icons() {
+    use pico_core::core::icons::IconCache;
+    let dir = std::env::temp_dir().join(format!("pico-perf-icons-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // Seed the cache cap: 512 hosts x ~6 KiB PNGs (PNG magic
+    // + padding; the cache validates the signature only).
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    png.resize(6 * 1024, 0);
+    {
+        let mut seed = IconCache::new(dir.clone());
+        for i in 0..512 {
+            let url = format!("https://host{i}.example.com/page");
+            seed.store_url(&url, &png);
+        }
+    }
+    // 2,200 URLs over the 512 seeded hosts, like a full
+    // bookmark+history preload at the caps.
+    let urls: Vec<String> = (0..2200)
+        .map(|i| format!("https://host{}.example.com/articles/{}", i % 512, i))
+        .collect();
+    let url_refs: Vec<&str> = urls.iter().map(|s| s.as_str()).collect();
+    bench_total(
+        "icons preload 2200 urls / 512 hosts (fresh cache)",
+        5,
+        || {
+            let mut cache = IconCache::new(dir.clone());
+            cache.preload(url_refs.iter().copied());
+            std::hint::black_box(cache.uri_map().len());
+        },
+    );
+    {
+        let mut cache = IconCache::new(dir.clone());
+        cache.preload(url_refs.iter().copied());
+        bench_total("icons uri_map (512 positive entries)", 7, || {
+            std::hint::black_box(cache.uri_map().len());
+        });
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------- downloads load (Worker F, research 07 §5.4)
+
+fn bench_downloads_load() {
+    use pico_core::core::download::{load_tasks, save_task, TaskState, TaskStatus};
+    let dir = std::env::temp_dir().join(format!("pico-perf-dlload-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for i in 0..1000u64 {
+        let t = TaskState {
+            version: 1,
+            id: i + 1,
+            url: format!("https://example.com/file-{i}.zip"),
+            file_name: format!("file-{i}.zip"),
+            total: Some(10_000_000),
+            etag: None,
+            last_modified: None,
+            connections: 8,
+            status: TaskStatus::Paused,
+            added_ms: NOW - i * 1000,
+            segments: Vec::new(),
+            cookies: Vec::new(),
+            error: None,
+            referer: None,
+            sha256: None,
+            auto_retries: 0,
+            retry_not_before: 0,
+            retry_restart: false,
+            error_hint: None,
+        };
+        save_task(&dir, &t).unwrap();
+    }
+    bench_total("dl load_tasks (1000 task files)", 5, || {
+        std::hint::black_box(load_tasks(&dir).len());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn main() {
     println!("== shield ==");
     bench_shield();
@@ -546,5 +695,11 @@ fn main() {
     bench_downloads();
     println!("== detect ==");
     bench_detect();
+    println!("== nav save/load ==");
+    bench_nav_save_load();
+    println!("== icons ==");
+    bench_icons();
+    println!("== downloads load ==");
+    bench_downloads_load();
     let _ = Duration::ZERO;
 }

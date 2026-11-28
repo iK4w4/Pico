@@ -82,8 +82,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   check("skeleton: NO savings band in the chrome (0.30: start page only)",
     doc.getElementById("stat-shield") === null &&
     doc.getElementById("stats-grid") === null);
-  check("skeleton: version badge is 0.41.5",
-    doc.getElementById("ver").textContent === "0.41.5",
+  check("skeleton: version badge is 0.42.0",
+    doc.getElementById("ver").textContent === "0.42.0",
     doc.getElementById("ver").textContent);
   check("skeleton: brand byline present",
     doc.getElementById("brand-by").textContent.includes("@iK4w4"),
@@ -313,6 +313,58 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   strip.dispatchEvent(new window.MouseEvent("dblclick", { bubbles: true }));
   check("drag: dblclick on empty strip emits win_max",
     sent.filter((m) => m.t === "win_max").length === 1);
+  window.close();
+}
+
+// ------------------------------------------------------------------
+// Chrome ROUND 3: strip geometry pin. The New Tab (+) button must
+// sit ~10px after the last tab at every tab count (the user's
+// screenshot bug: the strip absorbed all free width and pushed +
+// to the window's right edge). jsdom does no layout, so this pin
+// locks the declarations that DETERMINE the offset, at several tab
+// counts: the strip is shrink-to-fit (flex 0 1 auto), tabs have a
+// definite 200px basis (flex 0 1 200px, 100/200 min/max), the
+// window controls absorb the free space (margin-left: auto), and
+// the DOM order is strip -> #newtab -> .win-controls. With those
+// four facts the + lands 4px (topbar gap) + 6px (strip gap) after
+// the last tab by construction.
+// ------------------------------------------------------------------
+{
+  const dom = new JSDOM(chromeHtml, {
+    runScripts: "dangerously",
+    url: "https://pico.chrome/",
+  });
+  const { window } = dom;
+  const doc = window.document;
+  const strip = doc.getElementById("tabstrip");
+  const newtab = doc.getElementById("newtab");
+  const controls = doc.querySelector(".win-controls");
+  check("strip pin: DOM order is strip -> newtab -> win-controls",
+    !!strip && !!newtab && !!controls &&
+    newtab.previousElementSibling === strip &&
+    controls.previousElementSibling === newtab);
+  for (const count of [1, 2, 5, 30]) {
+    strip.querySelectorAll(".tab").forEach((el) => el.remove());
+    for (let i = 0; i < count; i++) {
+      const t = doc.createElement("div");
+      t.className = "tab";
+      strip.appendChild(t);
+    }
+    const stripCs = window.getComputedStyle(strip);
+    check(`strip pin @${count} tabs: strip is shrink-to-fit (flex 0 1 auto)`,
+      stripCs.flexGrow === "0" && stripCs.flexShrink === "1" &&
+      stripCs.flexBasis === "auto",
+      `got grow=${stripCs.flexGrow} shrink=${stripCs.flexShrink} basis=${stripCs.flexBasis}`);
+    const tabCs = window.getComputedStyle(strip.querySelector(".tab"));
+    check(`strip pin @${count} tabs: tab basis is a definite 200px (flex 0 1 200px, 100/200)`,
+      tabCs.flexGrow === "0" && tabCs.flexShrink === "1" &&
+      tabCs.flexBasis === "200px" && tabCs.minWidth === "100px" &&
+      tabCs.maxWidth === "200px",
+      `got grow=${tabCs.flexGrow} shrink=${tabCs.flexShrink} basis=${tabCs.flexBasis} min=${tabCs.minWidth} max=${tabCs.maxWidth}`);
+    const ctlCs = window.getComputedStyle(controls);
+    check(`strip pin @${count} tabs: win-controls absorb the free space (margin-left auto)`,
+      ctlCs.marginLeft === "auto", `got ${ctlCs.marginLeft}`);
+  }
   window.close();
 }
 
@@ -1010,8 +1062,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   check("start: chip glyphs are inline SVG (no <img>)",
     doc.querySelectorAll(".byline .chip svg").length === 2 &&
     doc.querySelectorAll(".byline img").length === 0);
-  check("start: footer reads 'Pico 0.41.5 · by @iK4w4'",
-    doc.querySelector(".footer").textContent.includes("Pico 0.41.5 · by @iK4w4"));
+  check("start: footer reads 'Pico 0.42.0 · by @iK4w4'",
+    doc.querySelector(".footer").textContent.includes("Pico 0.42.0 · by @iK4w4"));
   // Clicking a chip must target its action URL as the fallback
   // (the Rust nav handler turns that into a NEW tab — the start
   // tab never navigates). Capture the click before jsdom follows.
@@ -2754,8 +2806,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     active_count: 2, failed_unseen: 1, settings: SETTINGS, notice: null, ...over,
   });
 
-  check("0.34.1 downloads page: version marker reads 0.41.5",
-    doc.getElementById("dl-ver").textContent === "0.41.5",
+  check("0.34.1 downloads page: version marker reads 0.42.0",
+    doc.getElementById("dl-ver").textContent === "0.42.0",
     doc.getElementById("dl-ver").textContent);
   check("0.34 downloads page: the fixture renders five rows in order",
     rows().length === 5 &&
@@ -4176,10 +4228,10 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     !!rows()[0].querySelector(".hist-fav") && !rows()[0].querySelector("img.fav-img") &&
     rows()[0].querySelector(".hist-fav").textContent === "B",
     rows()[0].innerHTML);
-  check("0.41 history: count line and version read 0.41.5",
+  check("0.41 history: count line and version read 0.42.0",
     doc.getElementById("hist-count-line").textContent.includes("2 pages") &&
-    doc.getElementById("hist-ver").textContent === "0.41.5" &&
-    doc.querySelector(".footer").textContent.includes("Pico 0.41.5 · by @iK4w4"));
+    doc.getElementById("hist-ver").textContent === "0.42.0" &&
+    doc.querySelector(".footer").textContent.includes("Pico 0.42.0 · by @iK4w4"));
   check("0.41 history: theme hook present like its sibling page",
     typeof window.__picoTheme === "function" &&
     typeof window.__picoSetHistory === "function");
@@ -4602,6 +4654,146 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     !!kept && kept.selectionStart === 4 && kept.selectionEnd === 9,
     kept ? `${kept.selectionStart}..${kept.selectionEnd}` : "editor lost");
   window.close();
+}
+
+{
+  // Worker F (research 08 G1/R1+R2): keyed DlRows
+  // reconciliation + the closed-popover render skip.
+  const dom = new JSDOM(chromeHtml, {
+    runScripts: "dangerously",
+    url: "https://pico.chrome/",
+    beforeParse(window) {
+      window.ipc = { postMessage: () => {} };
+    },
+  });
+  const { window } = dom;
+  const doc = window.document;
+  const D = window.DlRows;
+  const base = {
+    name: "f.bin", host: "h.example", url: "https://h.example/f.bin",
+    connections: 8, error: null, hint: null, retry_text: null,
+    retry_pending: false, refreshing: false, sha256: null,
+    added_ms: 1730000000000, size_text: "", detail_text: "",
+    speed_bps: null, eta_secs: null,
+  };
+  const t1 = { ...base, id: 61, status: "downloading", total: 1000, downloaded: 100, percent: 10 };
+  const t2 = { ...base, id: 62, status: "paused", total: 1000, downloaded: 500, percent: 50 };
+  const list = doc.createElement("div");
+  doc.body.appendChild(list);
+  D.syncTaskList(list, { tasks: [t1, t2] }, "popover");
+  const row61 = list.querySelector('[data-dl-id="61"]');
+  const row62 = list.querySelector('[data-dl-id="62"]');
+  check("WF dlrows: syncTaskList renders both rows", !!row61 && !!row62);
+  D.syncTaskList(list, { tasks: [{ ...t1, downloaded: 200, percent: 20 }, t2] }, "popover");
+  check("WF dlrows: an unchanged row keeps its exact DOM node across a push",
+    list.querySelector('[data-dl-id="62"]') === row62);
+  check("WF dlrows: a changed row is replaced and shows the new progress",
+    list.querySelector('[data-dl-id="61"]') !== row61 &&
+    list.querySelector('[data-dl-id="61"] .dl-prog-text').textContent.includes("20%"));
+  D.syncTaskList(list, { tasks: [t2] }, "popover");
+  check("WF dlrows: a departed row is removed, the survivor keeps its node",
+    list.querySelector('[data-dl-id="61"]') === null &&
+    list.querySelector('[data-dl-id="62"]') === row62);
+
+  // Closed popover: a downloads snapshot must NOT render
+  // the list; opening the panel renders it once.
+  const snap = {
+    tabs: [{ id: 1, title: "App", url: "http://localhost:5173/", loading: false, start: false, failed: false }],
+    active: 1, theme: "light", address: "http://localhost:5173/",
+    canBack: false, canForward: false, maximized: false, services: 0,
+    otherListeners: 0, activeError: "",
+    blockedTotal: 0, blockedTab: 0, shieldOn: true, version: "0.41.5",
+    liteOn: false, liteBlocked: 0, focusAddr: false,
+    palette: "forest", themes: [], paletteOpen: false,
+    teleportOpen: false, teleport: null,
+    downloadsOpen: false,
+    downloads: { version: 1, tasks: [t1, t2], active_count: 1, failed_unseen: 0, settings: { default_connections: 8, max_concurrent: 3, speed_limit_kbps: null }, notice: null, card: null },
+    contextMenu: null,
+  };
+  window.__pico({ ...snap });
+  check("WF chrome: the popover list is NOT rendered while the panel is closed",
+    doc.querySelectorAll("#dl-list .dl-row").length === 0,
+    String(doc.querySelectorAll("#dl-list .dl-row").length));
+  window.__pico({ ...snap, downloadsOpen: true });
+  check("WF chrome: opening the panel renders the list",
+    doc.querySelectorAll("#dl-list .dl-row").length === 2,
+    String(doc.querySelectorAll("#dl-list .dl-row").length));
+  window.close();
+}
+
+
+// ------------------------------------------------------------------
+// Lane C polish pins.
+// 02 F1: [hidden] must compute to display:none even on elements
+// with an author display rule — the five toggle sites named in
+// the audit. jsdom's getComputedStyle runs the real cascade
+// over the assembled sheets, so this asserts COMPUTED display,
+// not the .hidden property. Each site is also asserted visible
+// again when unhidden, so the pin cannot pass vacuously.
+// 02 F2: history rows carry a .hist-main open button.
+// 01 F7: the popover cancel button renders the shared SVG x.
+// ------------------------------------------------------------------
+{
+  const pages = [
+    ["start", startHtml, "https://pico.start/"],
+    ["downloads", downloadsHtml, "https://pico.downloads/"],
+    ["history", historyHtml, "https://pico.history/"],
+  ];
+  const sites = {
+    start: ["bookmarks-head", "recents-head", "dl-card-top"],
+    downloads: ["dl-clear-completed"],
+    history: ["hist-clear"],
+  };
+  for (const [name, html, url] of pages) {
+    const dom = new JSDOM(html, {
+      runScripts: "dangerously",
+      url,
+      beforeParse(window) {
+        window.ipc = { postMessage: () => {} };
+      },
+    });
+    const doc = dom.window.document;
+    for (const id of sites[name]) {
+      const el = doc.getElementById(id);
+      check(`lane C F1: ${name} #${id} exists`, !!el);
+      if (!el) continue;
+      el.hidden = false;
+      const shown = dom.window.getComputedStyle(el).display;
+      el.hidden = true;
+      const hiddenCs = dom.window.getComputedStyle(el).display;
+      check(`lane C F1: ${name} #${id} computes display:none while hidden (shown as ${shown})`,
+        hiddenCs === "none" && shown !== "none",
+        `hidden=${hiddenCs} shown=${shown}`);
+    }
+    if (name === "history") {
+      const main = doc.querySelector("#hist-list .hist-row .hist-main");
+      check("lane C F2: history rows carry a .hist-main open button for the entry URL",
+        !!main && main.tagName === "BUTTON" &&
+        main.getAttribute("data-hist-open") === "https://example.org/beta" &&
+        !!main.querySelector(".hist-title") && !!main.querySelector(".hist-url"),
+        main ? main.outerHTML.slice(0, 200) : "no .hist-main");
+      const x = doc.querySelector("#hist-list .hist-row .hist-x");
+      check("lane C F2: the history remove button is a sibling, never inside .hist-main",
+        !!x && !x.closest(".hist-main"));
+    }
+    if (name === "downloads") {
+      const D = dom.window.DlRows;
+      const host = doc.createElement("div");
+      const task = {
+        id: 77, name: "x.bin", host: "h.example", url: "https://h.example/x.bin",
+        status: "downloading", total: 100, downloaded: 10, percent: 10,
+        size_text: "100 B", detail_text: "10 B of 100 B", connections: 8,
+        error: null, hint: null, retry_text: null, retry_pending: false,
+        refreshing: false, sha256: null, added_ms: 1730000000000,
+      };
+      host.innerHTML = D.renderTaskList({ tasks: [task] }, "popover");
+      const cancel = host.querySelector(".dl-cancel");
+      check("lane C F7: the popover cancel button renders the shared SVG x, not a font glyph",
+        !!cancel && !!cancel.querySelector("svg.ic") && !cancel.textContent.includes("×"),
+        cancel ? cancel.innerHTML : "no .dl-cancel");
+    }
+    dom.window.close();
+  }
 }
 
 console.log(failures === 0 ? "\nDOM TEST: all checks passed" : `\nDOM TEST: ${failures} FAILURE(S)`);

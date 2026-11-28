@@ -23,6 +23,25 @@
 use pico_core::core::assets::{assemble_chrome_html, assemble_history_html, assemble_start_html};
 use pico_core::core::icons::{self, IconCache, StoreVerdict};
 
+fn app_module_source() -> String {
+    // app.rs plus its split child modules, as one text.
+    let root = env!("CARGO_MANIFEST_DIR");
+    let mut out = String::new();
+    for rel in [
+        "src/app.rs",
+        "src/app/attach.rs",
+        "src/app/dlevents.rs",
+        "src/app/visglue.rs",
+    ] {
+        out.push_str(&std::fs::read_to_string(format!("{root}/{rel}")).expect("read app module"));
+        out.push('\n');
+    }
+    // The split child modules declare moved items
+    // pub(super); the pins scan plain `fn` shapes.
+    out = out.replace("pub(super) fn ", "fn ");
+    out
+}
+
 fn read_source(rel: &str) -> String {
     let path = format!("{}/{rel}", env!("CARGO_MANIFEST_DIR"));
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {rel}: {e}"))
@@ -38,7 +57,7 @@ fn png(len: usize) -> Vec<u8> {
 
 #[test]
 fn shell_wiring_is_the_native_pipeline() {
-    let app = read_source("src/app.rs");
+    let app = app_module_source();
     // The attach exists, is called for every content
     // view, and uses the platform-native route.
     assert!(app.contains("fn attach_favicon("), "attach_favicon missing");
@@ -115,7 +134,7 @@ fn no_third_party_favicon_service_anywhere() {
 
 #[test]
 fn payload_builders_stamp_the_icon_field() {
-    let app = read_source("src/app.rs");
+    let app = app_module_source();
     // Bookmarks + history entries share the one helper.
     assert_eq!(
         app.matches("\"icon\": icon_json(icons, &").count(),
@@ -157,7 +176,11 @@ fn surfaces_render_icons_with_fallback_intact() {
         history.contains("hist-fav"),
         "history rows need the fixed slot"
     );
-    assert!(history.contains("attachIcon(fav, e.icon)"));
+    // Lane D (F2b): history rows resolve the icon through
+    // the v2 side map (`icons[entry.iconHost]`, one URI per
+    // host) with the v1 inline field as fallback.
+    assert!(history.contains("attachIcon(fav, entryIcon(e))"));
+    assert!(history.contains("iconMap[e.iconHost]"));
     assert!(
         history.contains("charAt(0)"),
         "history letter fallback missing"

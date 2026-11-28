@@ -15,15 +15,15 @@
 //!   PICO_LISTS_CACHE=/path/to/cache \
 //!     cargo run --example fetch_lists
 
-use pico_core::core::lists::{acquire_lists, AcquireOutcome, ListSource, LIST_SOURCES};
+use pico_core::core::lists::{acquire_lists, AcquireOutcome, LIST_SOURCES};
 use std::path::PathBuf;
 
 fn main() {
     let seam =
         PathBuf::from(std::env::var("PICO_FETCH_SEAM_DIR").expect("PICO_FETCH_SEAM_DIR set"));
     let cache = PathBuf::from(std::env::var("PICO_LISTS_CACHE").expect("PICO_LISTS_CACHE set"));
-    let seam_fetcher = |src: &ListSource| -> Result<Vec<u8>, String> {
-        let name = src.url.rsplit('/').next().unwrap_or("list.txt");
+    let seam_fetcher = |url: &str, _max_bytes: usize| -> Result<Vec<u8>, String> {
+        let name = url.rsplit('/').next().unwrap_or("list.txt");
         let path = seam.join(name);
         std::fs::read(&path).map_err(|e| format!("seam read {}: {e}", path.display()))
     };
@@ -56,7 +56,8 @@ fn main() {
     }
     // Pass 2: the fetcher is dead — the engine must come from
     // the cache alone.
-    let dead = |_src: &ListSource| -> Result<Vec<u8>, String> { Err("network down".to_string()) };
+    let dead =
+        |_url: &str, _max: usize| -> Result<Vec<u8>, String> { Err("network down".to_string()) };
     match acquire_lists(&cache, &dead) {
         AcquireOutcome::Ready(engine) => {
             let r = engine.report();

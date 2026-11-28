@@ -250,7 +250,7 @@ pub fn store_icon(dir: &Path, host_key: &str, bytes: &[u8]) -> std::io::Result<S
     let path = icon_path(dir, host_key);
     if let Ok(existing) = std::fs::read(&path) {
         if existing == bytes {
-            // AUDIT 0.41.3 (Front A F8): the module doc
+            // the module doc
             // always claimed "a re-store refreshes" the
             // eviction mtime, but this arm returned
             // before any write — a host whose icon never
@@ -280,7 +280,7 @@ pub fn store_icon(dir: &Path, host_key: &str, bytes: &[u8]) -> std::io::Result<S
 /// Write one icon's bytes to its cache path through a
 /// per-process temp sibling, an fsync, and a rename —
 /// the house discipline, shared by the store path and
-/// the AlreadyCached mtime refresh (AUDIT 0.41.3).
+/// the AlreadyCached mtime refresh.
 fn write_icon_bytes(dir: &Path, host_key: &str, bytes: &[u8]) -> std::io::Result<()> {
     let path = icon_path(dir, host_key);
     let name = icon_file_name(host_key);
@@ -290,7 +290,9 @@ fn write_icon_bytes(dir: &Path, host_key: &str, bytes: &[u8]) -> std::io::Result
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
-        std::fs::rename(&tmp, &path)
+        // Revamp 09 (G1+G2): durable, retried replace —
+        // the shared helper (`core::persist`).
+        crate::core::persist::durable_replace(&tmp, &path)
     })();
     if written.is_err() {
         let _ = std::fs::remove_file(&tmp);
@@ -350,8 +352,42 @@ pub struct IconCache {
     uris: HashMap<String, Option<String>>,
 }
 
+/// Sweep crash-leftover store temps from the icon dir
+/// (REMASTER 04-F4): `write_icon_bytes` writes
+/// `<name>.<pid>.tmp` and removes it on a handled error,
+/// but a crash between create and rename leaves it
+/// forever — `evict` counts only `*.png`. The sweep
+/// follows the house shape (the nav/state stale-temp
+/// cleaners): only temps older than an hour are removed,
+/// so a live peer process's in-flight store is never
+/// touched. Best-effort throughout.
+pub fn sweep_stale_icon_temps(dir: &Path) {
+    const STALE_TEMP: std::time::Duration = std::time::Duration::from_secs(3600);
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.ends_with(".tmp") {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .map(|t| t.elapsed().map(|age| age > STALE_TEMP).unwrap_or(false))
+            .unwrap_or(false);
+        if stale {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 impl IconCache {
     pub fn new(dir: PathBuf) -> Self {
+        // Opening the cache is the sweep point (REMASTER
+        // 04-F4): leftovers from crashed stores are reaped
+        // before anything reads or writes here.
+        sweep_stale_icon_temps(&dir);
         IconCache {
             dir,
             uris: HashMap::new(),
@@ -667,7 +703,7 @@ mod tests {
 
     #[test]
     fn already_cached_refreshes_only_a_stale_mtime() {
-        // AUDIT 0.41.3 (Front A F8): a re-store of the
+        // a re-store of the
         // same bytes refreshes the eviction mtime ONLY
         // when the cached file is older than 24 h.
         let dir = temp_dir("refresh");
@@ -733,6 +769,30 @@ mod tests {
             .count();
         assert_eq!(count, MAX_ICONS, "cache must be capped");
         assert_eq!(load_icon(&dir, fresh_key), Some(png(24)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remaster_stale_icon_temps_are_swept_fresh_ones_kept() {
+        // REMASTER 04-F4: a crashed store's leftover temp
+        // older than an hour is reaped when the cache
+        // opens; a fresh temp (a live peer's in-flight
+        // store) and real icons are untouched.
+        let dir = temp_dir("tempsweep");
+        let stale = dir.join("example.com.png.4242.tmp");
+        std::fs::write(&stale, b"torn").unwrap();
+        let f = std::fs::File::options().write(true).open(&stale).unwrap();
+        f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(7200))
+            .unwrap();
+        drop(f);
+        let fresh = dir.join("other.png.4242.tmp");
+        std::fs::write(&fresh, b"live").unwrap();
+        let keep = icon_path(&dir, "https://example.com");
+        std::fs::write(&keep, png(16)).unwrap();
+        let _cache = IconCache::new(dir.clone());
+        assert!(!stale.exists(), "the stale crash leftover is swept");
+        assert!(fresh.exists(), "a fresh temp may be a live peer's store");
+        assert!(keep.exists(), "real icons are never swept");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

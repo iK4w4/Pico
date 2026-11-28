@@ -35,7 +35,7 @@
 //! "404 Not Found", "Internal Server Error", …) treated as *no
 //! title* — an error page's furniture is not an app's name.
 //!
-//! v22 (AUDIT V22-3): `parse_http_response` no longer computes the
+//! v22: `parse_http_response` no longer computes the
 //! body offset by accumulating line lengths — the v21 arithmetic
 //! drifted one byte short on CRLF responses (the status line was
 //! measured after trimming its `\r`). The head/body split is now
@@ -55,6 +55,26 @@ pub const MAX_PARALLEL_PROBES: usize = 8;
 /// How long a "does not speak HTTP(S)" result is trusted before the
 /// listener is probed again (covers servers still booting).
 pub const NOT_HTTP_TTL: Duration = Duration::from_secs(15);
+/// Second-step `NotHttp` backoff (Area 06 F5): a listener that
+/// keeps answering "not HTTP" is re-probed less and less often
+/// instead of receiving a full HTTP GET + TLS ClientHello every
+/// 15 s forever. The escalation resets the moment the listener's
+/// verdict changes (any non-`NotHttp` outcome replaces the
+/// entry, strikes and all).
+pub const NOT_HTTP_TTL_2: Duration = Duration::from_secs(60);
+/// Final `NotHttp` backoff step (Area 06 F5).
+pub const NOT_HTTP_TTL_MAX: Duration = Duration::from_secs(300);
+
+/// The `NotHttp` re-probe delay after `strikes` consecutive
+/// NotHttp verdicts for the same (port, pid): 15 s → 60 s →
+/// 300 s cap.
+pub fn not_http_ttl(strikes: u32) -> Duration {
+    match strikes {
+        0 | 1 => NOT_HTTP_TTL,
+        2 => NOT_HTTP_TTL_2,
+        _ => NOT_HTTP_TTL_MAX,
+    }
+}
 /// How long a fetched page title is trusted before a refresh probe.
 pub const HTTP_TITLE_TTL: Duration = Duration::from_secs(120);
 
@@ -211,7 +231,7 @@ pub fn parse_title(html: &str) -> Option<String> {
                 continue;
             }
         }
-        // AUDIT 0.41.3 (Front D D-5): an unclosed quote
+        // an unclosed quote
         // in THIS candidate's attributes makes
         // find_tag_close_gt run to EOF and return None —
         // through 0.41.2 that None ended the whole scan,
@@ -433,6 +453,8 @@ pub fn is_dev_process(process: Option<&str>) -> bool {
             | "php"
             | "ruby"
             | "dotnet"
+            | "iisexpress"
+            | "w3wp"
             | "java"
             | "hugo"
             | "air"
@@ -450,6 +472,8 @@ pub fn process_label(process: &str) -> String {
         "php" => "PHP app".to_string(),
         "ruby" => "Ruby app".to_string(),
         "dotnet" => ".NET app".to_string(),
+        "iisexpress" => "IIS Express".to_string(),
+        "w3wp" => "IIS".to_string(),
         "java" => "Java app".to_string(),
         "hugo" => "Hugo site".to_string(),
         "air" => "Go app (air)".to_string(),
@@ -539,7 +563,7 @@ pub fn guess_service(port: u16, title: Option<&str>) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Probe cache (TTL — AUDIT M7)
+// Probe cache (TTL)
 // ---------------------------------------------------------------------------
 
 /// Cached outcome of probing one `(port, pid)`, with the moment it was
@@ -548,7 +572,10 @@ pub fn guess_service(port: u16, title: Option<&str>) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CachedProbe {
     /// The port spoke neither HTTP nor TLS when last probed.
-    NotHttp { at: Instant },
+    /// `strikes` counts consecutive NotHttp verdicts for this
+    /// (port, pid) and drives the re-probe backoff (Area 06
+    /// F5 — see [`not_http_ttl`]).
+    NotHttp { at: Instant, strikes: u32 },
     /// It spoke HTTP; the facts qualification needs (cleaned title,
     /// dev-server signature, whether the response was HTML) and the
     /// IP that answered.
@@ -566,7 +593,9 @@ enum CachedProbe {
 impl CachedProbe {
     fn fresh(&self, now: Instant) -> bool {
         match self {
-            CachedProbe::NotHttp { at } => now.saturating_duration_since(*at) < NOT_HTTP_TTL,
+            CachedProbe::NotHttp { at, strikes } => {
+                now.saturating_duration_since(*at) < not_http_ttl(*strikes)
+            }
             CachedProbe::Http { at, .. } | CachedProbe::Https { at, .. } => {
                 now.saturating_duration_since(*at) < HTTP_TITLE_TTL
             }
@@ -630,7 +659,7 @@ pub struct ProbeResult {
 /// source is a `<title>` element in an HTML body.
 pub fn parse_http_response(text: &str) -> Option<ProbeResult> {
     // Split head from body at the header terminator, exactly.
-    // (AUDIT V22-3: the v21 code accumulated per-line lengths to
+    // (the v21 code accumulated per-line lengths to
     // find this offset and drifted one byte short on CRLF
     // responses, because the status line was measured after its
     // `\r` was trimmed. Detection tolerated the stray byte; the
@@ -695,23 +724,42 @@ fn body_opens_as_html(body: &str) -> bool {
 /// the address does not speak HTTP (connect refused, timeout, or the
 /// reply is not a valid HTTP response).
 pub fn probe_http(ip: IpAddr, port: u16, timeout: Duration) -> Option<ProbeResult> {
+    let host = match ip {
+        IpAddr::V4(v4) => format!("{v4}:{port}"),
+        IpAddr::V6(v6) => format!("[{v6}]:{port}"),
+    };
+    probe_http_with_host(ip, port, timeout, &host)
+}
+
+/// [`probe_http`] with an explicit `Host` header value — the
+/// retry shape for host-name-scoped servers (Area 06 F4: IIS
+/// Express bindings carry a host name, and HTTP.sys answers a
+/// non-matching Host with a title-less 400 before the app is
+/// ever reached).
+fn probe_http_with_host(
+    ip: IpAddr,
+    port: u16,
+    timeout: Duration,
+    host_header: &str,
+) -> Option<ProbeResult> {
     let sa = SocketAddr::new(ip, port);
     let mut stream = TcpStream::connect_timeout(&sa, timeout).ok()?;
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
-    let host = match ip {
-        IpAddr::V4(v4) => v4.to_string(),
-        IpAddr::V6(v6) => format!("[{v6}]"),
-    };
     let req = format!(
-        "GET / HTTP/1.1\r\nHost: {host}:{port}\r\nUser-Agent: Pico\r\nAccept: text/html\r\nConnection: close\r\n\r\n"
+        "GET / HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: Pico\r\nAccept: text/html\r\nConnection: close\r\n\r\n"
     );
     stream.write_all(req.as_bytes()).ok()?;
     // No redirect following: a manual request either speaks HTTP here
     // or it doesn't. The read is capped at 64 KiB *and* by a total
     // deadline, so a service that trickles one byte per read-timeout
     // cannot hold the probe (and its thread) open indefinitely.
-    let deadline = Instant::now() + timeout.max(Duration::from_millis(50)) * 3;
+    // Area 06 F5: the total patience has a ~2 s floor — the old
+    // 3×300 ms ≈ 900 ms budget misclassified slow-first-byte
+    // servers (cold JVM, loaded machine) as NotHttp, and they
+    // flapped in and out of the aggregate count.
+    let deadline =
+        Instant::now() + (timeout.max(Duration::from_millis(50)) * 3).max(Duration::from_secs(2));
     let mut buf = Vec::with_capacity(8192);
     let mut chunk = [0u8; 4096];
     loop {
@@ -802,6 +850,25 @@ fn probe_target(target: &ProbeTarget, timeout: Duration) -> CachedProbe {
     let now = Instant::now();
     for ip in &target.ips {
         if let Some(res) = probe_http(*ip, target.port, timeout) {
+            // Area 06 F4: a title-less 400 is the signature of
+            // a host-name-scoped binding (IIS Express) — retry
+            // once with `Host: localhost:<port>` before taking
+            // the verdict. The outcome is cached as part of
+            // this probe result, so the retry costs one extra
+            // request per TTL window, not per scan.
+            let res = if res.status == 400 && res.title.is_none() {
+                match probe_http_with_host(
+                    *ip,
+                    target.port,
+                    timeout,
+                    &format!("localhost:{}", target.port),
+                ) {
+                    Some(retry) => retry,
+                    None => res,
+                }
+            } else {
+                res
+            };
             return CachedProbe::Http {
                 title: res.title,
                 signature: res.signature,
@@ -817,7 +884,10 @@ fn probe_target(target: &ProbeTarget, timeout: Duration) -> CachedProbe {
             return CachedProbe::Https { ip: *ip, at: now };
         }
     }
-    CachedProbe::NotHttp { at: now }
+    CachedProbe::NotHttp {
+        at: now,
+        strikes: 1,
+    }
 }
 
 fn service_url(ip: IpAddr, port: u16, kind: ServiceKind) -> String {
@@ -826,7 +896,12 @@ fn service_url(ip: IpAddr, port: u16, kind: ServiceKind) -> String {
         ServiceKind::Https => "https",
     };
     match ip {
-        IpAddr::V4(_) => format!("{scheme}://localhost:{port}"),
+        // Area 06 F11: the card URL must name the address that
+        // actually answered. `localhost` resolves to 127.0.0.1,
+        // so a service bound to another loopback address only
+        // (e.g. 127.0.0.2) carded fine and then dead-clicked.
+        IpAddr::V4(v4) if v4 == Ipv4Addr::LOCALHOST => format!("{scheme}://localhost:{port}"),
+        IpAddr::V4(v4) => format!("{scheme}://{v4}:{port}"),
         IpAddr::V6(v6) => format!("{scheme}://[{v6}]:{port}"),
     }
 }
@@ -938,12 +1013,29 @@ pub fn scan_services(
             handles
                 .into_iter()
                 .map(|h| {
-                    h.join()
-                        .unwrap_or(CachedProbe::NotHttp { at: Instant::now() })
+                    h.join().unwrap_or(CachedProbe::NotHttp {
+                        at: Instant::now(),
+                        strikes: 1,
+                    })
                 })
                 .collect()
         });
         for (target, outcome) in chunk.iter().zip(probed) {
+            // Area 06 F5: consecutive NotHttp verdicts for an
+            // unchanged listener escalate the backoff; any
+            // other outcome replaces the entry and resets it.
+            let outcome = match outcome {
+                CachedProbe::NotHttp { at, .. } => {
+                    let strikes = match cache.map.get(&(target.port, target.pid)) {
+                        Some(CachedProbe::NotHttp { strikes, .. }) => {
+                            (*strikes).saturating_add(1).min(8)
+                        }
+                        _ => 1,
+                    };
+                    CachedProbe::NotHttp { at, strikes }
+                }
+                other => other,
+            };
             cache.map.insert((target.port, target.pid), outcome);
         }
     }
@@ -966,7 +1058,7 @@ pub fn scan_services(
 }
 
 /// Stable signature of a scan outcome, for change-gated UI pushes.
-/// Includes the URL (AUDIT I5: an answering-IP flip must re-push) and
+/// Includes the URL (an answering-IP flip must re-push) and
 /// the aggregate count, so a listener appearing/vanishing in the
 /// "other" bucket still refreshes the start page's muted line.
 pub fn signature(outcome: &ScanOutcome) -> String {
@@ -1001,12 +1093,51 @@ mod tests {
     #[test]
     fn not_http_entries_expire_after_short_ttl() {
         let now = Instant::now();
-        let fresh = CachedProbe::NotHttp { at: now };
+        let fresh = CachedProbe::NotHttp {
+            at: now,
+            strikes: 1,
+        };
         assert!(fresh.fresh(now));
         let stale = CachedProbe::NotHttp {
             at: now - NOT_HTTP_TTL - Duration::from_secs(1),
+            strikes: 1,
         };
         assert!(!stale.fresh(now), "booting service must be re-probed");
+    }
+
+    #[test]
+    fn not_http_backoff_escalates_with_strikes() {
+        // Area 06 F5: 15 s → 60 s → 300 s cap as consecutive
+        // NotHttp verdicts accumulate for one listener.
+        assert_eq!(not_http_ttl(1), Duration::from_secs(15));
+        assert_eq!(not_http_ttl(2), Duration::from_secs(60));
+        assert_eq!(not_http_ttl(3), Duration::from_secs(300));
+        assert_eq!(not_http_ttl(9), Duration::from_secs(300));
+        let now = Instant::now();
+        // At strike 3 an entry 120 s old is still fresh (it
+        // would long have expired at the base TTL)…
+        let backed_off = CachedProbe::NotHttp {
+            at: now - Duration::from_secs(120),
+            strikes: 3,
+        };
+        assert!(backed_off.fresh(now));
+        // …but not at 301 s.
+        let exhausted = CachedProbe::NotHttp {
+            at: now - Duration::from_secs(301),
+            strikes: 3,
+        };
+        assert!(!exhausted.fresh(now));
+        // Strike 2 sits between: fresh at 30 s, stale at 61 s.
+        let second = CachedProbe::NotHttp {
+            at: now - Duration::from_secs(30),
+            strikes: 2,
+        };
+        assert!(second.fresh(now));
+        let second_stale = CachedProbe::NotHttp {
+            at: now - Duration::from_secs(61),
+            strikes: 2,
+        };
+        assert!(!second_stale.fresh(now));
     }
 
     #[test]
@@ -1058,9 +1189,13 @@ mod tests {
                 at: Instant::now(),
             },
         );
-        cache
-            .map
-            .insert((3000, 43), CachedProbe::NotHttp { at: Instant::now() });
+        cache.map.insert(
+            (3000, 43),
+            CachedProbe::NotHttp {
+                at: Instant::now(),
+                strikes: 1,
+            },
+        );
         let targets = vec![ProbeTarget {
             port: 3000,
             pid: 42,

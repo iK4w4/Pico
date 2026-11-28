@@ -104,7 +104,14 @@ fn synth_lists() -> Vec<&'static str> {
     ]
 }
 
-const SYNTH_GOLDEN: &str = "AAAAABBABBBBABBAAAAAAAAAAAAAAAAAAAAAAAAABBABBAAAAAAAAAAAAAAAAAAAABBABBBBABBAAAAAAAAAAAAAAAAAAAABBABBBBABBAAAAAAAAAAAAAAAAAAAABBABBBBABBAAAAAAAAAAAAAAAAAAAABBABBBBABBAAAAAAAAAAAAAAA";
+// Revamp 05 (G7) re-pin: the pristine string let an
+// @@$important exception cancel a $important block. The
+// aligned semantics (important block wins unconditionally)
+// flip exactly 4 of the 180 decisions — good.example ×
+// ads.example/banner.js, Script/Image/POST/GET (Document
+// stays A under the document law in both) — verified
+// position-by-position against the pristine string.
+const SYNTH_GOLDEN: &str = "AAAAABBABBBBABBAAAAAAAAAAAAAAAAAAAABBABBBBABBAAAAAAAAAAAAAAAAAAAABBABBBBABBAAAAAAAAAAAAAAAAAAAABBABBBBABBAAAAAAAAAAAAAAAAAAAABBABBBBABBAAAAAAAAAAAAAAAAAAAABBABBBBABBAAAAAAAAAAAAAAA";
 
 #[test]
 fn shield_synthetic_flag_lists_match_pristine_golden() {
@@ -463,6 +470,14 @@ fn gen_store(rng: &mut Lcg, hist_n: usize, mark_n: usize) -> NavStore {
             // Mix of past, present and future stamps.
             last_visited: NOW - rng.below(40 * 86_400_000) + rng.below(2_000_000),
             visits: rng.below(6) as u32,
+            // Revamp 03 fields at their defaults: the
+            // generated stores exercise the pre-v2 shape
+            // (empty ring, never typed, proven), under
+            // which the reference implementations above
+            // remain exact.
+            recent_visits: Vec::new(),
+            typed_visits: 0,
+            unproven: false,
         });
     }
     for _ in 0..mark_n {

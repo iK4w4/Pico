@@ -1175,8 +1175,22 @@ fn every_webview_is_built_on_the_one_explicit_context() {
     // chrome and content — goes through it. A builder
     // without the context would let WebView2 default its
     // user-data folder beside the exe.
-    let app = fs::read_to_string(format!("{}/src/app.rs", env!("CARGO_MANIFEST_DIR")))
-        .expect("read app.rs");
+    let app = {
+        let root = env!("CARGO_MANIFEST_DIR");
+        let mut out = String::new();
+        for rel in [
+            "src/app.rs",
+            "src/app/attach.rs",
+            "src/app/dlevents.rs",
+            "src/app/visglue.rs",
+        ] {
+            out.push_str(&fs::read_to_string(format!("{root}/{rel}")).expect("read app module"));
+            out.push('\n');
+        }
+        // The split child modules declare their moved items
+        // pub(super); the pins scan plain `fn` shapes.
+        out.replace("pub(super) fn ", "fn ")
+    };
     assert_eq!(
         app.matches("WebContext::new(Some(").count(),
         1,
@@ -1584,6 +1598,8 @@ fn save_task_releases_its_lock() {
         referer: None,
         sha256: None,
         auto_retries: 0,
+        retry_not_before: 0,
+        retry_restart: false,
         error_hint: None,
     };
     save_task(&dir, &task).expect("save under lock");
@@ -1628,6 +1644,8 @@ fn save_task_breaks_a_stale_lock() {
         referer: None,
         sha256: None,
         auto_retries: 0,
+        retry_not_before: 0,
+        retry_restart: false,
         error_hint: None,
     };
     save_task(&dir, &task).expect("stale lock must not block the save");
@@ -1669,6 +1687,8 @@ fn save_task_breaks_a_fresh_but_unmoved_lock_after_the_wait() {
         referer: None,
         sha256: None,
         auto_retries: 0,
+        retry_not_before: 0,
+        retry_restart: false,
         error_hint: None,
     };
     save_task(&dir, &task).expect("the save proceeds");

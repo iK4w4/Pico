@@ -340,7 +340,7 @@ pub fn parse_nav_body(raw: &str) -> Result<NavCommand, NavDeny> {
 /// carries `how`/`href` and must fall through to the
 /// observer parser untouched.
 ///
-/// AUDIT 0.41.3 (Front C F4): the check is STRUCTURAL
+/// the check is STRUCTURAL
 /// now — trim, require `{`, parse the Value, require
 /// `kind == "nav"` AND an `action` key present. The
 /// substring version swallowed honest bodies: an
@@ -529,7 +529,7 @@ mod tests {
         ));
         assert!(!looks_like_nav_body(r#"{"kind":"dl","action":"list"}"#));
         assert!(!looks_like_nav_body("not json"));
-        // AUDIT 0.41.3 (Front C F4): an honest observer
+        // an honest observer
         // note from a page titled exactly "action" is NOT
         // a command — the word is a title VALUE, not a
         // top-level action key (the substring prefilter

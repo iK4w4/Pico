@@ -242,8 +242,23 @@ fn webview_data_dir_is_the_fixed_profile_folder() {
 // ---------------------------------------------------------------------------
 
 fn app_source() -> String {
-    let path = format!("{}/src/app.rs", env!("CARGO_MANIFEST_DIR"));
-    std::fs::read_to_string(&path).expect("read src/app.rs")
+    // The app module as one text: app.rs plus its split
+    // child modules (attach / dlevents / visglue).
+    let root = env!("CARGO_MANIFEST_DIR");
+    let mut out = String::new();
+    for rel in [
+        "src/app.rs",
+        "src/app/attach.rs",
+        "src/app/dlevents.rs",
+        "src/app/visglue.rs",
+    ] {
+        out.push_str(&std::fs::read_to_string(format!("{root}/{rel}")).expect("read app module"));
+        out.push('\n');
+    }
+    // The split child modules declare moved items
+    // pub(super); the pins scan plain `fn` shapes.
+    out = out.replace("pub(super) fn ", "fn ");
+    out
 }
 
 #[test]

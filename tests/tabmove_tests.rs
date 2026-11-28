@@ -18,13 +18,30 @@
 //!   re-implement (or drop) them elsewhere.
 
 use pico_core::core::tabcmd::{
-    insertion_to_final, new_pico_plan, reorder_ids, step_final, tab_menu_items, NewPicoFacts,
-    NewPicoPlan, TAB_MENU_MOVE_LEFT, TAB_MENU_MOVE_RIGHT, TAB_MENU_OPEN_NEW_PICO,
+    closed_tab_recordable, insertion_to_final, new_pico_plan, parse_tab_body, reorder_ids,
+    step_final, tab_menu_items, ClosedTabEntry, ClosedTabStack, NewPicoFacts, NewPicoPlan,
+    TabCommand, MAX_CLOSED_TABS, TAB_MENU_MOVE_LEFT, TAB_MENU_MOVE_RIGHT, TAB_MENU_OPEN_NEW_PICO,
+    TAB_MENU_REOPEN_CLOSED,
 };
 
 fn app_source() -> String {
-    let path = format!("{}/src/app.rs", env!("CARGO_MANIFEST_DIR"));
-    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read app.rs: {e}"))
+    // The app module as one text: app.rs plus its split
+    // child modules (attach / dlevents / visglue).
+    let root = env!("CARGO_MANIFEST_DIR");
+    let mut out = String::new();
+    for rel in [
+        "src/app.rs",
+        "src/app/attach.rs",
+        "src/app/dlevents.rs",
+        "src/app/visglue.rs",
+    ] {
+        out.push_str(&std::fs::read_to_string(format!("{root}/{rel}")).expect("read app module"));
+        out.push('\n');
+    }
+    // The split child modules declare moved items
+    // pub(super); the pins scan plain `fn` shapes.
+    out = out.replace("pub(super) fn ", "fn ");
+    out
 }
 
 fn plain_web() -> NewPicoFacts {
@@ -98,7 +115,7 @@ fn only_the_plain_web_tab_is_a_true_move() {
 #[test]
 fn menu_open_row_label_is_the_plan_name() {
     let label_for = |plan| {
-        tab_menu_items(0, 2, plan)
+        tab_menu_items(0, 2, plan, false)
             .into_iter()
             .find(|i| i.id == TAB_MENU_OPEN_NEW_PICO)
             .map(|i| i.label)
@@ -114,7 +131,7 @@ fn menu_open_row_label_is_the_plan_name() {
     assert_eq!(label_for(NewPicoPlan::OpenBare), Some("Open in New Pico"));
     assert_eq!(label_for(NewPicoPlan::NotOffered), None);
     // The move rows are always present, ids stable.
-    let items = tab_menu_items(0, 2, NewPicoPlan::NotOffered);
+    let items = tab_menu_items(0, 2, NewPicoPlan::NotOffered, false);
     assert_eq!(items[0].id, TAB_MENU_MOVE_LEFT);
     assert_eq!(items[1].id, TAB_MENU_MOVE_RIGHT);
 }
@@ -156,11 +173,11 @@ fn source_scan_app_reorder_routes_through_core_math() {
 fn source_scan_keyboard_move_rides_the_accelerator_choke_point() {
     let app = app_source();
     assert!(
-        app.contains("0x21 => UserEvent::MoveTabShortcut { dir: -1 }"),
+        app.contains("0x21 if shift_down => UserEvent::MoveTabShortcut { dir: -1 }"),
         "VK_PRIOR (PageUp) arm exists in the accelerator registration"
     );
     assert!(
-        app.contains("0x22 => UserEvent::MoveTabShortcut { dir: 1 }"),
+        app.contains("0x22 if shift_down => UserEvent::MoveTabShortcut { dir: 1 }"),
         "VK_NEXT (PageDown) arm exists in the accelerator registration"
     );
     assert!(
@@ -310,4 +327,64 @@ fn tab_id_zero_is_refused_by_the_tab_parser() {
     ] {
         assert_eq!(parse_tab_body(body), Err(TabDeny::BadArgs), "{body}");
     }
+}
+
+/// Revamp 02 R1: the closed-tab stack through the public
+/// surface — bounded, LIFO, screened by the new-Pico
+/// plan, and the reopen verb parses argument-free.
+#[test]
+fn closed_stack_public_surface() {
+    let mut stack = ClosedTabStack::new();
+    for i in 0..(MAX_CLOSED_TABS + 2) {
+        stack.push(ClosedTabEntry {
+            url: format!("https://example.test/{i}"),
+            title: String::new(),
+            index: 0,
+        });
+    }
+    assert_eq!(stack.len(), MAX_CLOSED_TABS);
+    assert_eq!(
+        stack.pop().map(|e| e.url),
+        Some(format!("https://example.test/{}", MAX_CLOSED_TABS + 1))
+    );
+    // The screen: only URL-carrying plans record.
+    assert!(closed_tab_recordable(NewPicoPlan::MoveAndClose));
+    assert!(closed_tab_recordable(NewPicoPlan::OpenWithUrl));
+    assert!(!closed_tab_recordable(NewPicoPlan::OpenBare));
+    assert!(!closed_tab_recordable(NewPicoPlan::NotOffered));
+    // The menu offers the row only with a non-empty stack.
+    let with = tab_menu_items(0, 2, NewPicoPlan::NotOffered, true);
+    assert_eq!(with.last().map(|i| i.id), Some(TAB_MENU_REOPEN_CLOSED));
+    let without = tab_menu_items(0, 2, NewPicoPlan::NotOffered, false);
+    assert!(without.iter().all(|i| i.id != TAB_MENU_REOPEN_CLOSED));
+    // The verb itself: no arguments, from the chrome.
+    assert_eq!(
+        parse_tab_body(r#"{"kind":"tab","action":"reopen-closed"}"#),
+        Ok(TabCommand::ReopenClosed)
+    );
+}
+
+/// Source pin (revamp 02 R1): the shell's close path
+/// records through the core screen, the new-Pico move
+/// suppresses its record, and the reopen routes through
+/// add_tab + the one reorder path.
+#[test]
+fn source_scan_closed_tab_wiring_exists() {
+    let app = app_source();
+    assert!(
+        app.contains("tabcmd::closed_tab_recordable(plan)"),
+        "close_tab must screen its undo record through core::tabcmd"
+    );
+    assert!(
+        app.contains("self.suppress_closed_record = true;"),
+        "the new-Pico move must suppress its own close's record"
+    );
+    assert!(
+        app.contains("fn reopen_closed_tab(&mut self)"),
+        "the reopen path exists"
+    );
+    assert!(
+        app.contains("tabcmd::TabCommand::ReopenClosed => self.reopen_closed_tab(),"),
+        "the reopen verb executes through exec_tab"
+    );
 }

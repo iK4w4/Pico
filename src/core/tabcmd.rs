@@ -41,7 +41,7 @@
 //! the old index lands one lower. Gaps `from` and
 //! `from + 1` are the tab's own two edges — the identity.
 //!
-//! NAMED NEIGHBOURS (AUDIT 0.41.3, Front B B-3): through
+//! NAMED NEIGHBOURS: through
 //! 0.41.2 the drop verb carried the bare gap (`to`). A
 //! gap is a position in an order the SENDER rendered —
 //! if the shell's order moved between render and drop,
@@ -84,6 +84,11 @@ pub enum TabArgSchema {
     TabDir,
     /// `tab` (u64) only.
     TabOnly,
+    /// No arguments at all: the verb acts on shell state,
+    /// not on a named tab (revamp 02 R1's reopen verb —
+    /// the closed-tab stack is the shell's, and a body
+    /// naming a tab for it would be a forgery surface).
+    NoArgs,
 }
 
 /// One row of the vocabulary table.
@@ -134,6 +139,17 @@ pub const TAB_COMMANDS: &[TabCommandSpec] = &[
         args: TabArgSchema::TabOnly,
         surfaces: &[Chrome],
     },
+    // Reopen the most recently closed tab (revamp 02 R1):
+    // Ctrl+Shift+T in the chrome and the tab menu's
+    // Reopen Closed Tab row. No arguments — the entry
+    // comes from the shell's own closed-tab stack, never
+    // from the body (the new-Pico verb's discipline: the
+    // URL is the shell's record, not the request's).
+    TabCommandSpec {
+        name: "reopen-closed",
+        args: TabArgSchema::NoArgs,
+        surfaces: &[Chrome],
+    },
 ];
 
 /// Look up a verb's spec by its wire spelling.
@@ -145,7 +161,7 @@ pub fn spec_for(name: &str) -> Option<&'static TabCommandSpec> {
 /// [`parse_tab_body`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TabCommand {
-    /// Drag-to-reorder drop (AUDIT 0.41.3): land `tab`
+    /// Drag-to-reorder drop: land `tab`
     /// immediately before the neighbour tab `before`;
     /// `None` = the end of the strip.
     Move {
@@ -159,6 +175,9 @@ pub enum TabCommand {
     OpenInNewPico {
         tab: u64,
     },
+    /// Reopen the most recently closed tab from the
+    /// shell's closed-tab stack (revamp 02 R1).
+    ReopenClosed,
 }
 
 impl TabCommand {
@@ -168,15 +187,19 @@ impl TabCommand {
             TabCommand::Move { .. } => "move",
             TabCommand::MoveStep { .. } => "move-step",
             TabCommand::OpenInNewPico { .. } => "open-in-new-pico",
+            TabCommand::ReopenClosed => "reopen-closed",
         }
     }
 
     /// The tab every verb acts on (the log line's target).
+    /// `ReopenClosed` names no tab — its target is the
+    /// closed-tab stack — and reports 0.
     pub fn tab(&self) -> u64 {
         match self {
             TabCommand::Move { tab, .. }
             | TabCommand::MoveStep { tab, .. }
             | TabCommand::OpenInNewPico { tab } => *tab,
+            TabCommand::ReopenClosed => 0,
         }
     }
 }
@@ -227,12 +250,12 @@ pub fn parse_tab_body(raw: &str) -> Result<TabCommand, TabDeny> {
         return Err(TabDeny::WrongKind);
     }
     let spec = spec_for(&parsed.action).ok_or(TabDeny::UnknownAction)?;
-    // AUDIT 0.41.1 (Front E F5): tab ids start at 1 —
+    // tab ids start at 1 —
     // dlcmd's `require_id` has always refused 0, this
     // parser accepted it (the shell's id lookup then
     // missed and the command died silently downstream).
     // Same rule, same place in the pipeline.
-    // AUDIT 0.41.3: the `before` neighbour is a tab id
+    // the `before` neighbour is a tab id
     // too — the same rule covers it when present.
     if parsed.tab == Some(0) || parsed.before == Some(0) {
         return Err(TabDeny::BadArgs);
@@ -259,6 +282,11 @@ pub fn parse_tab_body(raw: &str) -> Result<TabCommand, TabDeny> {
                 return Err(TabDeny::BadArgs);
             }
         }
+        TabArgSchema::NoArgs => {
+            if parsed.tab.is_some() || parsed.before.is_some() || parsed.dir.is_some() {
+                return Err(TabDeny::BadArgs);
+            }
+        }
     }
     match parsed.action.as_str() {
         "move" => Ok(TabCommand::Move {
@@ -278,6 +306,7 @@ pub fn parse_tab_body(raw: &str) -> Result<TabCommand, TabDeny> {
         "open-in-new-pico" => Ok(TabCommand::OpenInNewPico {
             tab: parsed.tab.unwrap_or(0),
         }),
+        "reopen-closed" => Ok(TabCommand::ReopenClosed),
         _ => Err(TabDeny::UnknownAction),
     }
 }
@@ -346,8 +375,7 @@ pub fn reorder_ids(ids: &[u64], from: usize, insert: usize) -> Option<Vec<u64>> 
 
 /// The final index of the dragged tab `from_id` when it
 /// must land immediately before the neighbour tab
-/// `before` (`None` = the end of the strip) — AUDIT
-/// 0.41.3, the named-neighbour form of
+/// `before` (`None` = the end of the strip) — the named-neighbour form of
 /// [`insertion_to_final`]. Derived through the gap math
 /// so the two can never disagree: the neighbour's
 /// CURRENT index is the gap (the end of the strip is
@@ -404,8 +432,7 @@ pub struct NewPicoFacts {
     /// The URL's query or fragment carries a secret-
     /// looking parameter (`?token=`, `#access_token=`,
     /// a signature): the same command-line exposure as
-    /// userinfo, one spelling over (AUDIT 0.41.1,
-    /// Front C F2 — through 0.41.0 only userinfo was
+    /// userinfo, one spelling over (through 0.41.0 only userinfo was
     /// kept off argv).
     pub has_query_secret: bool,
     /// A download capture is mid-flight on this tab (the
@@ -468,7 +495,7 @@ pub fn new_pico_plan(f: &NewPicoFacts) -> NewPicoPlan {
 /// the key alone marks the URL as carrying credential
 /// material that must not ride a command line.
 ///
-/// Two matches (AUDIT 0.41.3, Front B B-2 adds the
+/// Two matches (adds the
 /// second): the whole key, lowercased, in the exact
 /// list — or any SEGMENT of the key (split on `_` and
 /// `-`, lowercased) in the segment list. The segment
@@ -529,9 +556,94 @@ pub fn has_query_secret(url: &str) -> bool {
     })
 }
 
+/// Does this URL carry a secret that must not PERSIST?
+/// The strict twin of [`has_query_secret`] (round 3,
+/// audit 02 F2). The loose predicate above was built to
+/// over-fire for ephemeral screening — a closed-tab
+/// entry or a command line costs nothing to drop — but
+/// wired into the persistent store it silently deleted
+/// benign bookmarks (`country_code`, `promo_code`,
+/// `?key=`, `?auth=`) on load and silently refused new
+/// stars. Persistence decisions use THIS predicate
+/// instead; the ephemeral callers keep the loose one
+/// unchanged.
+///
+/// Rules, applied to query parameters AND fragment
+/// parameters, with keys extracted exactly as
+/// [`has_query_secret`] extracts them (split the part
+/// on `&`, the key is the text before the first `=`,
+/// ASCII-lowercased; neither predicate percent-decodes
+/// keys, so the two read URLs the same way):
+///
+/// - SECRET when any SEGMENT of the key (split on `_`
+///   and `-`) equals `token` or `secret` — catches
+///   `access_token`, `auth_token`, `oauth_token`,
+///   `refresh_token`, `id_token`, `client_secret`, and
+///   the bare `token` / `secret` themselves.
+/// - SECRET when the full key is exactly one of:
+///   `code` (an OAuth authorization code — the bare
+///   word only, never a `*_code` segment), `session`,
+///   `session_id`, `sessionid`, `phpsessid`,
+///   `jsessionid`, `api_key`, `apikey`, `password`,
+///   `passwd`, `signature`, `sig`, `jwt`, `bearer`,
+///   `authorization`.
+/// - NOT secret otherwise: `country_code`,
+///   `promo_code`, `zip_code` and `error_code` (a `code`
+///   segment that is not the whole key), bare `key` and
+///   bare `auth`, `auth_type`, `author` and
+///   `session_duration` all pass.
+///
+/// The fragment is parsed as `&`-separated `k=v` pairs
+/// ONLY when it has that shape: it must contain an `=`
+/// and must not start with `/`. SPA routes (`#/path`,
+/// `#/callback?next=…`) and plain anchors (`#section`)
+/// are not parameter lists and never trip.
+pub fn has_persisted_secret(url: &str) -> bool {
+    const SECRET_EXACT_KEYS: [&str; 15] = [
+        "code",
+        "session",
+        "session_id",
+        "sessionid",
+        "phpsessid",
+        "jsessionid",
+        "api_key",
+        "apikey",
+        "password",
+        "passwd",
+        "signature",
+        "sig",
+        "jwt",
+        "bearer",
+        "authorization",
+    ];
+    let key_is_secret = |param: &str| {
+        let key = param.split('=').next().unwrap_or(param);
+        let lower = key.to_ascii_lowercase();
+        SECRET_EXACT_KEYS.contains(&lower.as_str())
+            || lower
+                .split(['_', '-'])
+                .any(|seg| seg == "token" || seg == "secret")
+    };
+    // Query: parsed exactly as in `has_query_secret`.
+    if let Some(q) = url.split_once('?').map(|(_, q)| q) {
+        let query = q.split('#').next().unwrap_or(q);
+        if query.split('&').any(key_is_secret) {
+            return true;
+        }
+    }
+    // Fragment: only when it is shaped like a parameter
+    // list (OAuth implicit flow: `#access_token=…&…`).
+    if let Some(f) = url.split_once('#').map(|(_, f)| f) {
+        if !f.starts_with('/') && f.contains('=') && f.split('&').any(key_is_secret) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Assemble a tab's new-Pico facts from its URL and the
-/// shell's raw observations (AUDIT 0.41.1, Front C
-/// F1+F3). Through 0.41.0 the assembly lived inline in
+/// shell's raw observations.
+/// Through 0.41.0 the assembly lived inline in
 /// the shell, untested at behavior level — and it
 /// classified local-server tabs by exact prefix match
 /// only, missing the parsed alias-aware served check
@@ -570,6 +682,91 @@ pub fn new_pico_facts_for(
 }
 
 // ---------------------------------------------------------------------------
+// The closed-tab stack (pure) — revamp 02 G2/R1
+// ---------------------------------------------------------------------------
+
+/// How many closed tabs the stack remembers. Bounded like
+/// every other Pico record: a misclick undo needs the
+/// last few closes, not a second history.
+pub const MAX_CLOSED_TABS: usize = 10;
+
+/// One closed tab, as recorded at close time: everything
+/// a reopen needs and nothing more — the URL, the strip
+/// title, and the strip index it closed from. The tab's
+/// per-tab back/forward history is NOT kept: a reopen is
+/// a fresh navigation to the URL, the same honesty as the
+/// new-Pico move (which also transfers only the URL).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClosedTabEntry {
+    pub url: String,
+    pub title: String,
+    pub index: usize,
+}
+
+/// May this tab's URL be recorded in the closed-tab
+/// stack? The screen is the new-Pico plan itself — the
+/// same credential discipline that keeps a URL off a
+/// command line keeps it out of the stack: local-server
+/// token URLs, userinfo URLs and query/fragment-secret
+/// URLs are `NotOffered` there and are never recorded
+/// here; internal pages (`OpenBare`) have no openable
+/// URL to record. Only plans that carry a plain web URL
+/// (`MoveAndClose`, `OpenWithUrl`) record. The stack is
+/// in-memory only and dies with the process, but the
+/// screen is not optional: an unscreened stack would
+/// recreate the exact leak class 0.41.1/0.41.3 closed
+/// for new-Pico.
+pub fn closed_tab_recordable(plan: NewPicoPlan) -> bool {
+    matches!(plan, NewPicoPlan::MoveAndClose | NewPicoPlan::OpenWithUrl)
+}
+
+/// The bounded, in-memory stack of recently closed tabs:
+/// last closed on top, oldest evicted past the cap.
+/// Pure record-keeping — the shell decides recordability
+/// (via [`closed_tab_recordable`] over the tab's facts)
+/// and executes reopens; this type only bounds and orders.
+#[derive(Debug, Clone, Default)]
+pub struct ClosedTabStack {
+    entries: Vec<ClosedTabEntry>,
+}
+
+impl ClosedTabStack {
+    pub fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Record one closed tab on top of the stack,
+    /// evicting the oldest entries past the cap.
+    pub fn push(&mut self, entry: ClosedTabEntry) {
+        self.entries.push(entry);
+        while self.entries.len() > MAX_CLOSED_TABS {
+            self.entries.remove(0);
+        }
+    }
+
+    /// Take the most recently closed tab, if any.
+    pub fn pop(&mut self) -> Option<ClosedTabEntry> {
+        self.entries.pop()
+    }
+
+    /// Empty the stack (polish F15: Clear History clears the
+    /// session's revisitable closed-page list too).
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+// ---------------------------------------------------------------------------
 // The tab context menu model (pure)
 // ---------------------------------------------------------------------------
 
@@ -582,6 +779,7 @@ pub fn new_pico_facts_for(
 pub const TAB_MENU_MOVE_LEFT: &str = "move_left";
 pub const TAB_MENU_MOVE_RIGHT: &str = "move_right";
 pub const TAB_MENU_OPEN_NEW_PICO: &str = "open_new_pico";
+pub const TAB_MENU_REOPEN_CLOSED: &str = "reopen_closed";
 
 /// The tab context menu for the tab at `index` in a strip
 /// of `len`, under new-Pico `plan`: Move Left / Move
@@ -593,7 +791,12 @@ pub const TAB_MENU_OPEN_NEW_PICO: &str = "open_new_pico";
 /// `core::ctxmenu::CtxItem` so the chrome renders both of
 /// Pico's menus from one shape and `core::layout` prices
 /// both with one function.
-pub fn tab_menu_items(index: usize, len: usize, plan: NewPicoPlan) -> Vec<CtxItem> {
+pub fn tab_menu_items(
+    index: usize,
+    len: usize,
+    plan: NewPicoPlan,
+    has_closed: bool,
+) -> Vec<CtxItem> {
     let row = |id: &'static str, label: &'static str, enabled: bool| CtxItem {
         id,
         label,
@@ -620,6 +823,14 @@ pub fn tab_menu_items(index: usize, len: usize, plan: NewPicoPlan) -> Vec<CtxIte
         }
         NewPicoPlan::NotOffered => {}
     }
+    // Reopen Closed Tab (revamp 02 R1): offered whenever
+    // the closed-tab stack is non-empty, under every plan
+    // — it acts on the stack, not on this tab. It is the
+    // menu twin of Ctrl+Shift+T.
+    if has_closed {
+        out.push(CtxItem::sep());
+        out.push(row(TAB_MENU_REOPEN_CLOSED, "Reopen Closed Tab", true));
+    }
     out
 }
 
@@ -633,7 +844,11 @@ mod tests {
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), TAB_COMMANDS.len(), "verb names unique");
-        assert_eq!(TAB_COMMANDS.len(), 3, "the 0.41.0 tab vocabulary");
+        assert_eq!(
+            TAB_COMMANDS.len(),
+            4,
+            "the tab vocabulary (0.41.0 + revamp reopen)"
+        );
         for spec in TAB_COMMANDS {
             assert_eq!(spec_for(spec.name).map(|s| s.name), Some(spec.name));
             assert!(spec.allows(TabSurface::Chrome), "{} is chrome", spec.name);
@@ -642,7 +857,7 @@ mod tests {
 
     #[test]
     fn parse_matrix() {
-        // AUDIT 0.41.3: the drop verb names its neighbour
+        // the drop verb names its neighbour
         // (`before`), never a bare gap.
         assert_eq!(
             parse_tab_body(r#"{"kind":"tab","action":"move","tab":7,"before":9}"#),
@@ -808,7 +1023,7 @@ mod tests {
 
     #[test]
     fn final_from_neighbor_matches_remove_and_insert_before() {
-        // AUDIT 0.41.3: brute-force over every permutation
+        // brute-force over every permutation
         // of four tabs, every dragged tab, every neighbour
         // (and the end): remove the dragged tab, insert it
         // immediately before the neighbour in the REMAINING
@@ -870,7 +1085,7 @@ mod tests {
 
     #[test]
     fn query_secret_segment_matching() {
-        // AUDIT 0.41.3 (Front B B-2): composed keys block
+        // composed keys block
         // on any secret SEGMENT; innocent keys whose
         // segments merely CONTAIN a secret word do not.
         for u in [
@@ -893,6 +1108,73 @@ mod tests {
             "https://example.com/?tokenize=abc",
         ] {
             assert!(!has_query_secret(u), "{u} must NOT block");
+        }
+    }
+
+    #[test]
+    fn persisted_secret_benign_keys_pass() {
+        // Round 3 (audit 02 F2): keys the loose screen
+        // over-fires on, but which carry no secret — the
+        // persistent store must keep these.
+        for u in [
+            "https://example.com/?country_code=US",
+            "https://example.com/?promo_code=SAVE10",
+            "https://example.com/?zip_code=90210",
+            "https://example.com/?error_code=404",
+            "https://example.com/?key=abc",
+            "https://example.com/?auth=abc",
+            "https://example.com/?auth_type=oauth",
+            "https://example.com/?author=abc",
+            "https://example.com/?session_duration=30",
+            // SPA fragments are not parameter lists.
+            "https://example.com/app#/route",
+            "https://example.com/app#/route/access_token/123",
+            "https://example.com/app#section",
+            "https://example.com/app#access_token",
+        ] {
+            assert!(!has_persisted_secret(u), "{u} must NOT block persistence");
+        }
+        // The loose screen is unchanged and still
+        // over-fires on some of these — its ephemeral
+        // callers rely on exactly that.
+        assert!(has_query_secret("https://example.com/?country_code=US"));
+        assert!(has_query_secret("https://example.com/?key=abc"));
+        assert!(has_query_secret("https://example.com/?auth=abc"));
+    }
+
+    #[test]
+    fn persisted_secret_true_secrets_trip() {
+        for u in [
+            "https://example.com/cb?access_token=abc",
+            "https://example.com/cb?api_key=abc",
+            "https://example.com/cb?auth_token=abc",
+            "https://example.com/cb?refresh_token=abc",
+            "https://example.com/cb?oauth_token=abc",
+            "https://example.com/cb?id_token=abc",
+            "https://example.com/cb?client_secret=abc",
+            "https://example.com/cb?token=abc",
+            "https://example.com/cb?secret=abc",
+            // Bare `code` is an OAuth authorization code.
+            "https://example.com/cb?code=abc",
+            "https://example.com/cb?CODE=abc",
+            "https://example.com/cb?session_id=abc",
+            "https://example.com/cb?session=abc",
+            "https://example.com/cb?sessionid=abc",
+            "https://example.com/cb?phpsessid=abc",
+            "https://example.com/cb?jsessionid=abc",
+            "https://example.com/cb?apikey=abc",
+            "https://example.com/cb?password=abc",
+            "https://example.com/cb?passwd=abc",
+            "https://example.com/cb?signature=abc",
+            "https://example.com/cb?sig=abc",
+            "https://example.com/cb?jwt=abc",
+            "https://example.com/cb?bearer=abc",
+            "https://example.com/cb?authorization=abc",
+            // OAuth implicit flow: secrets in the fragment.
+            "https://example.com/app#access_token=abc&id_token=def",
+            "https://example.com/app#client_secret=abc",
+        ] {
+            assert!(has_persisted_secret(u), "{u} must block persistence");
         }
     }
 
@@ -956,7 +1238,7 @@ mod tests {
         let ids = |items: &[CtxItem]| items.iter().map(|i| i.id).collect::<Vec<_>>();
         // Middle tab, closable: both moves enabled, the
         // honest "Move to New Window" label.
-        let items = tab_menu_items(1, 3, NewPicoPlan::MoveAndClose);
+        let items = tab_menu_items(1, 3, NewPicoPlan::MoveAndClose, false);
         assert_eq!(
             ids(&items),
             [
@@ -970,19 +1252,106 @@ mod tests {
         assert!(items.iter().all(|i| i.enabled || i.sep));
         // Keep-the-original plans: "Open in New Pico".
         for plan in [NewPicoPlan::OpenWithUrl, NewPicoPlan::OpenBare] {
-            let items = tab_menu_items(1, 3, plan);
+            let items = tab_menu_items(1, 3, plan, false);
             assert_eq!(items[3].label, "Open in New Pico", "{plan:?}");
         }
         // NotOffered: no new-Pico row at all, no separator.
-        let items = tab_menu_items(1, 3, NewPicoPlan::NotOffered);
+        let items = tab_menu_items(1, 3, NewPicoPlan::NotOffered, false);
         assert_eq!(ids(&items), [TAB_MENU_MOVE_LEFT, TAB_MENU_MOVE_RIGHT]);
         // Edges: the outward move disables, never vanishes.
-        let items = tab_menu_items(0, 3, NewPicoPlan::MoveAndClose);
+        let items = tab_menu_items(0, 3, NewPicoPlan::MoveAndClose, false);
         assert!(!items[0].enabled && items[1].enabled);
-        let items = tab_menu_items(2, 3, NewPicoPlan::MoveAndClose);
+        let items = tab_menu_items(2, 3, NewPicoPlan::MoveAndClose, false);
         assert!(items[0].enabled && !items[1].enabled);
         // The only tab: both moves disabled, open still offered.
-        let items = tab_menu_items(0, 1, NewPicoPlan::MoveAndClose);
+        let items = tab_menu_items(0, 1, NewPicoPlan::MoveAndClose, false);
         assert!(!items[0].enabled && !items[1].enabled && items[3].enabled);
+    }
+
+    #[test]
+    fn reopen_closed_parses_with_no_args_and_refuses_any() {
+        assert_eq!(
+            parse_tab_body(r#"{"kind":"tab","action":"reopen-closed"}"#),
+            Ok(TabCommand::ReopenClosed)
+        );
+        // Any argument key is a forgery shape for this
+        // verb: the entry comes from the shell's stack.
+        for body in [
+            r#"{"kind":"tab","action":"reopen-closed","tab":7}"#,
+            r#"{"kind":"tab","action":"reopen-closed","before":7}"#,
+            r#"{"kind":"tab","action":"reopen-closed","dir":1}"#,
+        ] {
+            assert_eq!(parse_tab_body(body), Err(TabDeny::BadArgs), "{body}");
+        }
+        assert_eq!(TabCommand::ReopenClosed.name(), "reopen-closed");
+        assert_eq!(TabCommand::ReopenClosed.tab(), 0);
+    }
+
+    #[test]
+    fn closed_stack_is_bounded_and_lifo() {
+        let mut stack = ClosedTabStack::new();
+        assert!(stack.is_empty());
+        assert_eq!(stack.pop(), None);
+        for i in 0..(MAX_CLOSED_TABS + 3) {
+            stack.push(ClosedTabEntry {
+                url: format!("https://example.test/{i}"),
+                title: format!("t{i}"),
+                index: i,
+            });
+        }
+        assert_eq!(stack.len(), MAX_CLOSED_TABS);
+        // The newest is on top; the oldest three were
+        // evicted by the cap.
+        let top = stack.pop().expect("top");
+        assert_eq!(
+            top.url,
+            format!("https://example.test/{}", MAX_CLOSED_TABS + 2)
+        );
+        let mut last = top;
+        while let Some(e) = stack.pop() {
+            last = e;
+        }
+        assert_eq!(last.url, "https://example.test/3");
+        assert!(stack.is_empty());
+    }
+
+    #[test]
+    fn closed_stack_screen_follows_the_new_pico_plan() {
+        // Only plans carrying a plain web URL record.
+        assert!(closed_tab_recordable(NewPicoPlan::MoveAndClose));
+        assert!(closed_tab_recordable(NewPicoPlan::OpenWithUrl));
+        // Internal pages have no openable URL; NotOffered
+        // is the credential screen (local-server token,
+        // userinfo, query/fragment secret).
+        assert!(!closed_tab_recordable(NewPicoPlan::OpenBare));
+        assert!(!closed_tab_recordable(NewPicoPlan::NotOffered));
+        // The screen's inputs, end to end: a query-secret
+        // URL plans NotOffered and so never records.
+        let mut f = facts();
+        f.has_query_secret = true;
+        assert!(!closed_tab_recordable(new_pico_plan(&f)));
+    }
+
+    #[test]
+    fn tab_menu_offers_reopen_only_with_a_nonempty_stack() {
+        let ids = |items: &[CtxItem]| items.iter().map(|i| i.id).collect::<Vec<_>>();
+        // Empty stack: the menu is exactly what it was.
+        let items = tab_menu_items(1, 3, NewPicoPlan::NotOffered, false);
+        assert_eq!(ids(&items), [TAB_MENU_MOVE_LEFT, TAB_MENU_MOVE_RIGHT]);
+        // Non-empty: the row appears under EVERY plan,
+        // after a separator, enabled.
+        for plan in [
+            NewPicoPlan::MoveAndClose,
+            NewPicoPlan::OpenWithUrl,
+            NewPicoPlan::OpenBare,
+            NewPicoPlan::NotOffered,
+        ] {
+            let items = tab_menu_items(1, 3, plan, true);
+            let last = items.last().expect("reopen row");
+            assert_eq!(last.id, TAB_MENU_REOPEN_CLOSED, "{plan:?}");
+            assert_eq!(last.label, "Reopen Closed Tab");
+            assert!(last.enabled);
+            assert!(items[items.len() - 2].sep, "{plan:?}");
+        }
     }
 }

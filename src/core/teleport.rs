@@ -10,7 +10,7 @@
 use std::net::Ipv4Addr;
 
 /// What kind of adapter a LAN candidate sits on
-/// (AUDIT 0.31, A4-F2). The chooser treats kinds differently:
+///. The chooser treats kinds differently:
 /// a tunnel/VPN egress must not outrank a real physical
 /// adapter the phone can actually reach on the local Wi-Fi.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,7 +36,7 @@ impl LanKind {
 }
 
 /// Map a Windows `IfType` value to a [`LanKind`]
-/// (AUDIT 0.31, A4-F2): 6 (Ethernet) and 71 (IEEE 802.11
+/// 6 (Ethernet) and 71 (IEEE 802.11
 /// wireless) are physical; 131 is a tunnel; 53 is
 /// proprietary virtual; 24 (loopback) and everything else
 /// are Other.
@@ -57,11 +57,11 @@ pub fn lan_kind_for_if_type(if_type: u32) -> LanKind {
 pub struct LanCandidate {
     pub ip: Ipv4Addr,
     pub up: bool,
-    /// Adapter kind (AUDIT 0.31, A4-F2).
+    /// Adapter kind.
     pub kind: LanKind,
     /// The address's DAD state was Duplicate — the address is
     /// contested on the LAN and must never be chosen
-    /// (AUDIT 0.31, A4-F2). The platform layer also excludes
+    ///. The platform layer also excludes
     /// these at enumeration; the chooser filters again so the
     /// rule holds for any candidate source.
     pub dad_duplicate: bool,
@@ -94,7 +94,7 @@ fn unusable(ip: &Ipv4Addr) -> bool {
 /// Choose the single LAN IPv4 that represents this PC, or `None`
 /// when no candidate survives filtering.
 ///
-/// AUDIT V28 (A4-M1): through v27 the preference key was
+/// through v27 the preference key was
 /// (tier, up, enumeration order) — the RFC1918 tier DOMINATED
 /// the up flag, so a down/disconnected 192.168 Ethernet adapter
 /// beat the live 10.x Wi-Fi the phone could actually reach, and
@@ -107,12 +107,12 @@ pub fn choose_lan_ip_with_egress(
     candidates: &[LanCandidate],
     egress: Option<Ipv4Addr>,
 ) -> Option<Ipv4Addr> {
-    // AUDIT 0.31 (A4-F2): DAD-duplicate candidates are
+    // DAD-duplicate candidates are
     // excluded outright, here as well as at enumeration.
     let usable = |c: &LanCandidate| !unusable(&c.ip) && !c.dad_duplicate;
     if let Some(eg) = egress {
         if let Some(egress_cand) = candidates.iter().find(|c| c.ip == eg && usable(c)) {
-            // AUDIT 0.31 (A4-F2): a PHYSICAL egress still wins
+            // a PHYSICAL egress still wins
             // outright. A non-physical egress (above all a
             // tunnel) does NOT beat a physical candidate —
             // fall through to the ranked choice, whose key
@@ -204,7 +204,7 @@ pub struct Teleport {
 
 impl Teleport {
     /// The URL that may be encoded into the QR — a stricter
-    /// notion than the display URL. AUDIT V28 (A4-L5): through
+    /// notion than the display URL. through
     /// v27 the NoNetwork case carried the original loopback URL
     /// as its `url`, and the app encoded any `Some` — the panel
     /// showed "no local network found" beside a scannable QR of
@@ -284,7 +284,7 @@ fn with_lan_host(url: &str, ip: Ipv4Addr) -> Option<String> {
     let mut out = format!("{scheme}://{ip}");
     if let Some(port) = port {
         if !port.is_empty() {
-            // AUDIT V28 (A4-L3): the port is validated, not
+            // the port is validated, not
             // preserved verbatim — :0, :99999 and non-numeric
             // ports produced a QR the phone could only fail on;
             // an unrewritable URL is NotTeleportable instead.
@@ -336,7 +336,7 @@ pub fn resolve(url: &str, lan_ip: Option<Ipv4Addr>, is_pico_served: bool) -> Tel
     if is_pico_served {
         return not(NOTE_PICO_SERVED);
     }
-    // AUDIT 0.31 (A4-F4): the display/copy URL with its
+    // the display/copy URL with its
     // authority userinfo stripped — shared by the public
     // branch below and the NoNetwork branch; credentials
     // belong in neither a QR nor a copyable link.
@@ -354,7 +354,7 @@ pub fn resolve(url: &str, lan_ip: Option<Ipv4Addr>, is_pico_served: bool) -> Tel
                 Some(rewritten) => Teleport {
                     kind: TeleportKind::LanRewrite,
                     url: Some(rewritten),
-                    // AUDIT 0.31 (A4-F6): an https original
+                    // an https original
                     // rewritten onto a LAN IP is a TLS dead
                     // end on the phone — the certificate
                     // names localhost, not the LAN IP — and
@@ -369,14 +369,14 @@ pub fn resolve(url: &str, lan_ip: Option<Ipv4Addr>, is_pico_served: bool) -> Tel
             },
             None => Teleport {
                 kind: TeleportKind::NoNetwork,
-                // AUDIT 0.31 (A4-F4): strip userinfo here
+                // strip userinfo here
                 // too, like both sibling branches.
                 url: Some(stripped_url(url, scheme, authority, rest)),
                 note: NOTE_NO_NETWORK.to_string(),
             },
         };
     }
-    // AUDIT V28 (A4-M4): a public URL is shared WITHOUT its
+    // a public URL is shared WITHOUT its
     // userinfo. The rewrite path has always stripped
     // credentials (they don't belong in a QR on screen); the
     // public path passed the URL through verbatim, password

@@ -100,6 +100,18 @@ pub enum Command {
     Back,
     Forward,
     Reload,
+    /// Polish F2 (UX): stop the active tab's load — the
+    /// controller Stop() behind one verb; the chrome's Esc
+    /// chain sends it last and the Reload button sends it
+    /// while the active tab is loading.
+    StopLoad,
+    /// Polish F19/A4: cycle relative to the FOCUSED tab (the
+    /// tab-strip arrow keys name their own tab), not the
+    /// active tab.
+    CycleTabFrom {
+        tab: u64,
+        dir: i32,
+    },
     Home,
     OpenFile,
     ThemeToggle,
@@ -113,7 +125,7 @@ pub enum Command {
     /// tab's URL for the phone and answer (via the next snapshot)
     /// with the QR payload. A chrome command — the chrome page is
     /// privileged by construction, so unlike start-page actions
-    /// this needs no extra gate (AUDIT V25).
+    /// this needs no extra gate.
     Teleport,
     /// The Teleport panel was dismissed (v25): the app restores
     /// the plain chrome bounds and drops the payload.
@@ -204,7 +216,7 @@ pub struct Envelope {
 }
 
 /// The allowed object keys for one command variant
-/// (AUDIT 0.31, A1-F5): the common envelope keys (`t`, `v`,
+/// the common envelope keys (`t`, `v`,
 /// `boot`, `req`) plus that variant's own fields — and
 /// nothing else. `None` for an unknown `t` (serde rejects
 /// those too; this check runs first so the error names the
@@ -224,9 +236,9 @@ fn allowed_command_keys(t: &str) -> Option<&'static [&'static str]> {
         "ready" | "new_tab" | "back" | "forward" | "reload" | "home" | "open_file"
         | "theme_toggle" | "shield_toggle" | "lite_toggle" | "teleport" | "teleport_close"
         | "teleport_copy" | "palette" | "palette_close" | "ctx_close" | "win_min" | "win_max"
-        | "win_drag" | "win_close" | "suggest_close" | "history_page" | "tab_menu_close" => {
-            Some(COMMON)
-        }
+        | "win_drag" | "win_close" | "suggest_close" | "history_page" | "tab_menu_close"
+        | "stop_load" => Some(COMMON),
+        "cycle_tab_from" => Some(&["t", "v", "boot", "req", "tab", "dir"]),
         "social" => Some(SOCIAL),
         "tab_menu_open" => Some(TABXY),
         "close_tab" | "switch_tab" => Some(TAB),
@@ -238,7 +250,7 @@ fn allowed_command_keys(t: &str) -> Option<&'static [&'static str]> {
 }
 
 /// May a same-tab navigation to `url` proceed when it
-/// carries userinfo? (AUDIT 0.31, A6-F2.) A URL WITHOUT
+/// carries userinfo? A URL WITHOUT
 /// userinfo is not this predicate's concern (`true`). A
 /// credentialed URL is allowed ONLY when it is byte-exactly
 /// the shell's one-shot expectation for that tab — the URL
@@ -265,8 +277,8 @@ pub fn userinfo_nav_allowed(url: &str, expected: Option<&str>) -> bool {
 
 /// May a finished/started page load of `url` be ADOPTED into
 /// tab state (address bar, history)? The `on_page_load`
-/// second layer behind the navigation handler (AUDIT 0.32.1,
-/// P3-1): a non-credentialed URL always may; a credentialed
+/// second layer behind the navigation handler:
+/// a non-credentialed URL always may; a credentialed
 /// one only when `marker` — recorded by the navigation
 /// handler at the moment it allowed the load on an exact
 /// expectation match — names exactly this URL. A redirect
@@ -279,7 +291,7 @@ pub fn userinfo_adoption_allowed(url: &str, marker: Option<&str>) -> bool {
 }
 
 /// Does this JSON text's TOP-LEVEL object repeat a key?
-/// (AUDIT 0.41.1, Front E F3.) serde_json's `Value`
+/// serde_json's `Value`
 /// stage — which several app paths route bodies through
 /// before the strict core parsers see them — collapses
 /// duplicate keys last-wins, so `{"action":"pause",
@@ -403,8 +415,7 @@ pub fn json_object_has_duplicate_keys(body: &str) -> bool {
 }
 
 /// The strict envelope identity of a command body that
-/// arrived as a parsed `Value` (AUDIT 0.41.1, Front E
-/// F2): protocol version (absent = 1, anything else
+/// arrived as a parsed `Value`: protocol version (absent = 1, anything else
 /// refused) and boot id bounds (1..=MAX_BOOT_LEN),
 /// exactly as [`parse_command`] enforces them inline.
 /// Through 0.41.0 the app-side envelope extraction for
@@ -432,7 +443,7 @@ pub fn parse_command(body: &str) -> Result<Envelope, String> {
     if body.len() > MAX_COMMAND_BODY_BYTES {
         return Err(format!("command body too large ({} bytes)", body.len()));
     }
-    // AUDIT 0.41.1 (Front E F3): a duplicate top-level
+    // a duplicate top-level
     // key would be collapsed last-wins by the Value
     // parse below, laundering a body the strict field
     // checks never actually saw.
@@ -461,7 +472,7 @@ pub fn parse_command(body: &str) -> Result<Envelope, String> {
         .get("req")
         .and_then(|r| r.as_u64())
         .ok_or("missing req id")?;
-    // AUDIT 0.31 (A1-F5): reject unknown fields. The report
+    // reject unknown fields. The report
     // parsers below deny unknown fields; commands did not —
     // the internally-tagged enum silently IGNORED extra keys,
     // so a sender could smuggle a field the handler never
@@ -513,8 +524,15 @@ pub fn parse_command(body: &str) -> Result<Envelope, String> {
             return Err("tab menu anchor out of range".to_string());
         }
     }
+    // Polish F19: the focused-tab cycle carries the same
+    // dir discipline as the active-tab cycle.
+    if let Command::CycleTabFrom { dir, .. } = &cmd {
+        if *dir != -1 && *dir != 1 {
+            return Err("cycle dir out of range".to_string());
+        }
+    }
     if let Command::CycleTab { dir } = &cmd {
-        // The chrome only ever sends ±1 (AUDIT V28 A1-L3): any
+        // The chrome only ever sends ±1: any
         // other value is a bug or an attack, and feeding it raw
         // into the tab-index arithmetic could jump arbitrarily
         // (or overflow in debug builds).
@@ -528,7 +546,7 @@ pub fn parse_command(body: &str) -> Result<Envelope, String> {
 /// Bounded dedupe set for `(boot, req)` pairs. When the chrome
 /// page reloads it picks a fresh boot id, which resets the set.
 ///
-/// AUDIT V15-1: a page that is *destroyed* (the watchdog's chrome
+/// a page that is *destroyed* (the watchdog's chrome
 /// recreation) is a different case from a page that reloads.
 /// Commands the dead page already queued can be delivered after
 /// its replacement has booted; without retirement they would be
@@ -591,7 +609,7 @@ impl Dedupe {
     /// `false` for duplicates — and always `false` for envelopes
     /// from a retired (destroyed) page generation.
     ///
-    /// AUDIT V28 A1-L1: a new boot id is adopted only when there
+    /// a new boot id is adopted only when there
     /// is no live boot, or when the envelope is the new
     /// generation's `ready` handshake. The v27 rule adopted ANY
     /// unseen boot, so a stale command queued by a chrome page
@@ -659,7 +677,14 @@ pub fn parse_nav_note(body: &str) -> Option<NavNote> {
     if body.len() > MAX_NAV_BODY_BYTES {
         return None;
     }
+    // Family strictness parity (research 10 §3.4): deny
+    // unknown fields and reject duplicate top-level keys,
+    // like this parser's three sibling report parsers.
+    if json_object_has_duplicate_keys(body) {
+        return None;
+    }
     #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
     struct Raw {
         kind: String,
         how: String,
@@ -698,7 +723,7 @@ pub fn parse_nav_note(body: &str) -> Option<NavNote> {
 }
 
 /// The structural kind check behind the three report
-/// pre-filters (AUDIT 0.41.3, Front C F5): trim, require
+/// pre-filters: trim, require
 /// `{`, parse the JSON Value, and compare the `kind`
 /// field EXACTLY — the same shape as the action/dl
 /// prefilters (`looks_like_action`, `looks_like_dl_body`).
@@ -729,29 +754,63 @@ fn looks_like_kind(body: &str, kind: &str) -> bool {
 /// body claim to be a Shield prune report? Full validation is
 /// [`parse_shield_prune`]'s job.
 ///
-/// AUDIT 0.30 (A1-2): the check is the kind ASSIGNMENT,
+/// the check is the kind ASSIGNMENT,
 /// not the bare quoted word — a nav note whose page
 /// title happens to contain the quoted word
 /// "shield_prune" must not be routed into this branch
 /// (the handler returns unconditionally per branch, so
 /// a misroute would swallow the note). The exact match
 /// also keeps it disjoint from `shield_pruned`.
-/// AUDIT 0.41.3 (F5): the check is structural now (see
+/// the check is structural now (see
 /// [`looks_like_kind`]) — whitespace-variant bodies
 /// route the same as compact ones.
 pub fn looks_like_shield_prune(body: &str) -> bool {
     looks_like_kind(body, "shield_prune")
 }
 
-/// Cheap pre-filter for lite-chosen bodies (AUDIT V29):
-/// the kind assignment present, same bound (AUDIT 0.30,
-/// A1-2 — see `looks_like_shield_prune`; structural
-/// since AUDIT 0.41.3, F5).
+/// Cheap pre-filter for paint-ack bodies (revamp2): the
+/// presentation gate's proof report — see
+/// [`parse_paint_ack`]. Structural, like every sibling.
+pub fn looks_like_paint_ack(body: &str) -> bool {
+    looks_like_kind(body, "paintack")
+}
+
+/// Validate a paint-ack report (revamp2):
+/// `{"kind":"paintack","epoch":N}` — the in-page
+/// double-`requestAnimationFrame` probe's answer to the
+/// shell's presentation gate (`core::visibility`). The
+/// body carries exactly one datum, the gate epoch the
+/// probe was armed with; the shell correlates it against
+/// its pending gate record and ignores anything stale.
+/// Like every content report it is a HINT, never a
+/// command: a page can forge one, and the worst a forged
+/// ack can do is release one retire early — the exact
+/// behaviour the pre-gate shell had on every switch.
+/// Returns the epoch for exactly this shape, else None.
+pub fn parse_paint_ack(body: &str) -> Option<u64> {
+    if body.len() > MAX_NAV_BODY_BYTES {
+        return None;
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Raw {
+        kind: String,
+        epoch: u64,
+    }
+    match serde_json::from_str::<Raw>(body) {
+        Ok(raw) if raw.kind == "paintack" => Some(raw.epoch),
+        _ => None,
+    }
+}
+
+/// Cheap pre-filter for lite-chosen bodies
+/// the kind assignment present, same bound (see `looks_like_shield_prune`; structural
+/// since F5).
 pub fn looks_like_lite_chosen(body: &str) -> bool {
     looks_like_kind(body, "lite_chosen")
 }
 
-/// Validate a lite-chosen report (AUDIT V29):
+/// Validate a lite-chosen report
 /// `{"kind":"lite_chosen"}` — the report carries NO payload
 /// beyond the fact itself (no URL, no selector, no counts), so
 /// there is nothing for a hostile page to smuggle through it.
@@ -760,6 +819,32 @@ pub fn looks_like_lite_chosen(body: &str) -> bool {
 /// chosen flag is set in the Lite runtime — and only when the
 /// sender is a live public content tab with Lite on. Returns
 /// false for anything that is not exactly this kind.
+/// Cheap pre-filter for lite-unchosen bodies (polish F6):
+/// the stale-designation release report, twin of
+/// [`looks_like_lite_chosen`].
+pub fn looks_like_lite_unchosen(body: &str) -> bool {
+    looks_like_kind(body, "lite_unchosen")
+}
+
+/// Validate a lite-unchosen report (polish F6):
+/// `{"kind":"lite_unchosen"}` — payload-free like its twin;
+/// the app honors it under the same sender discipline and
+/// clears the sending tab's chosen designation.
+pub fn parse_lite_unchosen(body: &str) -> bool {
+    if body.len() > MAX_NAV_BODY_BYTES {
+        return false;
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Raw {
+        kind: String,
+    }
+    match serde_json::from_str::<Raw>(body) {
+        Ok(raw) => raw.kind == "lite_unchosen",
+        Err(_) => false,
+    }
+}
+
 pub fn parse_lite_chosen(body: &str) -> bool {
     if body.len() > MAX_NAV_BODY_BYTES {
         return false;
@@ -792,9 +877,9 @@ pub struct PrunedReport {
 
 /// Cheap pre-filter for measured prune reports (0.30): the
 /// kind assignment present, same bound as every content
-/// body (AUDIT 0.30, A1-2 — see `looks_like_shield_prune`
+/// body (see `looks_like_shield_prune`
 /// for why the check is the assignment, not the word;
-/// structural since AUDIT 0.41.3, F5).
+/// structural since F5).
 pub fn looks_like_shield_pruned(body: &str) -> bool {
     looks_like_kind(body, "shield_pruned")
 }
@@ -851,7 +936,7 @@ pub fn parse_shield_prune(body: &str) -> Option<Vec<PruneItem>> {
     if body.len() > MAX_NAV_BODY_BYTES {
         return None;
     }
-    // AUDIT 0.32.1 (P3-4): deny_unknown_fields, like both
+    // deny_unknown_fields, like both
     // sibling report parsers (lite_chosen, shield_pruned) —
     // this was the one report shape that silently tolerated
     // extra fields.
@@ -873,7 +958,7 @@ pub fn parse_shield_prune(body: &str) -> Option<Vec<PruneItem>> {
     }
     let mut out = Vec::with_capacity(raw.items.len());
     for item in raw.items {
-        // AUDIT 0.32.1 (P3-4): the path is page-controlled
+        // the path is page-controlled
         // text that reaches pico.log verbatim. A JS property
         // path never contains '?' or '#', so cut there — a
         // forged "path" shaped like a URL can no longer carry
@@ -885,7 +970,7 @@ pub fn parse_shield_prune(body: &str) -> Option<Vec<PruneItem>> {
             .next()
             .unwrap_or_default()
             .to_string();
-        // AUDIT 0.41.1 (Front F F1): the cut above strips
+        // the cut above strips
         // a URL's query/fragment, but a forged "path"
         // shaped like a CREDENTIALED URL
         // (`https://user:pass@host/…`) carries its secret
@@ -900,7 +985,7 @@ pub fn parse_shield_prune(body: &str) -> Option<Vec<PruneItem>> {
         let has_url_userinfo = path
             .split_once("://")
             .is_some_and(|(_, rest)| rest.split('/').next().unwrap_or(rest).contains('@'));
-        // AUDIT 0.41.3 (Front C F2): the `://` check above
+        // the `://` check above
         // misses CREDENTIAL-SHAPED HEADS with no scheme —
         // `user:pass@evil.example`, `//user:pass@…`,
         // `a:b@…` all carry the same secret in the same
@@ -1069,7 +1154,7 @@ mod tests {
 
     #[test]
     fn ctx_pick_rejects_unknown_fields() {
-        // The unknown-field law (AUDIT 0.31, A1-F5) covers
+        // The unknown-field law covers
         // the new verbs: an extra field on ctx_pick — even
         // one naming a real field of another variant — is a
         // rejection, and ctx_close takes no fields at all.
@@ -1081,5 +1166,25 @@ mod tests {
             parse_command(r#"{"boot":"b","req":1,"t":"ctx_pick","id":"copy","tab":9}"#).is_err()
         );
         assert!(parse_command(r#"{"boot":"b","req":1,"t":"ctx_close","id":"copy"}"#).is_err());
+    }
+
+    #[test]
+    fn paint_ack_round_trips_and_rejects_everything_else() {
+        // The gate probe's exact shape.
+        assert!(looks_like_paint_ack(r#"{"kind":"paintack","epoch":7}"#));
+        assert_eq!(parse_paint_ack(r#"{"kind":"paintack","epoch":7}"#), Some(7));
+        assert_eq!(parse_paint_ack(r#"{"kind":"paintack","epoch":0}"#), Some(0));
+        // Wrong kind, missing epoch, non-numeric epoch,
+        // unknown fields, and non-JSON all refuse.
+        assert_eq!(parse_paint_ack(r#"{"kind":"nav","epoch":7}"#), None);
+        assert_eq!(parse_paint_ack(r#"{"kind":"paintack"}"#), None);
+        assert_eq!(parse_paint_ack(r#"{"kind":"paintack","epoch":"7"}"#), None);
+        assert_eq!(
+            parse_paint_ack(r#"{"kind":"paintack","epoch":7,"url":"x"}"#),
+            None
+        );
+        assert_eq!(parse_paint_ack("paintack"), None);
+        // The pre-filter does not claim sibling kinds.
+        assert!(!looks_like_paint_ack(r#"{"kind":"lite_chosen"}"#));
     }
 }

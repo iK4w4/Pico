@@ -11,13 +11,14 @@ use pico_core::core::download::{
     classify_failure, cookie_capture_allowed, cookie_expiry_unix_ms, cookie_header,
     dedupe_file_name, delete_task_file, eta_seconds, eta_text, failure_hint,
     file_name_from_disposition, file_name_from_url, http_status_of, is_downloadable_url,
-    load_tasks, parse_content_range, percent, plan_segments, refresh_decision,
-    resolve_downloads_dir, resolve_task_file, resolve_task_file_with_exists,
-    resolve_task_part_file, resume_decision, retry_policy, sanitize_cookies, sanitize_file_name,
-    save_task, speed_text, strip_url_userinfo, triage_download_uri, url_host, Claim, CookiePair,
-    DownloadTriage, FailureClass, GenerationGate, Planner, ProbeFacts, RefreshDecision,
+    load_tasks, parse_content_range, parse_retry_after_ms, percent, plan_segments,
+    plan_segments_capped, refresh_decision, resolve_downloads_dir, resolve_task_file,
+    resolve_task_file_with_exists, resolve_task_part_file, resume_decision, retry_policy,
+    retry_policy_with_retry_after, sanitize_cookies, sanitize_file_name, save_task, speed_text,
+    straggler_abort, strip_url_userinfo, strong_etag, triage_download_uri, url_host, Claim,
+    CookiePair, DownloadTriage, FailureClass, GenerationGate, Planner, ProbeFacts, RefreshDecision,
     ResumeDecision, RetryPolicy, Segment, SpeedMeter, TaskState, TaskStatus, TokenBucket,
-    AUTO_RETRY_BACKOFF_MS, AUTO_RETRY_MAX, DEFAULT_CONNECTIONS, MAX_CONNECTIONS,
+    AUTO_RETRY_BACKOFF_MS, AUTO_RETRY_MAX, DEFAULT_CONNECTIONS, MAX_CONNECTIONS, MIN_SEGMENT_SIZE,
     STEAL_MIN_REMAINING, TASK_FILE_VERSION,
 };
 use pico_core::core::history::TabHistory;
@@ -46,6 +47,8 @@ fn task(total: Option<u64>, segments: Vec<Segment>) -> TaskState {
         referer: None,
         sha256: None,
         auto_retries: 0,
+        retry_not_before: 0,
+        retry_restart: false,
         error_hint: None,
     }
 }
@@ -719,14 +722,20 @@ fn sanitized_rebuilds_a_corrupt_segment_map_from_the_total() {
     let mut t = task(Some(1_000), vec![seg(0, 600, 100), seg(500, 1_000, 100)]);
     t.connections = 2;
     let clean = t.sanitized().expect("recoverable");
-    assert_eq!(clean.segments, plan_segments(1_000, 2));
+    // Revamp 04, R4: the rebuild is a production plan, so
+    // it goes through the minimum-segment-size cap — a
+    // 1_000-byte file rebuilds as ONE segment, not two.
+    assert_eq!(clean.segments, plan_segments_capped(1_000, 2));
     assert_eq!(clean.downloaded(), 0);
 
     // done past the segment end: same rebuild.
     let t = task(Some(100), vec![seg(0, 100, 500)]);
     let clean = t.sanitized().expect("recoverable");
     assert_eq!(clean.downloaded(), 0);
-    assert_eq!(clean.segments, plan_segments(100, DEFAULT_CONNECTIONS));
+    assert_eq!(
+        clean.segments,
+        plan_segments_capped(100, DEFAULT_CONNECTIONS)
+    );
 
     // A segment reaching past the total: same rebuild.
     let t = task(Some(100), vec![seg(0, 200, 0)]);
@@ -2849,4 +2858,225 @@ fn name_taken_in_dirs_consults_the_legacy_folder() {
     std::fs::write(cur.join("c.zip.part"), b"partial").expect("cur part");
     assert!(name_taken_in_dirs(&cur, Some(&legacy), "c.zip"));
     let _ = std::fs::remove_dir_all(&root);
+}
+
+// ---------------------------------------------------------------------------
+// Revamp 04/09: G1 drain, G2 weak etags, G4 min segment, G5 Retry-After,
+// G6 checksum class, G7 straggler, G8 time-aware steal, 09-G7 quarantine
+// ---------------------------------------------------------------------------
+
+#[test]
+fn token_bucket_drain_never_deadlocks_below_one_chunk() {
+    // G1: at 1 kbps the bucket capacity (1024 B) is far
+    // below one 64 KiB chunk. The old all-or-nothing take
+    // could NEVER grant the chunk — try_take still honestly
+    // refuses it — but the debt-allowing drain proceeds and
+    // prices the wait off the overdraft (curl's shape).
+    let mut b = TokenBucket::new(1024, 0);
+    assert!(!b.try_take(65_536, 0), "all-or-nothing still refuses");
+    assert!(b.drain(65_536, 0), "drain proceeds into debt");
+    assert_eq!(b.available(0), 0, "a bucket in debt has nothing free");
+    assert!(!b.drain(1, 0), "no second drain until the debt repays");
+    // Debt = 65536 - 1024 = 64512 tokens at 1024/s = 63 s.
+    assert_eq!(b.debt_wait_ms(0), 63_000);
+    assert!(!b.drain(1, 62_999), "still in debt a millisecond early");
+    assert!(b.drain(1, 63_000), "debt repaid exactly on schedule");
+    // Rate 0 drains freely, forever.
+    let mut off = TokenBucket::new(0, 0);
+    assert!(off.drain(u64::MAX / 2, 0));
+    assert_eq!(off.debt_wait_ms(0), 0);
+}
+
+#[test]
+fn weak_etag_is_never_a_byte_identity() {
+    // G2 (RFC 9110 §13.1.5): a weak tag is no validator.
+    assert_eq!(strong_etag("W/\"abc\""), None);
+    assert_eq!(strong_etag("\"abc\""), Some("\"abc\""));
+    // Two DIFFERENT weak tags must not restart a resume —
+    // they were never compared at all; total equality and
+    // the manager's spot check carry the decision.
+    let mut t = downloaded_task();
+    t.etag = Some("W/\"abc\"".to_string());
+    let mut p = probe(Some(1_000), true);
+    p.etag = Some("W/\"completely-different\"".to_string());
+    assert_eq!(resume_decision(&t, &p), ResumeDecision::Resume);
+    // Weak on one side, strong on the other: still no
+    // comparison, still a resume on total equality.
+    p.etag = Some("\"abc\"".to_string());
+    assert_eq!(resume_decision(&t, &p), ResumeDecision::Resume);
+    // Strong tags keep the old law: a difference restarts.
+    t.etag = Some("\"abc\"".to_string());
+    p.etag = Some("\"different\"".to_string());
+    assert_eq!(resume_decision(&t, &p), ResumeDecision::Restart);
+    // The refresh decision follows the same rule.
+    let mut rt = downloaded_task();
+    rt.etag = Some("W/\"abc\"".to_string());
+    let mut rp = refresh_probe();
+    rp.etag = Some("W/\"other\"".to_string());
+    assert_eq!(refresh_decision(&rt, &rp), RefreshDecision::RebindResume);
+}
+
+#[test]
+fn plan_capped_never_shreds_small_files() {
+    // G4: under one MIN_SEGMENT_SIZE the plan is a single
+    // segment however many connections ask; slices only
+    // appear once the file can feed them.
+    assert_eq!(plan_segments_capped(100_000, 8).len(), 1);
+    assert_eq!(plan_segments_capped(MIN_SEGMENT_SIZE, 8).len(), 1);
+    assert_eq!(plan_segments_capped(3_000_000, 8).len(), 2);
+    let big = plan_segments_capped(100_000_000, 8);
+    assert_eq!(big.len(), 8, "a large file still gets every connection");
+    // The capped plan is still a plan: gapless, complete.
+    let covered: u64 = big.iter().map(|s| s.len()).sum();
+    assert_eq!(covered, 100_000_000);
+    assert_eq!(plan_segments_capped(0, 8), vec![seg(0, 0, 0)]);
+}
+
+#[test]
+fn retry_after_parsing_and_ladder_floor() {
+    // G5: delay-seconds and HTTP-date forms (RFC 9110
+    // §10.2.3); garbage is no hint at all.
+    assert_eq!(parse_retry_after_ms("120", 0), Some(120_000));
+    assert_eq!(parse_retry_after_ms(" 5 ", 0), Some(5_000));
+    assert_eq!(parse_retry_after_ms("soon", 0), None);
+    assert_eq!(parse_retry_after_ms("", 0), None);
+    // Sun, 06 Nov 1994 08:49:37 GMT = 784111777 s epoch.
+    let date_ms = 784_111_777_000u64;
+    assert_eq!(
+        parse_retry_after_ms("Sun, 06 Nov 1994 08:49:37 GMT", date_ms - 60_000),
+        Some(60_000)
+    );
+    assert_eq!(
+        parse_retry_after_ms("Sun, 06 Nov 1994 08:49:37 GMT", date_ms + 1),
+        Some(0),
+        "a date in the past is a zero delay, not an error"
+    );
+    assert_eq!(
+        parse_retry_after_ms("Sun, 06 Xxx 1994 08:49:37 GMT", 0),
+        None
+    );
+    // The ladder floors at the server's delay, capped.
+    assert_eq!(
+        retry_policy_with_retry_after(FailureClass::RateLimited, 0, Some(120_000)),
+        RetryPolicy::Retry { after_ms: 120_000 }
+    );
+    assert_eq!(
+        retry_policy_with_retry_after(FailureClass::RateLimited, 0, Some(86_400_000)),
+        RetryPolicy::Retry { after_ms: 300_000 },
+        "a day-long Retry-After is capped, not obeyed"
+    );
+    assert_eq!(
+        retry_policy_with_retry_after(FailureClass::RateLimited, 0, None),
+        RetryPolicy::Retry {
+            after_ms: AUTO_RETRY_BACKOFF_MS[0]
+        },
+        "no header, the plain ladder"
+    );
+    assert_eq!(
+        retry_policy_with_retry_after(FailureClass::NotFound, 0, Some(120_000)),
+        RetryPolicy::FailNow,
+        "Retry-After never resurrects a FailNow class"
+    );
+}
+
+#[test]
+fn checksum_mismatch_classifies_as_changed() {
+    // G6: the finalize verification's failure message takes
+    // the Changed path — restart once from zero, then fail.
+    assert_eq!(
+        classify_failure(
+            "checksum mismatch — the downloaded file does not match its expected SHA-256"
+        ),
+        FailureClass::Changed
+    );
+    assert_eq!(
+        retry_policy(FailureClass::Changed, 0),
+        RetryPolicy::RestartOnce
+    );
+    assert_eq!(retry_policy(FailureClass::Changed, 1), RetryPolicy::FailNow);
+}
+
+#[test]
+fn straggler_verdict_is_relative_to_fair_share() {
+    // G7: 500 B/s against a 20 KB/s fair share (80 KB/s
+    // task over 4 unfinished segments) over a full window
+    // is a straggler; the same segment AT its fair share
+    // (a uniformly slow link) is not.
+    assert!(straggler_abort(20_000, 10_000, 80_000.0, 4));
+    assert!(!straggler_abort(20_000, 400_000, 80_000.0, 4));
+    // Too short a window, a dead task rate, or no segments
+    // can never convict.
+    assert!(!straggler_abort(5_000, 0, 80_000.0, 4));
+    assert!(!straggler_abort(20_000, 0, 0.0, 4));
+    assert!(!straggler_abort(20_000, 0, 80_000.0, 0));
+}
+
+#[test]
+fn steal_requires_time_to_finish_not_just_bytes() {
+    // G8: a fast victim with 300 KiB left (> the byte
+    // floor) but ~1.3 s to finish at its measured rate is
+    // NOT stolen from — the split would buy a handshake,
+    // not time.
+    let mib = 1024 * 1024u64;
+    let mut p = Planner::new(vec![seg(0, mib, 0), seg(mib, 2 * mib, 0)]);
+    assert_eq!(p.claim(), Some(Claim::Fresh(0)));
+    assert_eq!(p.claim(), Some(Claim::Fresh(mib)));
+    p.progress_at(0, 524_288, 0);
+    p.progress_at(0, mib - 300_000, 1_000);
+    assert_eq!(p.claim(), None, "fast victim: no steal under 3 s to finish");
+    // A crawling victim with the same shape IS stolen
+    // from: 500 B/s against ~4 MiB remaining is hours.
+    let mut p = Planner::new(vec![seg(0, 4 * mib, 0), seg(4 * mib, 8 * mib, 0)]);
+    assert_eq!(p.claim(), Some(Claim::Fresh(0)));
+    assert_eq!(p.claim(), Some(Claim::Fresh(4 * mib)));
+    p.progress_at(0, 1_000, 0);
+    p.progress_at(0, 2_000, 2_000);
+    match p.claim() {
+        Some(Claim::Steal { from: 0, .. }) => {}
+        other => panic!("crawling victim must be stolen from, got {other:?}"),
+    }
+    // And with no timed samples at all, the legacy
+    // byte-only rule still steals (existing behavior).
+    let mut p = Planner::new(vec![seg(0, 4 * mib, 0), seg(4 * mib, 8 * mib, 0)]);
+    assert_eq!(p.claim(), Some(Claim::Fresh(0)));
+    assert_eq!(p.claim(), Some(Claim::Fresh(4 * mib)));
+    p.progress(0, 2_000);
+    p.progress(4 * mib, 3_000_000);
+    match p.claim() {
+        Some(Claim::Steal { from: 0, .. }) => {}
+        other => panic!("unmeasured planner keeps the byte rule, got {other:?}"),
+    }
+}
+
+#[test]
+fn load_tasks_quarantines_corrupt_files() {
+    // 09 G7: a corrupt or oversized task file is renamed
+    // to `<name>.corrupt` — evidence kept, load path clear
+    // — instead of being silently skipped while its `.part`
+    // is orphaned.
+    let dir = tmp("quarantine");
+    fs::write(dir.join("1.json"), "{not json").expect("write corrupt");
+    fs::write(dir.join("3.json"), " ".repeat(1_048_577)).expect("write oversized");
+    let good = task(Some(10), plan_segments(10, 1));
+    save_task(&dir, &good).expect("save good");
+    let loaded = load_tasks(&dir);
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].id, 7);
+    assert!(
+        !dir.join("1.json").exists(),
+        "corrupt file left the load path"
+    );
+    assert!(
+        dir.join("1.json.corrupt").exists(),
+        "corrupt file quarantined"
+    );
+    assert!(
+        !dir.join("3.json").exists(),
+        "oversized file left the load path"
+    );
+    assert!(
+        dir.join("3.json.corrupt").exists(),
+        "oversized file quarantined"
+    );
+    let _ = fs::remove_dir_all(&dir);
 }

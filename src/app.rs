@@ -8,7 +8,7 @@
 //! bottom edge, underneath the chrome's transparent feather strip
 //! (core::layout) — the header visually melts into the page.
 //!
-//! - **Shell resilience (AUDIT V14-1..4):** v13 shipped a chrome that
+//! - **Shell resilience : ** v13 shipped a chrome that
 //!   could fail *silently* — its deny-all navigation handler also
 //!   cancelled the chrome document's own initial load, leaving a
 //!   black, empty WebView on screen with no error anywhere. v14's
@@ -19,7 +19,7 @@
 //!   escalates to a native dialog; the window stays hidden until the
 //!   shell and first tab exist. The chrome can fail loudly, never
 //!   silently.
-//! - **v16 transparency exception (AUDIT V16-2):** the *chrome*
+//! - **v16 transparency exception : ** the *chrome*
 //!   WebView's controller background is transparent — the one
 //!   deliberate exception to the v14 explicit-background rule, made
 //!   so the feather can blend the header into the page. It is safe
@@ -42,7 +42,7 @@
 //!   `pico_core::core::history::TabHistory` state machine, reconciled
 //!   from native page-load commits *and* the injected navigation
 //!   observer (SPA pushState/replaceState/popstate).
-//! - **Start-page actions (AUDIT V17-1):** every start-page gesture
+//! - **Start-page actions : ** every start-page gesture
 //!   (recent file, file picker, service card, social chip) is
 //!   decided by the single pure dispatch in `core::action` and
 //!   executed in `App::on_start_action`, which logs each decision.
@@ -52,7 +52,7 @@
 //!   v16 chain — anchor navigations to an unregistered scheme,
 //!   decided by string matching split across two handlers — died
 //!   silently on the user's machine; see AUDIT.md V17-1/V17-2.
-//! - **Media environment (AUDIT V18-1..3, V22-14):** the content
+//! - **Media environment : ** the content
 //!   user agent and browser arguments are pinned in `core::media`,
 //!   set on *every* builder (all WebViews share one user-data
 //!   folder, and environments over one folder must agree on
@@ -63,8 +63,8 @@
 //!   UA in the standard desktop **Chrome** form: the v18–v21
 //!   Edge-token form is one of the signals Google's sign-in uses
 //!   to refuse embedded contexts ("browser or app may not be
-//!   secure"); see AUDIT V22-14.
-//! - **Video & login (AUDIT v22 Phase 2):** anonymous YouTube
+//!   secure"); see
+//! - **Video & login : ** anonymous YouTube
 //!   playback is refused server-side on the user's egress — his
 //!   own pico.log shows googlevideo answering 403
 //!   `server-refusal` on main formats while other streams serve
@@ -76,12 +76,12 @@
 //!   and logged, one pico.log line per decision); the profile is
 //!   the pinned persistent folder, witnessed at startup by the
 //!   `profile: persistent, cookies db present=<bool>` line.
-//! - **Root lifecycle (AUDIT M2):** a tab that opens a local folder
+//! - **Root lifecycle : ** a tab that opens a local folder
 //!   *holds* one reference on its server root; the root (and its
 //!   file watcher) is released when the last holding tab leaves or
 //!   closes. Tabs that merely navigate to a served URL borrow the
 //!   root for reload scoping without holding a reference.
-//! - **Per-tab failure (AUDIT M6):** a content WebView that fails to
+//! - **Per-tab failure : ** a content WebView that fails to
 //!   create marks only its own tab failed (the reason rides the
 //!   snapshot; Reload retries creation). Only chrome/WebView2-at-
 //!   boot failures are fatal.
@@ -90,7 +90,7 @@
 //!   user events.
 //! - Diagnostics go to `<data dir>\pico.log` (0.41.0: the data dir is
 //!   `%LOCALAPPDATA%\Pico` — nothing is written beside the exe); URLs are logged
-//!   through `redact_url` (AUDIT M5) — queries/fragments never land
+//!   through `redact_url` — queries/fragments never land
 //!   in the log.
 
 use std::borrow::Cow;
@@ -110,6 +110,12 @@ use wry::dpi::{PhysicalPosition, PhysicalSize};
 use wry::http::{Request, Response};
 use wry::{DragDropEvent, NewWindowResponse, PageLoadEvent, Rect, WebView, WebViewBuilder, RGBA};
 
+mod attach;
+mod dlevents;
+mod visglue;
+
+use self::attach::*;
+
 use pico_core::core::action::{
     dispatch as dispatch_action, kind_label, looks_like_action, ActionSource, Decision, Requester,
 };
@@ -125,10 +131,11 @@ use pico_core::core::fileopen::{resolve_open_target, OpenResolveError};
 use pico_core::core::history::TabHistory;
 use pico_core::core::icons::{self, IconCache};
 use pico_core::core::ipc::{
-    looks_like_lite_chosen, looks_like_shield_prune, looks_like_shield_pruned, parse_command,
-    parse_lite_chosen, parse_nav_note, parse_shield_prune, parse_shield_pruned, url_has_userinfo,
-    userinfo_adoption_allowed, userinfo_nav_allowed, Command, Dedupe, Envelope, NavNote, PruneItem,
-    SocialSite, NAV_OBSERVER_SCRIPT,
+    looks_like_lite_chosen, looks_like_lite_unchosen, looks_like_paint_ack,
+    looks_like_shield_prune, looks_like_shield_pruned, parse_command, parse_lite_chosen,
+    parse_lite_unchosen, parse_nav_note, parse_paint_ack, parse_shield_prune, parse_shield_pruned,
+    url_has_userinfo, userinfo_adoption_allowed, userinfo_nav_allowed, Command, Dedupe, Envelope,
+    NavNote, PruneItem, SocialSite, NAV_OBSERVER_SCRIPT,
 };
 use pico_core::core::layout;
 use pico_core::core::lite::LiteRuntime;
@@ -146,20 +153,27 @@ use pico_core::core::visibility::{self, PaintState, TabViewFact, VisStep};
 use crate::log;
 
 /// How long the chrome gets to deliver its `ready` handshake before
-/// the watchdog steps in (AUDIT V14-3). Generous against a cold
+/// the watchdog steps in. Generous against a cold
 /// WebView2 start on a slow disk; short enough that a dead shell is
 /// surfaced while the user is still looking at the window.
 const CHROME_WATCHDOG_DELAY: Duration = Duration::from_millis(2500);
 
+/// The nav-save coalescing window (revamp 03, R4): nav
+/// mutations mark the store dirty and the write lands
+/// at most once per second, flushed early at tab/app
+/// close. A crash inside the window loses at most this
+/// much history — the bounded batching cost.
+const NAV_SAVE_COALESCE_MS: u64 = 1000;
+
 /// Theme surface colors as RGBA, matching `--bg` in
 /// assets/style.css. Every content WebView and the window itself get
-/// one of these as an explicit background (AUDIT V14-2), so a surface
+/// one of these as an explicit background, so a surface
 /// that has not painted yet — or failed to — shows the theme color,
 /// never unpainted black. The chrome WebView is the single exception
 /// (v16): its controller background is transparent and the window's
 /// themed color is what shows through it.
 fn theme_bg_rgba(palette_id: &str, mode: &str) -> RGBA {
-    // AUDIT V27 (Workstream A): the surface of the ACTIVE
+    // the surface of the ACTIVE
     // palette + mode, read from the one derivation in
     // core::themes — the same value the pages' --surface
     // carries, so the feather melt and any unpainted pixel are
@@ -179,7 +193,7 @@ const CHROME_URL: &str = "pico://chrome";
 /// shows this form (badge, banner, snapshot).
 const DISPLAY_VERSION: &str = pico_core::core::DISPLAY_VERSION;
 
-/// AUDIT V29 (A5-M3): a persistent state-save failure (a full
+/// a persistent state-save failure (a full
 /// or read-only data dir) used to log one error line per save
 /// — and saves ride title-bearing NavNotes, so a long YouTube
 /// session could grow pico.log by thousands of identical
@@ -193,6 +207,98 @@ fn log_save_failure(e: &std::io::Error) {
         log::error(&format!(
             "state save failed: {e} (further failures this session are not logged)"
         ));
+    }
+}
+
+/// ROUND 3 ST-2/ST-4: the ONE merged+locked state save.
+/// Holds the state SaveLock (the nav store's discipline:
+/// `SaveLock::acquire_named` on the state file's directory,
+/// name `state.lock`) across the whole load → merge → write
+/// sequence, so two Pico processes cannot interleave a
+/// re-read with another's write and rewind each other.
+/// When the lock comes back unheld the save proceeds
+/// anyway, exactly as nav's does. Loads the current disk
+/// state, merges `ours` against it with `baseline` as the
+/// merge baseline, writes the merged value, and returns
+/// it (the caller adopts it as its new in-memory state /
+/// baseline, or — at startup, before any App exists —
+/// simply keeps it as its snapshot).
+fn save_state_snapshot_merged(
+    path: &Path,
+    baseline: &PersistState,
+    ours: &PersistState,
+) -> PersistState {
+    let dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+    let _lock = pico_core::core::download::SaveLock::acquire_named(&dir, "state.lock");
+    let merged = match pstore::load_from_checked(path) {
+        LoadOutcome::Loaded(disk) => pstore::merge_state_for_save(baseline, &disk, ours),
+        _ => ours.clone(),
+    };
+    if let Err(e) = pstore::save_to(path, &merged) {
+        log_save_failure(&e);
+    }
+    merged
+}
+
+/// ROUND 3 SH-2: the Shield acquire thread's wake slot.
+/// A generation counter under a Mutex + a Condvar:
+/// `toggle_shield` bumps the generation and notifies, so
+/// a thread parked in `wait_change` (waiting for the
+/// toggle to come ON, or sleeping out a retry backoff)
+/// wakes immediately and re-reads the toggle instead of
+/// sleeping blind. No state lives here beyond the
+/// generation — the toggle itself stays the Shield
+/// runtime's `on` atomic, read fresh after every wake.
+struct ShieldWake {
+    gen: Mutex<u64>,
+    cv: std::sync::Condvar,
+}
+
+impl ShieldWake {
+    fn new() -> Self {
+        ShieldWake {
+            gen: Mutex::new(0),
+            cv: std::sync::Condvar::new(),
+        }
+    }
+    // `generation`/`wait_change` are live in the publish
+    // tree's acquire thread; the dev tree installs its
+    // embedded lists synchronously and never parks on this
+    // Condvar, so there they are carried for the shared
+    // shape only.
+    #[allow(dead_code)]
+    fn generation(&self) -> u64 {
+        *self.gen.lock().unwrap_or_else(|p| p.into_inner())
+    }
+    fn signal(&self) {
+        {
+            let mut g = self.gen.lock().unwrap_or_else(|p| p.into_inner());
+            *g += 1;
+        }
+        self.cv.notify_all();
+    }
+    /// Park until the generation differs from `seen` or
+    /// `timeout` elapses (`None` = park indefinitely).
+    /// Returns the generation observed on waking.
+    #[allow(dead_code)]
+    fn wait_change(&self, seen: u64, timeout: Option<Duration>) -> u64 {
+        let guard = self.gen.lock().unwrap_or_else(|p| p.into_inner());
+        if *guard != seen {
+            return *guard;
+        }
+        match timeout {
+            None => {
+                let guard = self.cv.wait(guard).unwrap_or_else(|p| p.into_inner());
+                *guard
+            }
+            Some(d) => {
+                let (guard, _) = self
+                    .cv
+                    .wait_timeout(guard, d)
+                    .unwrap_or_else(|p| p.into_inner());
+                *guard
+            }
+        }
     }
 }
 
@@ -226,16 +332,13 @@ fn log_favicon_store_failure(verdict: icons::StoreVerdict) {
     }
 }
 
-/// Wall-clock milliseconds since the Unix epoch (0.41.0):
-/// the timestamp source for the bookmarks/history store.
-/// (`stats_now_ms` is a monotonic process clock — right
-/// for durations, wrong for persisted visit times.)
-fn wall_now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
+/// Wall-clock milliseconds since the Unix epoch: the
+/// timestamp source for the bookmarks/history store — the
+/// shared core helper under a local name, so every call
+/// site reads unchanged. (`stats_now_ms` is a monotonic
+/// process clock — right for durations, wrong for
+/// persisted visit times.)
+use pico_core::core::now_ms as wall_now_ms;
 
 // ---------------------------------------------------------------------------
 // Embedded pages (pico:// protocol)
@@ -246,7 +349,7 @@ fn wall_now_ms() -> u64 {
 struct SharedData {
     services: Vec<Service>,
     /// Listeners that were seen but did not qualify as dev servers
-    /// (AUDIT V14-5): rendered as one aggregate line, never as cards.
+    /// : rendered as one aggregate line, never as cards.
     other_listeners: usize,
     recents: Vec<String>,
     /// v24: the start page's Recents section starts collapsed.
@@ -288,6 +391,15 @@ struct SharedData {
     /// `downloads_init`. Carries NO theme —
     /// `render_history` bakes it in at serve time.
     history_init: String,
+    /// Whether `history_init` holds a built payload yet
+    /// (research 07 §5.5: the full history JSON is built
+    /// lazily — at startup it is an empty placeholder and
+    /// the first history serve / push builds the real one).
+    history_init_ready: bool,
+    /// The full history entries, mirrored as plain data
+    /// (a clone, no JSON) so `render_history` can build the
+    /// init payload on first serve without the app.
+    nav_history: Vec<navstore::HistoryEntry>,
     /// 0.41.2: the favicon cache's positive entries (host
     /// key → `data:` URI), mirrored for serve-time
     /// renders (`render_start` reads it the way it reads
@@ -297,7 +409,7 @@ struct SharedData {
 }
 type Shared = Arc<Mutex<SharedData>>;
 
-/// Page assembly lives in the core library (AUDIT V14-1) so the exact
+/// Page assembly lives in the core library so the exact
 /// bytes served here are covered by asset-integrity tests.
 fn render_chrome() -> String {
     assets::assemble_chrome_html()
@@ -377,6 +489,45 @@ fn history_entries_json(
     )
 }
 
+/// The History page's payload, version 2 (Lane D, F2):
+/// `{v:2, entries:[…], icons:{hostKey: dataUri, …}}`.
+/// Each entry carries `iconHost` (its icon host key, or
+/// null) instead of the icon's data URI inline — the old
+/// v1 shape duplicated the same URI into every entry for
+/// a host, so a full history payload carried the same
+/// favicon hundreds of times. The side map carries each
+/// host's URI exactly once; the page resolves
+/// `icons[entry.iconHost]` at render. Only hosts that
+/// actually have a cached icon appear in the map.
+fn history_payload_json(
+    entries: &[navstore::HistoryEntry],
+    icons: &std::collections::HashMap<String, String>,
+) -> serde_json::Value {
+    let mut side: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
+    let mut out: Vec<serde_json::Value> = Vec::with_capacity(entries.len());
+    for e in entries {
+        let key = icons::icon_host_key(&e.url);
+        if let Some(k) = &key {
+            if let Some(uri) = icons.get(k) {
+                side.entry(k.clone())
+                    .or_insert_with(|| serde_json::Value::String(uri.clone()));
+            }
+        }
+        out.push(serde_json::json!({
+            "url": e.url,
+            "title": e.title,
+            "lastVisited": e.last_visited,
+            "visits": e.visits,
+            "iconHost": key,
+        }));
+    }
+    serde_json::json!({
+        "v": 2,
+        "entries": out,
+        "icons": serde_json::Value::Object(side),
+    })
+}
+
 fn bookmarks_json(
     bookmarks: &[navstore::Bookmark],
     icons: &std::collections::HashMap<String, String>,
@@ -406,7 +557,18 @@ fn render_history(shared: &Shared) -> String {
     let data = shared
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let init_json = match serde_json::from_str::<serde_json::Value>(&data.history_init) {
+    // Deferred history payload (research 07 §5.5): until the
+    // first real build, serve from the plain-data mirror —
+    // this serve IS the history surface opening, so the
+    // build cost lands here, never at startup.
+    let stored_init;
+    let stored_ref = if data.history_init_ready {
+        &data.history_init
+    } else {
+        stored_init = history_payload_json(&data.nav_history, &data.icon_uris).to_string();
+        &stored_init
+    };
+    let init_json = match serde_json::from_str::<serde_json::Value>(stored_ref) {
         Ok(mut v) => {
             if let Some(obj) = v.as_object_mut() {
                 obj.insert(
@@ -418,9 +580,9 @@ fn render_history(shared: &Shared) -> String {
                     serde_json::Value::String(data.palette.clone()),
                 );
             }
-            serde_json::to_string(&v).unwrap_or_else(|_| data.history_init.clone())
+            serde_json::to_string(&v).unwrap_or_else(|_| stored_ref.clone())
         }
-        Err(_) => data.history_init.clone(),
+        Err(_) => stored_ref.clone(),
     };
     assets::assemble_history_html(&init_json)
 }
@@ -451,7 +613,7 @@ fn render_downloads(shared: &Shared) -> String {
 /// Handler for the `pico://` custom protocol, registered on every
 /// webview. Serves only four documents: the chrome, the start
 /// page, (0.33) the Downloads page and (0.41.0) the History page.
-/// (AUDIT L11: it intentionally does not distinguish webviews — the
+/// (it intentionally does not distinguish webviews — the
 /// documents carry no secrets, and content navigation to them is
 /// denied by the navigation handler.)
 fn pico_protocol_handler(
@@ -470,7 +632,13 @@ fn pico_protocol_handler(
         } else if route == navcmd::HISTORY_URL {
             (200, render_history(&shared))
         } else {
-            (404, "Pico: unknown internal page".to_string())
+            // Styled 404: a minimal themed document built like
+            // the other internal pages (shared CSS + one empty
+            // well), never bare text in the browser's defaults.
+            (404, format!(
+                "<!DOCTYPE html>\n<html lang=\"en\" data-theme=\"light\" data-palette=\"forest\">\n<head>\n<meta charset=\"utf-8\">\n<title>Not found</title>\n<style>\n{}\nbody {{ min-height: 100vh; }}\n.page {{ max-width: 880px; margin: 0 auto; padding: 32px 28px 44px; }}\n.empty {{ border-radius: var(--r-xl); padding: 24px; text-align: center; color: var(--faint); font-size: 13px; line-height: 1.55; box-shadow: var(--neu-inset); }}\n</style>\n</head>\n<body>\n<div class=\"page\"><div class=\"empty\">This internal page doesn't exist.</div></div>\n</body>\n</html>",
+                assets::shared_css_full()
+            ))
         };
         match Response::builder()
             .status(status)
@@ -484,7 +652,7 @@ fn pico_protocol_handler(
 }
 
 // (The `pico://` ⇄ `https://pico.` fold lives in
-// `pico_core::core::addr::normalize_pico_url` — AUDIT V15-2: it now
+// `pico_core::core::addr::normalize_pico_url` — it now
 // folds only Pico's own internal hosts, so real `pico.*` websites
 // stay browsable.)
 fn is_action_url(u: &str) -> bool {
@@ -525,8 +693,8 @@ fn truncate_chars(s: &str, max: usize) -> String {
 /// Failures are logged, never fatal: an older runtime may not know
 /// the newer profile interface.
 ///
-/// These are the ONLY two profile settings Pico touches (AUDIT
-/// V18-1 inventory, re-verified V22-12): nothing here — or anywhere
+/// These are the ONLY two profile settings Pico touches (the
+/// full inventory): nothing here — or anywhere
 /// in the tree — restricts or clears cookies, storage, or cache,
 /// which is what lets sign-ins persist across restarts.
 #[cfg(windows)]
@@ -574,763 +742,344 @@ fn harden_webview_profile(view: &WebView, label: &str) {
 #[cfg(not(windows))]
 fn harden_webview_profile(_view: &WebView, _label: &str) {}
 
-/// Register the outside-click panel dismissal on one content
-/// view (0.32.4, Fix A): when the view's controller gains
-/// focus, the user has clicked (or tabbed) INTO the page —
-/// every chrome panel closes. This is the one signal that
-/// can see that click: the panels live in the CHROME
-/// webview's DOM, a plain click into the page goes to the
-/// CONTENT webview (a separate HWND) and produces no
-/// navigation, so no chrome-DOM handler or navigation event
-/// ever observes it. The handler only forwards the fact as
-/// [`UserEvent::ContentFocus`]; the event arm is the funnel.
-/// Failures are logged, never fatal (the media probe's
-/// outcome style): an older runtime may lack the event, and
-/// the browser must not die for a panel law.
+/// Tell one view's controller that its parent window
+/// moved (revamp 01 G5/R5): wry forwards WM_MOVE to
+/// `NotifyParentWindowPositionChanged` only through a
+/// subclass it attaches to NON-child WebViews — Pico
+/// builds every view as a child, so no Pico controller
+/// ever received it, and WebView2 dialogs/accessibility
+/// tooling that position from the parent HWND acted on a
+/// stale position after a window drag. The shell's tao
+/// `Moved` arm calls this for the chrome and every tab
+/// view. Best-effort: a failed call is a stale dialog
+/// position, never a crash.
 #[cfg(windows)]
-fn attach_panel_focus_close(view: &WebView, tab: u64, proxy: EventLoopProxy<UserEvent>) {
-    use webview2_com::FocusChangedEventHandler;
+fn notify_parent_position_changed(view: &WebView) {
     use wry::WebViewExtWindows;
+    let controller = view.controller();
+    // SAFETY: the controller is the live view's own; the
+    // call is a documented notification with no arguments
+    // and no preconditions beyond a live controller.
+    let _ = unsafe { controller.NotifyParentWindowPositionChanged() };
+}
 
-    let outcome = (|| -> Result<(), String> {
-        let controller = view.controller();
-        let handler = FocusChangedEventHandler::create(Box::new(move |_controller, _args| {
-            let _ = proxy.send_event(UserEvent::ContentFocus { tab });
-            Ok(())
-        }));
-        let mut token: i64 = 0;
-        // SAFETY: the handler is a webview2-com callback
-        // object kept alive by the controller's event table
-        // once registered; the token cell is a plain local.
-        unsafe {
-            controller
-                .add_GotFocus(&handler, &mut token)
-                .map_err(|e| format!("GotFocus registration: {e}"))?;
-        }
-        Ok(())
-    })();
-    if let Err(why) = outcome {
-        log::info(&format!(
-            "panel focus close unavailable for tab {tab}: {why}"
-        ));
+#[cfg(not(windows))]
+fn notify_parent_position_changed(_view: &WebView) {}
+
+/// Polish F2 (UX): the controller Stop() for one view —
+/// WebView2's own load-stop, the same call the runtime's
+/// stop button would make. Best-effort like every view call.
+#[cfg(windows)]
+fn stop_view_load(view: &WebView) {
+    use wry::WebViewExtWindows;
+    let controller = view.controller();
+    // SAFETY: the controller is the live view's own; Stop is
+    // a documented no-arg call on its core.
+    let _ = unsafe { controller.CoreWebView2().and_then(|core| core.Stop()) };
+}
+
+#[cfg(not(windows))]
+fn stop_view_load(view: &WebView) {
+    let _ = view.evaluate_script("window.stop()");
+}
+
+/// Polish F1 (UX): was this page-initiated window request a
+/// modified click? Poll the Ctrl / middle-button state the
+/// same way the accelerator handler polls Ctrl — WebView2's
+/// NewWindowRequested carries no modifier payload.
+#[cfg(windows)]
+fn new_window_background_requested() -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MBUTTON};
+    // SAFETY: GetKeyState is a plain state read.
+    unsafe { GetKeyState(i32::from(VK_CONTROL)) < 0 || GetKeyState(i32::from(VK_MBUTTON)) < 0 }
+}
+
+#[cfg(not(windows))]
+fn new_window_background_requested() -> bool {
+    false
+}
+
+/// Set one view's WebView2 memory-usage target (revamp
+/// 01 G7/R6): Microsoft's inactive-view policy — Low for
+/// hidden content views, Normal restored before a view is
+/// shown again. Wry already wraps the
+/// `ICoreWebView2_19` setter. Best-effort by design (the
+/// level is a hint; scripts keep running at Low) and
+/// failures are swallowed: a view that stays at Normal
+/// costs memory, never correctness. TrySuspend is
+/// deliberately NOT used: Microsoft says to pick one
+/// system, and suspension pauses scripts — a direct
+/// threat to Pico's live-reload/dev-page use case
+/// (revamp decision, user-decision item).
+#[cfg(windows)]
+fn set_view_memory_level(view: &WebView, low: bool) {
+    use wry::{MemoryUsageLevel, WebViewExtWindows};
+    let level = if low {
+        MemoryUsageLevel::Low
+    } else {
+        MemoryUsageLevel::Normal
+    };
+    let _ = view.set_memory_usage_level(level);
+}
+
+#[cfg(not(windows))]
+fn set_view_memory_level(_view: &WebView, _low: bool) {}
+
+// ---------------------------------------------------------------------------
+// Revamp2 presentation layer: HWND-only hiding, the container
+// theme paint, and the raw controller visibility toggle.
+//
+// The research verdict (pico-revamp2/research/01, 02, 07):
+// wry's `set_visible` couples `ShowWindow` on the container
+// HWND with `controller.SetIsVisible` — and the second half
+// is the poison for tab switches. `SetIsVisible(false)`
+// stops the controller rendering and lets WebView2 purge
+// caches, so the next show can present nothing for a beat;
+// `ShowWindow` alone merely removes the HWND from DWM
+// composition while the controller's surface stays alive.
+// Tab visibility therefore runs on the HWND half only, and
+// the controller half is touched at exactly three moments:
+// set TRUE once at build (so a view composes its first
+// frame while its HWND is still hidden), set FALSE by the
+// delayed real hide for tabs that STAY hidden
+// (`core::visibility::REAL_HIDE_DELAY`), and toggled once
+// by the gate's #1077 re-assert. The helpers below are the
+// ONLY call sites of either half for content views.
+// ---------------------------------------------------------------------------
+
+/// The container erase-background colour (revamp2, research
+/// 07): the current theme surface as a Win32 COLORREF,
+/// process-wide because the theme is process-wide. Every
+/// WebView container HWND presents its own never-painted
+/// redirection surface in the interval between `ShowWindow`
+/// and the WebView compositor's first commit into it — that
+/// surface is what flashed pure black. The subclass proc
+/// below paints it with this colour instead, so the
+/// interval shows the theme surface. Set at startup from
+/// the persisted theme and on every theme change, alongside
+/// the existing window/controller re-tints.
+static CONTAINER_BG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Convert one theme surface colour (themes::surface_rgba)
+/// to a Win32 COLORREF (0x00BBGGRR).
+fn surface_colorref(palette_id: &str, mode: &str) -> u32 {
+    let (r, g, b, _a) = pico_core::core::themes::surface_rgba(palette_id, mode == "dark");
+    (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
+}
+
+/// Publish the current theme surface as the container
+/// erase-background colour (see [`CONTAINER_BG`]).
+fn set_container_bg(palette_id: &str, mode: &str) {
+    CONTAINER_BG.store(
+        surface_colorref(palette_id, mode),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+/// The container HWND of one view (revamp2): the handle
+/// wry passed to `CreateCoreWebView2Controller`, read back
+/// through the controller's `ParentWindow` — the seam
+/// `raise_chrome_above_content` already relies on (wry
+/// 0.53.5 exposes no HWND accessor). `None` when the read
+/// fails; every caller treats that as "cannot do the HWND
+/// half" and falls back to wry's coupled `set_visible`,
+/// which is always correct, merely flash-prone.
+#[cfg(windows)]
+fn container_hwnd(view: &WebView) -> Option<*mut core::ffi::c_void> {
+    use wry::WebViewExtWindows;
+    let controller = view.controller();
+    let mut hwnd: *mut core::ffi::c_void = std::ptr::null_mut();
+    // SAFETY: ParentWindow writes the controller's parent
+    // HWND (a plain handle, no ownership transfer) into
+    // the out-pointer; the pointee type in webview2-com's
+    // bindings is the `windows` crate's transparent HWND
+    // wrapper over the same raw handle, hence the cast
+    // (identical to raise_chrome_above_content's).
+    let ok = unsafe {
+        controller
+            .ParentWindow((&mut hwnd) as *mut *mut core::ffi::c_void as _)
+            .is_ok()
+    };
+    if ok && !hwnd.is_null() {
+        Some(hwnd)
+    } else {
+        None
     }
 }
 
 #[cfg(not(windows))]
-fn attach_panel_focus_close(_view: &WebView, _tab: u64, _proxy: EventLoopProxy<UserEvent>) {}
+fn container_hwnd(_view: &WebView) -> Option<*mut core::ffi::c_void> {
+    None
+}
 
-/// Register the page accelerators on one content view
-/// (0.35, WS5; chords 0.41.0): the controller's
-/// AcceleratorKeyPressed event is the one signal that sees
-/// a key chord while the PAGE holds focus — through 0.34
-/// Ctrl+J lived only in the chrome document's own key
-/// handler, so the chord did nothing from content focus.
-/// The handler matches exactly five chords (a KEY_DOWN
-/// with virtual key 0x4A — VK_J —, 0x48 — VK_H —, or 0x44
-/// — VK_D — while Ctrl is held and Shift/Alt are not; or
-/// 0x21 — VK_PRIOR, PageUp — or 0x22 — VK_NEXT, PageDown —
-/// while Ctrl AND Shift are held and Alt is not),
-/// marks each handled so the page never sees it, and
-/// forwards the matching event ([`UserEvent::DownloadsPageShortcut`],
-/// [`UserEvent::HistoryPageShortcut`],
-/// [`UserEvent::BookmarkShortcut`],
-/// [`UserEvent::MoveTabShortcut`]); key-up and system-key
-/// kinds are ignored, and every other key passes through
-/// untouched. The PageUp/PageDown pair is free: no
-/// existing binding in the tree names either key (the
-/// chrome's Ctrl+Shift+Tab cycle is a different chord,
-/// and plain/Ctrl PageUp stay the page's own scrolling).
-/// Registered ONLY on content views
-/// (build_content_view) — the chrome keeps its own
-/// handler, so no chord can double-fire. Failures are
-/// logged, never fatal (the focus-close attach's outcome
-/// style): an older runtime may lack the event, and the
-/// browser must not die for a shortcut.
+/// Show or hide one view's container HWND — the HWND half
+/// of visibility, and the ONLY half tab switches use
+/// (revamp2, research 02 fix #1: Tauri's post-#9393
+/// position, Clypy's shipped design). The controller is
+/// never told, so its surface stays alive and a re-show
+/// re-presents an existing frame in the same DWM
+/// composite that hides the old container. Falls back to
+/// wry's coupled `set_visible` when the container handle
+/// cannot be read (correct, merely flash-prone).
 #[cfg(windows)]
-fn attach_downloads_shortcut(view: &WebView, proxy: EventLoopProxy<UserEvent>) {
-    use webview2_com::AcceleratorKeyPressedEventHandler;
-    use webview2_com::Microsoft::Web::WebView2::Win32::{
-        COREWEBVIEW2_KEY_EVENT_KIND, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
-    };
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT,
-    };
-    use wry::WebViewExtWindows;
+fn hwnd_set_visible(view: &WebView, show: bool) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE, SW_SHOW};
+    match container_hwnd(view) {
+        Some(hwnd) => {
+            // SAFETY: the handle is the live view's own
+            // container HWND; ShowWindow on it is the
+            // documented show/hide for a child window and
+            // transfers no ownership.
+            let _ = unsafe { ShowWindow(hwnd, if show { SW_SHOW } else { SW_HIDE }) };
+        }
+        None => {
+            let _ = view.set_visible(show);
+        }
+    }
+}
 
-    let outcome = (|| -> Result<(), String> {
-        let controller = view.controller();
-        let handler =
-            AcceleratorKeyPressedEventHandler::create(Box::new(move |_controller, args| {
-                let Some(args) = args else {
-                    return Ok(());
-                };
-                // SAFETY: the event args are valid for the
-                // duration of this synchronous callback; every
-                // call below is a documented getter/setter on
-                // them, and a failed read simply leaves the key
-                // untouched — the page keeps every chord this
-                // handler does not positively identify as
-                // Ctrl+J.
-                unsafe {
-                    let _ = (|| -> Result<(), String> {
-                        let mut kind = COREWEBVIEW2_KEY_EVENT_KIND(0);
-                        args.KeyEventKind(&mut kind)
-                            .map_err(|e| format!("KeyEventKind(): {e}"))?;
-                        if kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN {
-                            return Ok(()); // key-up / system-key: not ours
-                        }
-                        let mut vk: u32 = 0;
-                        args.VirtualKey(&mut vk)
-                            .map_err(|e| format!("VirtualKey(): {e}"))?;
-                        let event = match vk {
-                            0x4A => UserEvent::DownloadsPageShortcut,       // VK_J
-                            0x48 => UserEvent::HistoryPageShortcut,         // VK_H
-                            0x44 => UserEvent::BookmarkShortcut,            // VK_D
-                            0x21 => UserEvent::MoveTabShortcut { dir: -1 }, // VK_PRIOR (PageUp)
-                            0x22 => UserEvent::MoveTabShortcut { dir: 1 },  // VK_NEXT (PageDown)
-                            _ => return Ok(()), // not one of the five chords
-                        };
-                        // Ctrl held reads as a negative i16 (the
-                        // high bit is the "down" bit).
-                        if GetKeyState(i32::from(VK_CONTROL)) >= 0 {
-                            return Ok(());
-                        }
-                        // AUDIT 0.40.1: the chord is exact
-                        // — with Shift or Alt also down it is
-                        // a different chord (a page or
-                        // DevTools shortcut) and stays the page's.
-                        // 0.41.0: the tab-move pair INVERTS the
-                        // Shift half of that rule — its chord IS
-                        // Ctrl+Shift+PageUp/PageDown — while Alt
-                        // still vetoes every chord.
-                        let shift_down = GetKeyState(i32::from(VK_SHIFT)) < 0;
-                        if GetKeyState(i32::from(VK_MENU)) < 0 {
-                            return Ok(());
-                        }
-                        if matches!(vk, 0x21 | 0x22) {
-                            if !shift_down {
-                                return Ok(()); // plain Ctrl+PageUp stays the page's
-                            }
-                        } else if shift_down {
-                            return Ok(());
-                        }
-                        args.SetHandled(true)
-                            .map_err(|e| format!("SetHandled(): {e}"))?;
-                        let _ = proxy.send_event(event);
-                        Ok(())
-                    })();
+#[cfg(not(windows))]
+fn hwnd_set_visible(view: &WebView, show: bool) {
+    let _ = view.set_visible(show);
+}
+
+/// Set one view's controller visibility directly — the
+/// controller half, used ONLY at build (TRUE, so the view
+/// composes while HWND-hidden), by the delayed real hide
+/// (FALSE, for tabs that stay hidden), and by the gate's
+/// one-shot #1077 re-assert toggle. Never on the switch
+/// path. Best-effort: a failed call leaves the controller
+/// as it was, which is a memory/throttle cost, never a
+/// correctness one.
+#[cfg(windows)]
+fn controller_set_visible(view: &WebView, visible: bool) {
+    use wry::WebViewExtWindows;
+    let controller = view.controller();
+    // SAFETY: the controller is the live view's own; the
+    // call is the documented visibility setter.
+    let _ = unsafe { controller.SetIsVisible(visible) };
+}
+
+#[cfg(not(windows))]
+fn controller_set_visible(_view: &WebView, _visible: bool) {}
+
+/// The container subclass proc (revamp2, research 07's
+/// decisive probe, productionised): paints the container
+/// HWND's erase background with the CURRENT theme surface
+/// colour ([`CONTAINER_BG`], read per erase so a theme
+/// change needs no per-HWND update pass), and chains
+/// everything else to wry's own proc via DefSubclassProc.
+/// Installed once per container at build
+/// ([`install_container_paint`]); removed by the system
+/// when the HWND is destroyed.
+#[cfg(windows)]
+unsafe extern "system" fn container_subclass_proc(
+    hwnd: *mut core::ffi::c_void,
+    msg: u32,
+    wparam: usize,
+    lparam: isize,
+    _subclass_id: usize,
+    _ref_data: usize,
+) -> isize {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::Graphics::Gdi::{CreateSolidBrush, DeleteObject, FillRect, HDC};
+    use windows_sys::Win32::UI::Shell::DefSubclassProc;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, WM_ERASEBKGND};
+    if msg == WM_ERASEBKGND {
+        let color = CONTAINER_BG.load(std::sync::atomic::Ordering::Relaxed);
+        // SAFETY: wparam is the erase DC the system handed
+        // this proc; the client rect is this HWND's own;
+        // the brush is created, used and deleted inside
+        // the call.
+        unsafe {
+            let mut rc = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if GetClientRect(hwnd, &mut rc) != 0 {
+                let brush = CreateSolidBrush(color);
+                if !brush.is_null() {
+                    FillRect(wparam as HDC, &rc, brush);
+                    let _ = DeleteObject(brush);
                 }
-                Ok(())
-            }));
-        let mut token: i64 = 0;
-        // SAFETY: the handler is a webview2-com callback
-        // object kept alive by the controller's event table
-        // once registered; the token cell is a plain local.
-        unsafe {
-            controller
-                .add_AcceleratorKeyPressed(&handler, &mut token)
-                .map_err(|e| format!("AcceleratorKeyPressed registration: {e}"))?;
-        }
-        Ok(())
-    })();
-    if let Err(why) = outcome {
-        log::info(&format!("page shortcuts unavailable: {why}"));
-    }
-}
-
-#[cfg(not(windows))]
-fn attach_downloads_shortcut(_view: &WebView, _proxy: EventLoopProxy<UserEvent>) {}
-
-/// Register the raw NavigationCompleted observer on one
-/// content view (0.41.1, Front B F1; verdict form
-/// 0.41.2; id pairing AUDIT 0.41.3, Front A F2): wry's
-/// page-load Finished event discards the completion
-/// args, so this is the only place a navigation's
-/// verdict survives. The handler reads the verdict from
-/// THIS navigation's own args — IsSuccess plus
-/// HttpStatusCode via
-/// `ICoreWebView2NavigationCompletedEventArgs2` (0 when
-/// no response was received, and 0 when the Args2 cast
-/// is unavailable: successes still record on IsSuccess
-/// alone) — plus the navigation's own `NavigationId`
-/// from the base args (0 when that read fails), and
-/// forwards all of it as
-/// [`UserEvent::NavigationSettled`]; the event arm pairs
-/// the verdict with its pending history candidate BY
-/// THAT ID (`core::navstore::PendingVisit`), never by
-/// whatever URL a live Source read would name at
-/// dispatch time. (0.41.1 also read the core's LIVE
-/// Source here and keyed a per-tab failed-source mark by
-/// it; Source names whatever page is current at dispatch
-/// time, so an aborted navigation's verdict landed on
-/// the NEXT page's URL and refused its record — the
-/// 0.41.2 history witness. The 0.41.2 form still read
-/// its candidate URL from the Finished event, whose URL
-/// wry likewise derives from live Source, so the
-/// supersede interleave could pair a verdict with the
-/// next navigation's URL; id pairing is the 0.41.3 fix.
-/// See BUILD_NOTES.)
-/// Registration failure is logged, never fatal (the
-/// shortcut attach's outcome style): without it, no
-/// verdicts arrive and pending visits flush as records
-/// at the next navigation/tab close — the 0.41.0
-/// record-everything behavior, never silence.
-#[cfg(windows)]
-fn attach_nav_settled(view: &WebView, tab: u64, proxy: EventLoopProxy<UserEvent>) {
-    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2NavigationCompletedEventArgs2;
-    use webview2_com::NavigationCompletedEventHandler;
-    use windows_core::Interface;
-    use wry::WebViewExtWindows;
-
-    // AUDIT 0.41.3 (A-F6): an Args2 cast / HttpStatusCode
-    // read failure silently defaulting the status to 0
-    // would make every HTTP error page look like a
-    // transport failure — log it ONCE per session (the
-    // favicon-runtime warning's AtomicBool pattern).
-    static ARGS2_STATUS_WARNED: std::sync::atomic::AtomicBool =
-        std::sync::atomic::AtomicBool::new(false);
-
-    let outcome = (|| -> Result<(), String> {
-        let controller = view.controller();
-        // SAFETY: the controller outlives this call; the
-        // core it returns is the view's own WebView2.
-        let core =
-            unsafe { controller.CoreWebView2() }.map_err(|e| format!("CoreWebView2(): {e}"))?;
-        let handler = NavigationCompletedEventHandler::create(Box::new(move |_sender, args| {
-            let Some(args) = args else {
-                return Ok(());
-            };
-            // SAFETY: the args are valid for this
-            // synchronous callback; the getters are
-            // documented, and a failed read simply
-            // forwards nothing — the pending visit then
-            // flushes as a record later (see the doc
-            // above), never a silent loss.
-            unsafe {
-                let _ = (|| -> Result<(), String> {
-                    let mut success = windows_core::BOOL::default();
-                    args.IsSuccess(&mut success)
-                        .map_err(|e| format!("IsSuccess(): {e}"))?;
-                    // AUDIT 0.41.3 (A-F2): the verdict's
-                    // identity — the base args expose the
-                    // navigation's own id; 0 when the read
-                    // fails (a 0 verdict matches no
-                    // candidate and decides nothing).
-                    let mut nav_id: u64 = 0;
-                    let _ = args.NavigationId(&mut nav_id);
-                    let http_status = match args
-                        .cast::<ICoreWebView2NavigationCompletedEventArgs2>()
-                    {
-                        Ok(args2) => {
-                            let mut status: i32 = 0;
-                            match args2.HttpStatusCode(&mut status) {
-                                Ok(()) => status,
-                                Err(_) => {
-                                    // AUDIT 0.41.3 (A-F6).
-                                    if !ARGS2_STATUS_WARNED
-                                        .swap(true, std::sync::atomic::Ordering::Relaxed)
-                                    {
-                                        log::info(
-                                            "nav-settled: HttpStatusCode read failed; \
-                                             http status defaults to 0 \
-                                             (logged once per session)",
-                                        );
-                                    }
-                                    0
-                                }
-                            }
-                        }
-                        Err(_) => {
-                            // AUDIT 0.41.3 (A-F6).
-                            if !ARGS2_STATUS_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed)
-                            {
-                                log::info(
-                                    "nav-settled: cast to \
-                                     ICoreWebView2NavigationCompletedEventArgs2 failed; \
-                                     http status defaults to 0 \
-                                     (logged once per session)",
-                                );
-                            }
-                            0
-                        }
-                    };
-                    let _ = proxy.send_event(UserEvent::NavigationSettled {
-                        tab,
-                        nav_id,
-                        success: success.as_bool(),
-                        http_status,
-                    });
-                    Ok(())
-                })();
             }
-            Ok(())
-        }));
-        let mut token: i64 = 0;
-        // SAFETY: the handler is a webview2-com callback
-        // object kept alive by the core's event table
-        // once registered; the token cell is a plain local.
-        unsafe {
-            core.add_NavigationCompleted(&handler, &mut token)
-                .map_err(|e| format!("NavigationCompleted registration: {e}"))?;
         }
-        Ok(())
-    })();
-    if let Err(why) = outcome {
-        log::info(&format!("nav-settled observer unavailable: {why}"));
+        return 1; // background erased — by us, in theme colour
     }
+    // SAFETY: chaining to the previous proc is the
+    // documented subclass contract.
+    unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
 }
 
-#[cfg(not(windows))]
-fn attach_nav_settled(_view: &WebView, _tab: u64, _proxy: EventLoopProxy<UserEvent>) {}
-
-/// Register the raw ContentLoading observer on one
-/// content view (AUDIT 0.41.3, Front A F2): the candidate
-/// half of the id-paired history recording whose verdict
-/// half is `attach_nav_settled`. ContentLoading fires
-/// when a navigation has committed and its document is
-/// about to load — at THAT dispatch the core's `Source`
-/// is the loading document's final URL, so the handler
-/// reads it synchronously inside the callback (wry's
-/// `url_from_webview` pattern: `Source` + `take_pwstr`),
-/// before any later navigation can advance it, and pairs
-/// it with the navigation's own `NavigationId` from the
-/// event args (0 when that read fails). The pair rides
-/// [`UserEvent::NavCandidate`] to the event loop, which
-/// queues it in the tab's `PendingVisit` BY ID. Empty and
-/// `about:blank` Sources name no page and are skipped
-/// here. Attached at the same place and with the same
-/// lifetime as `attach_nav_settled` (in
-/// `build_content_view`, which the retry path also runs),
-/// synchronously after the view is built and before the
-/// event loop pumps — the same argument every `attach_*`
-/// handler relies on for a fresh tab's initial navigation:
-/// registration lands before any event for that view can
-/// be dispatched to the loop.
-/// Registration failure is logged, never fatal (the
-/// nav-settled attach's outcome style): without it, no
-/// candidates arrive and no visits record from verdicts;
-/// pending candidates still flush as records at tab/app
-/// close.
+/// Install the theme erase paint on one view's container
+/// HWND (revamp2). Called once per view at build (content
+/// views and the chrome alike — the chrome's container has
+/// the same pre-commit exposure during watchdog
+/// recreation, research 07 S4). A failed install leaves
+/// the container as wry made it (the flash returns for
+/// that view; correctness is untouched), so the result is
+/// logged once per view, never fatal.
 #[cfg(windows)]
-fn attach_nav_candidate(view: &WebView, tab: u64, proxy: EventLoopProxy<UserEvent>) {
-    use webview2_com::ContentLoadingEventHandler;
-    use wry::WebViewExtWindows;
-
-    let outcome = (|| -> Result<(), String> {
-        let controller = view.controller();
-        // SAFETY: the controller outlives this call; the
-        // core it returns is the view's own WebView2.
-        let core =
-            unsafe { controller.CoreWebView2() }.map_err(|e| format!("CoreWebView2(): {e}"))?;
-        let handler = ContentLoadingEventHandler::create(Box::new(move |sender, args| {
-            let Some(sender) = sender else {
-                return Ok(());
-            };
-            let Some(args) = args else {
-                return Ok(());
-            };
-            // SAFETY: the sender and args are valid for
-            // this synchronous callback; the Source getter
-            // follows wry's `url_from_webview` pattern
-            // (`take_pwstr` takes ownership of the
-            // CoTaskMem string), read HERE, inside the
-            // dispatch, while Source still names THIS
-            // loading document. A failed read forwards
-            // nothing — no candidate, no record from this
-            // navigation's verdict.
-            unsafe {
-                let _ = (|| -> Result<(), String> {
-                    let mut nav_id: u64 = 0;
-                    let _ = args.NavigationId(&mut nav_id);
-                    let mut ptr = windows_core::PWSTR::null();
-                    let url = if sender.Source(&mut ptr).is_ok() && !ptr.is_null() {
-                        webview2_com::take_pwstr(ptr)
-                    } else {
-                        String::new()
-                    };
-                    if url.is_empty() || url == "about:blank" {
-                        return Ok(());
-                    }
-                    let _ = proxy.send_event(UserEvent::NavCandidate { tab, nav_id, url });
-                    Ok(())
-                })();
-            }
-            Ok(())
-        }));
-        let mut token: i64 = 0;
-        // SAFETY: the handler is a webview2-com callback
-        // object kept alive by the core's event table
-        // once registered; the token cell is a plain local.
-        unsafe {
-            core.add_ContentLoading(&handler, &mut token)
-                .map_err(|e| format!("ContentLoading registration: {e}"))?;
-        }
-        Ok(())
-    })();
-    if let Err(why) = outcome {
-        log::info(&format!("nav-candidate observer unavailable: {why}"));
-    }
-}
-
-#[cfg(not(windows))]
-fn attach_nav_candidate(_view: &WebView, _tab: u64, _proxy: EventLoopProxy<UserEvent>) {}
-
-/// Register the favicon pipeline on one content view
-/// (0.41.2): a `FaviconChanged` registration on the
-/// view's `ICoreWebView2_15`. When the page's icon
-/// changes, the handler reads the core's current Source,
-/// derives the icon host key in core (`core::icons` —
-/// a non-recordable/internal source ends the pipeline
-/// silently), and asks the SAME core for the icon bytes
-/// with `GetFavicon` in PNG form: the browser fetched
-/// the page's declared icon from the page's own origin,
-/// so no extra fetch and no third-party service exists
-/// anywhere in this path. The completed handler drains
-/// the returned `IStream` in bounded chunks (an icon
-/// over the core cap is dropped here, before it can
-/// ferry across) and forwards the bytes as
-/// [`UserEvent::FaviconReceived`]; the event loop owns
-/// the cache write and the payload re-pushes.
-/// AUDIT 0.41.3: the completion re-derives the host key
-/// from the webview's CURRENT Source and drops the icon
-/// when it no longer matches the key captured at
-/// FaviconChanged time (A-F5 — the fetch is async and
-/// the page may have navigated), and an `IStream::Read`
-/// error fails the fetch whole instead of forwarding
-/// partial bytes (A-F9).
-///
-/// Degradation: the `ICoreWebView2_15` cast is the one
-/// hard requirement — an older WebView2 runtime does
-/// not have the interface. That failure is logged ONCE
-/// per session and the browser simply keeps the letter
-/// tiles it has always had; every other failure is
-/// logged per attach and is likewise never fatal (the
-/// nav-settled attach's outcome style).
-#[cfg(windows)]
-fn attach_favicon(view: &WebView, tab: u64, proxy: EventLoopProxy<UserEvent>) {
-    use webview2_com::Microsoft::Web::WebView2::Win32::{
-        ICoreWebView2_15, COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG,
+fn install_container_paint(view: &WebView) {
+    use windows_sys::Win32::UI::Shell::SetWindowSubclass;
+    let Some(hwnd) = container_hwnd(view) else {
+        log::error("container paint: no container HWND; erase paint not installed");
+        return;
     };
-    use webview2_com::{FaviconChangedEventHandler, GetFaviconCompletedHandler};
-    use windows_core::Interface;
-    use wry::WebViewExtWindows;
-
-    static FAVICON_UNAVAILABLE_WARNED: std::sync::atomic::AtomicBool =
-        std::sync::atomic::AtomicBool::new(false);
-
-    let core = match view.webview().cast::<ICoreWebView2_15>() {
-        Ok(core) => core,
-        Err(e) => {
-            if !FAVICON_UNAVAILABLE_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                log::info(&format!(
-                    "favicon unavailable (cast to ICoreWebView2_15: {e}); \
-                     letter tiles remain (logged once per session)"
-                ));
-            }
-            return;
-        }
+    // SAFETY: the handle is the live view's own container;
+    // the proc chains everything it does not handle, and
+    // the subclass id is unique to this install.
+    let ok = unsafe {
+        SetWindowSubclass(
+            hwnd,
+            Some(container_subclass_proc),
+            0x5049_434F, // "PICO"
+            0,
+        )
     };
-    let outcome = (|| -> Result<(), String> {
-        let handler = FaviconChangedEventHandler::create(Box::new(move |sender, _args| {
-            let Some(sender) = sender else {
-                return Ok(());
-            };
-            // SAFETY: sender is valid for the duration of
-            // this synchronous callback; the Source getter
-            // follows the established PWSTR pattern
-            // (`take_pwstr` takes ownership of the
-            // CoTaskMem string), and a failed read simply
-            // forwards nothing — the tab keeps its letter
-            // tile until the next change.
-            unsafe {
-                let _ = (|| -> Result<(), String> {
-                    let mut ptr = windows_core::PWSTR::null();
-                    let source = if sender.Source(&mut ptr).is_ok() {
-                        webview2_com::take_pwstr(ptr)
-                    } else {
-                        String::new()
-                    };
-                    // The key derivation is core's gate:
-                    // credentialed, internal and non-web
-                    // sources have no key and end here.
-                    let Some(host_key) = icons::icon_host_key(&source) else {
-                        return Ok(());
-                    };
-                    let core15 = sender
-                        .cast::<ICoreWebView2_15>()
-                        .map_err(|e| format!("cast sender to ICoreWebView2_15: {e}"))?;
-                    let completed_proxy = proxy.clone();
-                    // AUDIT 0.41.3 (A-F5): the completion
-                    // runs asynchronously, after the page
-                    // may have navigated — it re-reads the
-                    // webview's CURRENT Source from this
-                    // clone of the sender and re-derives
-                    // the host key before storing anything.
-                    let completed_sender = sender.clone();
-                    let completed =
-                        GetFaviconCompletedHandler::create(Box::new(move |error_code, stream| {
-                            if error_code.is_ok() {
-                                if let Some(stream) = stream {
-                                    // SAFETY: the stream is
-                                    // valid for this
-                                    // synchronous completion;
-                                    // reads are bounded
-                                    // chunk-by-chunk and the
-                                    // running total is capped
-                                    // at the core icon cap —
-                                    // an oversize icon is
-                                    // dropped whole, never
-                                    // forwarded truncated.
-                                    // The sender clone is
-                                    // likewise valid for this
-                                    // synchronous completion;
-                                    // its Source read follows
-                                    // the same PWSTR pattern
-                                    // as the capture-time read.
-                                    let bytes = {
-                                        let mut out: Vec<u8> = Vec::new();
-                                        let mut buf = [0u8; 8192];
-                                        loop {
-                                            let mut read: u32 = 0;
-                                            let hr = stream.Read(
-                                                buf.as_mut_ptr() as *mut core::ffi::c_void,
-                                                buf.len() as u32,
-                                                Some(&mut read),
-                                            );
-                                            if hr.is_err() {
-                                                // AUDIT 0.41.3
-                                                // (A-F9): a read
-                                                // error is a
-                                                // FAILED fetch —
-                                                // forward nothing,
-                                                // never the
-                                                // partial bytes,
-                                                // mirroring the
-                                                // oversize arm.
-                                                out.clear();
-                                                break;
-                                            }
-                                            if read == 0 {
-                                                break;
-                                            }
-                                            out.extend_from_slice(&buf[..read as usize]);
-                                            if out.len() > icons::MAX_ICON_BYTES {
-                                                out.clear();
-                                                break;
-                                            }
-                                        }
-                                        out
-                                    };
-                                    if !bytes.is_empty() {
-                                        // AUDIT 0.41.3 (A-F5):
-                                        // the bytes were
-                                        // fetched for the host
-                                        // key captured at
-                                        // FaviconChanged time;
-                                        // if the webview's
-                                        // CURRENT source now
-                                        // derives a different
-                                        // key (or none), the
-                                        // icon belongs to a
-                                        // page the tab has
-                                        // left — drop it, do
-                                        // not store it under
-                                        // either key.
-                                        let current_key = {
-                                            let mut ptr = windows_core::PWSTR::null();
-                                            let current_source =
-                                                if completed_sender.Source(&mut ptr).is_ok()
-                                                    && !ptr.is_null()
-                                                {
-                                                    webview2_com::take_pwstr(ptr)
-                                                } else {
-                                                    String::new()
-                                                };
-                                            icons::icon_host_key(&current_source)
-                                        };
-                                        if current_key.as_deref() != Some(host_key.as_str()) {
-                                            log::info(&format!(
-                                                "favicon dropped for tab {tab}: host key \
-                                                 changed between FaviconChanged and \
-                                                 GetFavicon completion (captured {host_key})"
-                                            ));
-                                            return Ok(());
-                                        }
-                                        let _ = completed_proxy.send_event(
-                                            UserEvent::FaviconReceived {
-                                                tab,
-                                                host_key: host_key.clone(),
-                                                bytes,
-                                            },
-                                        );
-                                    }
-                                }
-                            }
-                            Ok(())
-                        }));
-                    core15
-                        .GetFavicon(COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG, &completed)
-                        .map_err(|e| format!("GetFavicon: {e}"))?;
-                    Ok(())
-                })();
-            }
-            Ok(())
-        }));
-        let mut token: i64 = 0;
-        // SAFETY: the handler is a webview2-com callback
-        // object kept alive by the core's event table
-        // once registered; the token cell is a plain local.
-        unsafe {
-            core.add_FaviconChanged(&handler, &mut token)
-                .map_err(|e| format!("FaviconChanged registration: {e}"))?;
-        }
-        Ok(())
-    })();
-    if let Err(why) = outcome {
-        log::info(&format!(
-            "favicon observer unavailable for tab {tab}: {why}"
-        ));
+    if ok == 0 {
+        log::error("container paint: SetWindowSubclass failed; erase paint not installed");
     }
 }
 
 #[cfg(not(windows))]
-fn attach_favicon(_view: &WebView, _tab: u64, _proxy: EventLoopProxy<UserEvent>) {}
+fn install_container_paint(_view: &WebView) {}
 
-/// Register Pico's own context menu on one content view
-/// (0.34.1): WebView2's `ContextMenuRequested` is intercepted
-/// and the stock menu is ALWAYS suppressed (`SetHandled`
-/// first, unconditionally — even a failed fact read must
-/// never fall back to the unthemed stock menu with its
-/// "Save as" / "Print" verbs). The handler only reads the
-/// target facts (kind, page/link/source URLs, selection,
-/// editable, clipboard-text presence) and forwards them as
-/// [`UserEvent::ContextMenu`]; the event loop owns the menu
-/// (core::ctxmenu decides the items, the chrome draws them,
-/// picks return as `ctx_pick` commands). Failures are
-/// logged, never fatal (the focus-close attach's outcome
-/// style): an older runtime may lack the event, and the
-/// browser must not die for a menu.
+/// Set the process AppUserModelID (revamp 02 G3/R2):
+/// Pico's new-window route is a new PROCESS, so several
+/// Pico processes are the normal case — exactly the
+/// "cooperative or chained processes" shape Microsoft's
+/// AppUserModelID doc says must share one explicit ID, or
+/// taskbar grouping falls back to path heuristics (the
+/// worst case for a portable exe users carry between
+/// folders). Called at the very top of `run()`, before
+/// any UI exists, per the doc's startup rule. The outcome
+/// is returned as text and logged by the caller once the
+/// log is open (the dpi outcome's pattern).
 #[cfg(windows)]
-fn attach_context_menu(view: &WebView, tab: u64, proxy: EventLoopProxy<UserEvent>) {
-    use pico_core::core::ctxmenu::{CtxKind, CtxTarget};
-    use webview2_com::ContextMenuRequestedEventHandler;
-    use webview2_com::Microsoft::Web::WebView2::Win32::{
-        ICoreWebView2_11, COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND,
-    };
-    use windows_core::Interface;
-    use wry::WebViewExtWindows;
-
-    let outcome = (|| -> Result<(), String> {
-        // The ContextMenuRequested event hangs off
-        // ICoreWebView2_11 (not the base interface) in the
-        // WebView2 API.
-        let core = view
-            .webview()
-            .cast::<ICoreWebView2_11>()
-            .map_err(|e| format!("cast to ICoreWebView2_11: {e}"))?;
-        let handler = ContextMenuRequestedEventHandler::create(Box::new(move |_sender, args| {
-            let Some(args) = args else {
-                return Ok(());
-            };
-            // SAFETY: the event args and the target object they
-            // hand out are valid for the duration of this
-            // synchronous callback; every PWSTR getter follows
-            // the established pattern (`take_pwstr` takes
-            // ownership of the CoTaskMem string), and a failed
-            // read degrades to an empty/absent fact rather than
-            // an error — the stock menu stays handled no matter
-            // what happens after it.
-            unsafe {
-                // FIRST, unconditionally: the stock menu must
-                // never render, even if every read below fails.
-                let _ = args.SetHandled(true);
-                let _ = (|| -> Result<(), String> {
-                    let target = args
-                        .ContextMenuTarget()
-                        .map_err(|e| format!("ContextMenuTarget(): {e}"))?;
-                    let mut kind_raw = COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND(0);
-                    target
-                        .Kind(&mut kind_raw)
-                        .map_err(|e| format!("Kind(): {e}"))?;
-                    // One PWSTR getter, the established pattern
-                    // (see fetch_download_cookies): a failed/null
-                    // read is an empty string, never fatal.
-                    macro_rules! target_str {
-                        ($getter:ident) => {{
-                            let mut ptr = windows_core::PWSTR::null();
-                            match target.$getter(&mut ptr) {
-                                Ok(()) if !ptr.is_null() => webview2_com::take_pwstr(ptr),
-                                _ => String::new(),
-                            }
-                        }};
-                    }
-                    // One BOOL getter, same discipline: a failed
-                    // read is false.
-                    macro_rules! target_bool {
-                        ($getter:ident) => {{
-                            let mut v = windows_core::BOOL::default();
-                            match target.$getter(&mut v) {
-                                Ok(()) => v.as_bool(),
-                                Err(_) => false,
-                            }
-                        }};
-                    }
-                    let has_link = target_bool!(HasLinkUri);
-                    let has_source = target_bool!(HasSourceUri);
-                    let mut pt = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
-                    // The Location out-pointer is typed in the
-                    // `windows` crate's POINT; the windows-sys
-                    // POINT above is the same repr(C) {x, y} pair,
-                    // so the cast only reinterprets that layout.
-                    args.Location((&mut pt as *mut windows_sys::Win32::Foundation::POINT).cast())
-                        .map_err(|e| format!("Location(): {e}"))?;
-                    let facts = CtxTarget {
-                        kind: CtxKind::from_webview2(kind_raw.0),
-                        page_url: target_str!(PageUri),
-                        link_url: if has_link {
-                            Some(target_str!(LinkUri))
-                        } else {
-                            None
-                        },
-                        source_url: if has_source {
-                            Some(target_str!(SourceUri))
-                        } else {
-                            None
-                        },
-                        has_selection: target_bool!(HasSelection),
-                        is_editable: target_bool!(IsEditable),
-                        has_clipboard_text:
-                            windows_sys::Win32::System::DataExchange::IsClipboardFormatAvailable(
-                                13, // CF_UNICODETEXT
-                            ) != 0,
-                    };
-                    let _ = proxy.send_event(UserEvent::ContextMenu {
-                        tab,
-                        target: facts,
-                        location: (pt.x, pt.y),
-                    });
-                    Ok(())
-                })();
-            }
-            Ok(())
-        }));
-        let mut token: i64 = 0;
-        // SAFETY: the handler is a webview2-com callback object
-        // kept alive by the core's event table once registered;
-        // the token cell is a plain local.
-        unsafe {
-            core.add_ContextMenuRequested(&handler, &mut token)
-                .map_err(|e| format!("ContextMenuRequested registration: {e}"))?;
-        }
-        Ok(())
-    })();
-    if let Err(why) = outcome {
-        log::info(&format!("context menu unavailable for tab {tab}: {why}"));
+fn set_app_user_model_id() -> String {
+    use windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
+    let id: Vec<u16> = "iK4w4.Pico"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: the id buffer is NUL-terminated and outlives
+    // the call; the function is a documented process-wide
+    // setter with no other preconditions.
+    let hr = unsafe { SetCurrentProcessExplicitAppUserModelID(id.as_ptr()) };
+    if hr >= 0 {
+        "set (iK4w4.Pico)".to_string()
+    } else {
+        format!("FAILED (hr=0x{hr:08X}) — taskbar grouping falls back to heuristics")
     }
 }
 
 #[cfg(not(windows))]
-fn attach_context_menu(_view: &WebView, _tab: u64, _proxy: EventLoopProxy<UserEvent>) {}
+fn set_app_user_model_id() -> String {
+    "not applicable (non-Windows)".to_string()
+}
 
 /// Set the system clipboard's Unicode text (0.34.1): the
 /// context menu's Copy Link / Copy Image Address verbs. The
@@ -1592,7 +1341,7 @@ fn fetch_download_cookies(
                             let path = cookie_str!(Path);
                             let mut secure = windows_core::BOOL::default();
                             let _ = cookie.IsSecure(&mut secure);
-                            // AUDIT 0.32.1 (P2-4): the expiry
+                            // the expiry
                             // rides along (OLE DATE → unix ms in
                             // core) so an already-deleted cookie
                             // (Expires in the past is how servers
@@ -1670,7 +1419,7 @@ fn fetch_download_cookies(
 /// A body that is not a JSON object passes through
 /// unchanged — the strict parser denies it there.
 fn normalize_dl_body(raw: &str) -> String {
-    // AUDIT 0.41.1 (Front E F3): the Value round-trip
+    // the Value round-trip
     // below collapses duplicate keys last-wins, which
     // would launder a body the strict parsers' own
     // duplicate rejection never saw (an action could be
@@ -1699,7 +1448,7 @@ fn normalize_dl_body(raw: &str) -> String {
 /// exactly as for `Command` envelopes (see
 /// `App::on_chrome_dl_body`).
 fn dl_envelope_id(raw: &str) -> Option<(String, u64)> {
-    // AUDIT 0.41.1 (Front E F2): the envelope identity
+    // the envelope identity
     // now goes through core's strict check — protocol
     // version and boot bounds included. Through 0.41.0
     // this read `boot`/`req` with no validation, so the
@@ -1787,8 +1536,8 @@ fn open_file_in_explorer(_file: &Path) {}
 /// The installed WebView2 runtime version (e.g. "141.0.3485.0"),
 /// queried from the OS before any environment exists — wry wraps
 /// `GetAvailableCoreWebView2BrowserVersionString`. Logged at
-/// startup and used to compose the content user agent (AUDIT
-/// V18-1/V18-3): codec and EME questions are runtime questions,
+/// startup and used to compose the content user agent:
+/// codec and EME questions are runtime questions,
 /// and pico.log must be able to answer "which runtime was this?"
 #[cfg(windows)]
 fn webview_runtime_version() -> Option<String> {
@@ -1810,166 +1559,21 @@ fn stats_now_ms() -> u64 {
     EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
-/// Register the response observer on one content WebView: one
-/// `WebResourceResponseReceived` handler carrying two pure
-/// observation duties.
-///
-/// 1. The media probe (AUDIT V18-3): for media-stream requests
-///    only (`core::media::probe_target`: googlevideo.com
-///    hosts, or a `/videoplayback` path anywhere), log the
-///    host + HTTP status + classification. Never the URL
-///    (signed media URLs carry access tokens in the query),
-///    and at most `MEDIA_PROBE_LOG_LIMIT_PER_TAB` lines per
-///    tab per session.
-/// 2. The savings ledger (0.30): for PUBLIC responses only,
-///    feed `core::stats` one sample — the `Content-Length`
-///    header value (raw; the core parser decides what is
-///    usable) and the `Content-Type`, keyed by the request
-///    object's identity token so the core can correlate the
-///    response with the dispatch time the request handler
-///    noted. The token is the request interface's raw pointer
-///    — WebView2 hands the SAME request object to both
-///    events; when correlation misses (the object differs, or
-///    the entry expired), the core still calibrates bytes by
-///    Content-Type and simply records no duration.
-///
-/// The handler is pure observation of responses the engine
-/// has already received — it runs after the fact and cannot
-/// delay, alter, or block any request. Pico's own neutered
-/// responses cannot poison the ledger: they are delivered
-/// for requests the handler never noted (blocked requests are
-/// not noted), and they carry no `Content-Length` header at
-/// all. Failures to register are logged, never fatal (an
-/// older runtime may lack the event; the browser must not die
-/// for a statistic).
-#[cfg(windows)]
-fn attach_media_probe(
-    view: &WebView,
-    tab: u64,
-    budget: Arc<Mutex<MediaProbeBudget>>,
-    stats: Arc<pico_core::core::stats::StatsBook>,
-) {
-    use pico_core::core::media::{classify_media_status, probe_target};
-    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_2;
-    use webview2_com::WebResourceResponseReceivedEventHandler;
-    use windows_core::Interface;
-    use wry::WebViewExtWindows;
-
-    let outcome = (|| -> Result<(), String> {
-        // The response-received event hangs off ICoreWebView2_2
-        // (not the base interface) in the WebView2 API.
-        let core = view
-            .webview()
-            .cast::<ICoreWebView2_2>()
-            .map_err(|e| format!("cast to ICoreWebView2_2: {e}"))?;
-        let handler =
-            WebResourceResponseReceivedEventHandler::create(Box::new(move |_webview, args| {
-                let Some(args) = args else {
-                    return Ok(());
-                };
-                // SAFETY: the event args and the request/response
-                // views they hand out are valid for the duration of
-                // this synchronous callback; every call below is a
-                // documented getter on those objects, and the PWSTR
-                // returned by `Uri` is CoTaskMem-allocated (freed by
-                // `webview2_com::take_pwstr`).
-                unsafe {
-                    let request = args.Request()?;
-                    // The request object's identity token for
-                    // the ledger's duration correlation (0.30):
-                    // the raw interface pointer, whose pointee
-                    // the event args keep alive for this call.
-                    let req_token = windows_core::Interface::as_raw(&request) as usize as u64;
-                    let mut uri_ptr = windows_core::PWSTR::null();
-                    request.Uri(&mut uri_ptr)?;
-                    let uri = webview2_com::take_pwstr(uri_ptr);
-                    if let Some(target) = probe_target(&uri) {
-                        let response = args.Response()?;
-                        let mut code: i32 = 0;
-                        response.StatusCode(&mut code)?;
-                        let allowed = budget
-                            .lock()
-                            .map(|mut b| b.should_log(tab))
-                            .unwrap_or(false);
-                        if allowed {
-                            crate::log::info(&format!(
-                                "media probe: tab={tab} host={} status={code} class={}",
-                                target.host,
-                                classify_media_status(Some(code)).label()
-                            ));
-                        }
-                    }
-                    // The ledger sample (0.30). Public responses
-                    // only — the same origin law the pipeline
-                    // enforces for blocks (core::stats).
-                    if pico_core::core::stats::is_samplable(
-                        pico_core::core::filterpipe::classify_origin(&uri),
-                    ) {
-                        if let Ok(response) = args.Response() {
-                            let read_header = |name: &str| -> Option<String> {
-                                let headers = response.Headers().ok()?;
-                                let wide: Vec<u16> =
-                                    name.encode_utf16().chain(std::iter::once(0)).collect();
-                                let mut ptr = windows_core::PWSTR::null();
-                                headers
-                                    .GetHeader(windows_core::PCWSTR(wide.as_ptr()), &mut ptr)
-                                    .ok()?;
-                                if ptr.is_null() {
-                                    return None;
-                                }
-                                Some(webview2_com::take_pwstr(ptr))
-                            };
-                            let content_length = pico_core::core::stats::parse_content_length(
-                                read_header("Content-Length").as_deref(),
-                            );
-                            let content_type = read_header("Content-Type");
-                            stats.note_response(
-                                req_token,
-                                content_length,
-                                content_type.as_deref(),
-                                stats_now_ms(),
-                            );
-                        }
-                    }
-                }
-                Ok(())
-            }));
-        let mut token: i64 = 0;
-        unsafe {
-            core.add_WebResourceResponseReceived(&handler, &mut token)
-                .map_err(|e| format!("add_WebResourceResponseReceived: {e}"))?;
-        }
-        Ok(())
-    })();
-    if let Err(why) = outcome {
-        log::info(&format!("media probe unavailable for tab {tab}: {why}"));
-    }
-}
-
-#[cfg(not(windows))]
-fn attach_media_probe(
-    _view: &WebView,
-    _tab: u64,
-    _budget: Arc<Mutex<MediaProbeBudget>>,
-    _stats: Arc<pico_core::core::stats::StatsBook>,
-) {
-}
-
 /// Byte ceiling for the Shield's injected cosmetic payload
 /// (generic selectors + the highest-volume host-specific sets);
 /// the compile thread builds the script against this budget.
-/// Measured on the shipped lists (AUDIT V21): the generic set
+/// Measured on the shipped lists : the generic set
 /// alone serializes to ~237 KB, so the generic-first policy
 /// needs the ceiling here to also carry the top host sets.
 /// v23: raised from 280,000 — with the flag-host JSON honestly
-/// counted (AUDIT V23-3), the full 358-host payload measures
+/// counted, the full 358-host payload measures
 /// ~288 KB, and the ceiling governs a governor's approximation,
 /// not a hard cap.
-/// (AUDIT V26: the value lives in core::shield since v26 —
+/// (the value lives in core::shield since v26 —
 /// one definition for app, example and tests.)
 const COSMETIC_SCRIPT_BUDGET: usize = pico_core::core::shield::COSMETIC_SCRIPT_BUDGET;
 
-/// Byte ceiling for the scriptlet payload (AUDIT V23): the full
+/// Byte ceiling for the scriptlet payload : the full
 /// compiled set on the shipped lists — 2,913 entries on 2,197
 /// hosts — serializes to ~187 KB, so this ceiling ships every
 /// host with headroom; if the lists grow, the builder's
@@ -1977,7 +1581,7 @@ const COSMETIC_SCRIPT_BUDGET: usize = pico_core::core::shield::COSMETIC_SCRIPT_B
 /// decides what fits.
 const SCRIPTLET_SCRIPT_BUDGET: usize = pico_core::core::shield::SCRIPTLET_SCRIPT_BUDGET;
 
-/// Build the neutered response for a blocked request (AUDIT V21).
+/// Build the neutered response for a blocked request.
 /// Empty bodies go through the typed API with a null stream.
 /// The one non-empty body (the 1×1 GIF) needs an `IStream` the
 /// typed signature names from the `windows` crate — not a direct
@@ -2095,7 +1699,8 @@ fn split_https_url(url: &str) -> Option<(String, u16, String)> {
 /// third-party HTTP code enters the tree. The transport is
 /// deliberately narrow: it exists only for the four canonical
 /// list URLs in `core::lists`, sends no cookies and no custom
-/// headers (the session's plain `Pico/0.41.2` User-Agent only),
+/// headers (the session's plain `Pico/<version>` User-Agent
+/// only, derived from the display version constant),
 /// follows at most 5 redirects MANUALLY (automatic following
 /// is switched off, so the https→https-only policy is enforced
 /// here, hop by hop), and enforces the caller's size cap
@@ -2125,7 +1730,7 @@ fn winhttp_get(url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
             split_https_url(&current).ok_or_else(|| format!("not an https URL: {current}"))?;
         let host_w = wide(&host);
         let path_w = wide(&path);
-        let ua_w = wide("Pico/0.41.2");
+        let ua_w = wide(&format!("Pico/{DISPLAY_VERSION}"));
         // SAFETY: every handle below is created by WinHTTP and
         // immediately owned by a WinHttpHandle (closed on drop);
         // all string pointers reference the NUL-terminated wide
@@ -2143,14 +1748,19 @@ fn winhttp_get(url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
             if session.0.is_null() {
                 return Err(last_err("WinHttpOpen failed"));
             }
-            WinHttpSetTimeouts(session.0, 10_000, 10_000, 15_000, 15_000);
+            if WinHttpSetTimeouts(session.0, 10_000, 10_000, 15_000, 15_000) == 0 {
+                return Err(last_err("WinHttpSetTimeouts failed"));
+            }
             let decomp: u32 = WINHTTP_DECOMPRESSION_FLAG_GZIP | WINHTTP_DECOMPRESSION_FLAG_DEFLATE;
-            WinHttpSetOption(
+            if WinHttpSetOption(
                 session.0,
                 WINHTTP_OPTION_DECOMPRESSION,
                 &decomp as *const u32 as *const std::ffi::c_void,
                 4,
-            );
+            ) == 0
+            {
+                return Err(last_err("WinHttpSetOption(decompression) failed"));
+            }
             let connect = WinHttpHandle(WinHttpConnect(session.0, host_w.as_ptr(), port, 0));
             if connect.0.is_null() {
                 return Err(last_err("WinHttpConnect failed"));
@@ -2171,12 +1781,15 @@ fn winhttp_get(url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
             // Redirects are followed manually (see the doc
             // comment): switch WinHTTP's own following off.
             let never: u32 = 0; // WINHTTP_OPTION_REDIRECT_POLICY_NEVER
-            WinHttpSetOption(
+            if WinHttpSetOption(
                 request.0,
                 WINHTTP_OPTION_REDIRECT_POLICY,
                 &never as *const u32 as *const std::ffi::c_void,
                 4,
-            );
+            ) == 0
+            {
+                return Err(last_err("WinHttpSetOption(redirect policy) failed"));
+            }
             if WinHttpSendRequest(request.0, std::ptr::null(), 0, std::ptr::null(), 0, 0, 0) == 0 {
                 return Err(last_err("WinHttpSendRequest failed"));
             }
@@ -2333,7 +1946,7 @@ fn enumerate_lan_candidates() -> Vec<pico_core::core::teleport::LanCandidate> {
         if first != ERROR_BUFFER_OVERFLOW || size == 0 {
             return out;
         }
-        // AUDIT 0.31 (A4-F5): the adapter set can GROW between
+        // the adapter set can GROW between
         // the sizing call and the fill call (a VPN connects, a
         // dock wakes), making the fill itself return
         // ERROR_BUFFER_OVERFLOW with a fresh required size in
@@ -2375,14 +1988,14 @@ fn enumerate_lan_candidates() -> Vec<pico_core::core::teleport::LanCandidate> {
         let mut adapter = head;
         while !adapter.is_null() {
             let up = (*adapter).OperStatus == 1; // IfOperStatusUp
-                                                 // AUDIT 0.31 (A4-F2): the adapter kind rides along
+                                                 // the adapter kind rides along
                                                  // — the chooser must not let a tunnel outrank a
                                                  // physical adapter.
             let kind = pico_core::core::teleport::lan_kind_for_if_type((*adapter).IfType);
             let mut unicast = (*adapter).FirstUnicastAddress;
             while !unicast.is_null() {
                 let next_unicast = (*unicast).Next;
-                // AUDIT 0.31 (A4-F2): DAD-duplicate addresses
+                // DAD-duplicate addresses
                 // are excluded HERE, at enumeration (the
                 // chooser filters again for other sources).
                 let dad_duplicate = (*unicast).DadState == IP_DAD_STATE_DUPLICATE;
@@ -2414,325 +2027,8 @@ fn enumerate_lan_candidates() -> Vec<pico_core::core::teleport::LanCandidate> {
     Vec::new()
 }
 
-/// Register the Shield's network layer on one content WebView
-/// (AUDIT V21): a `WebResourceRequested` handler for all resource
-/// contexts on all URLs. The handler is a thin fail-open shell
-/// around the ONE decision in `core::filterpipe::decide` (pure
-/// core; AUDIT V26 D6 — through v25 it composed
-/// `ShieldRuntime::should_block` and a Lite consult by hand;
-/// that seam was deleted in v28, AUDIT A2-M2):
-/// every fallible step is checked, and ANY failure — COM,
-/// parsing, a missing engine — leaves the request completely
-/// untouched (safety law 3). Blocked requests get the
-/// type-appropriate neutered response, synchronously; no
-/// deferral is taken.
-///
-/// v22 (AUDIT V22-9): the block is recorded — counters, the
-/// ShieldBlocked shell event, the sampled log line — only AFTER
-/// the neutered response has actually been set on the request.
-/// v21 recorded first, so a COM failure while building or
-/// setting the response left the counters claiming a block that
-/// fail-open had not delivered.
-#[cfg(windows)]
-fn attach_shield(
-    view: &WebView,
-    tab: u64,
-    runtime: Arc<ShieldRuntime>,
-    lite: Arc<LiteRuntime>,
-    stats: Arc<pico_core::core::stats::StatsBook>,
-    proxy: EventLoopProxy<UserEvent>,
-) {
-    use pico_core::core::shield::{
-        host_of, resource_type_from_context, urls_equivalent, ResourceType,
-    };
-    use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL;
-    use webview2_com::WebResourceRequestedEventHandler;
-    use wry::WebViewExtWindows;
-
-    let outcome = (|| -> Result<(), String> {
-        let core = view.webview();
-        let env = view.environment();
-        // SAFETY: registration calls on the view's live core and
-        // environment; the filter is a static wide string; the
-        // token cell is a plain local.
-        unsafe {
-            core.AddWebResourceRequestedFilter(
-                windows_core::w!("*"),
-                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
-            )
-            .map_err(|e| format!("AddWebResourceRequestedFilter: {e}"))?;
-        }
-        // AUDIT V26 (D7): the navigation-state handlers ride
-        // the same registration as the resource handler (this
-        // function is the per-view wiring point for everything
-        // WebView2 tells us about a content view).
-        let src_proxy = proxy.clone();
-        let hist_proxy = proxy.clone();
-        let handler = WebResourceRequestedEventHandler::create(Box::new(move |_wv, args| {
-            let Some(args) = args else {
-                return Ok(());
-            };
-            // SAFETY: the args and their request view are valid
-            // for this synchronous callback; every getter follows
-            // the media probe's established pattern, and every
-            // error path returns Ok without touching the request
-            // (fail open). The response we build is a fresh COM
-            // object owned by the event args once set.
-            unsafe {
-                let _ = (|| -> Result<(), String> {
-                    let request = args.Request().map_err(|e| e.to_string())?;
-                    // The request object's identity token for
-                    // the savings ledger's duration correlation
-                    // (0.30): the raw interface pointer. The
-                    // response observer receives the same object
-                    // for this request and completes the entry.
-                    let req_token = windows_core::Interface::as_raw(&request) as usize as u64;
-                    let mut uri_ptr = windows_core::PWSTR::null();
-                    request.Uri(&mut uri_ptr).map_err(|e| e.to_string())?;
-                    let uri = webview2_com::take_pwstr(uri_ptr);
-                    // The HTTP method, for `$method=` rules
-                    // (AUDIT V23). A failed read is not fatal:
-                    // None means "unknown", and method-scoped
-                    // rules fail open on unknown.
-                    let method = {
-                        let mut method_ptr = windows_core::PWSTR::null();
-                        match request.Method(&mut method_ptr) {
-                            Ok(()) => Some(webview2_com::take_pwstr(method_ptr)),
-                            Err(_) => None,
-                        }
-                    };
-                    let mut ctx =
-                        webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_WEB_RESOURCE_CONTEXT(0);
-                    args.ResourceContext(&mut ctx).map_err(|e| e.to_string())?;
-                    // AUDIT V28 (A2-L13): the page state is read
-                    // ONCE, here, and shared by the main-frame
-                    // determination and the pipeline facts —
-                    // through v27 the comment below claimed one
-                    // read while the code read it twice, and the
-                    // two facts could straddle a commit.
-                    let (committed, pending) = runtime.page_state(tab);
-                    // Main-frame determination: a DOCUMENT-context
-                    // request whose URL is the tab's recorded
-                    // main-frame target (NavigationStarting) or
-                    // its committed URL. Anything else document-
-                    // shaped is an iframe (Subdocument). The bias
-                    // is deliberate: ties protect the document
-                    // (safety law 1).
-                    let main_frame = if resource_type_from_context(ctx.0) == ResourceType::Document
-                    {
-                        urls_equivalent(&uri, &pending) || urls_equivalent(&uri, &committed)
-                    } else {
-                        false
-                    };
-                    // AUDIT V26 (D6): ONE decision for both
-                    // filters — the unified pipeline in
-                    // core::filterpipe. Both toggle flags are
-                    // snapshotted ONCE, so the verdict always
-                    // describes one real instant of the toggles
-                    // (the toggle-race pin). The verdict carries
-                    // its attribution: exactly one counter moves.
-                    enum Hit {
-                        Shield(ResourceType),
-                        Lite(ResourceType),
-                    }
-                    let page_url = if committed.is_empty() {
-                        pending
-                    } else {
-                        committed
-                    };
-                    let rtype = pico_core::core::shield::effective_rtype(ctx.0, main_frame);
-                    // AUDIT V29: Lite v2's two facts — the
-                    // page's watch shape (from its live URL) and
-                    // the tab's chosen-video designation (set by
-                    // the validated lite_chosen report).
-                    let page_watch_shaped = pico_core::core::lite::is_watch_shaped_url(&page_url);
-                    let tab_chosen = lite.is_chosen(tab);
-                    let facts = pico_core::core::filterpipe::RequestFacts {
-                        url: uri.clone(),
-                        page_url,
-                        rtype,
-                        method,
-                        page_watch_shaped,
-                        tab_chosen,
-                    };
-                    let filter_state = pico_core::core::filterpipe::FilterState {
-                        shield_on: runtime.on.load(std::sync::atomic::Ordering::Relaxed),
-                        lite_on: lite.on.load(std::sync::atomic::Ordering::Relaxed),
-                    };
-                    let engine = runtime.engine_snapshot();
-                    let hit = match pico_core::core::filterpipe::decide(
-                        &facts,
-                        filter_state,
-                        engine.as_deref(),
-                    ) {
-                        pico_core::core::filterpipe::Verdict::Allow => {
-                            // 0.30: an allowed PUBLIC request
-                            // (public page, public target — the
-                            // ledger's sampling law) starts a
-                            // timing entry the response observer
-                            // completes. Blocked requests are
-                            // never noted: they have no response
-                            // to time, and Pico's neutered
-                            // response must never be mistaken for
-                            // a real sample.
-                            if pico_core::core::stats::is_samplable(
-                                pico_core::core::filterpipe::classify_origin(&facts.url),
-                            ) && pico_core::core::stats::is_samplable(
-                                pico_core::core::filterpipe::classify_origin(&facts.page_url),
-                            ) {
-                                // AUDIT 0.31 (A2-F9): HEAD
-                                // responses carry no body —
-                                // the book must not learn
-                                // durations/bytes from them.
-                                // The book's method-aware entry
-                                // point takes the method itself
-                                // (stats::note_request_with_method).
-                                stats.note_request_with_method(
-                                    req_token,
-                                    facts.rtype,
-                                    stats_now_ms(),
-                                    facts.method.as_deref(),
-                                );
-                            }
-                            return Ok(());
-                        }
-                        pico_core::core::filterpipe::Verdict::ShieldBlock(r) => Hit::Shield(r),
-                        pico_core::core::filterpipe::Verdict::LiteBlock(r) => Hit::Lite(r),
-                    };
-                    let rtype = match hit {
-                        Hit::Shield(r) => r,
-                        Hit::Lite(r) => r,
-                    };
-                    // AUDIT V22-9: build and set the neutered
-                    // response FIRST; only a delivered neuter may
-                    // move the counters, the event, and the log.
-                    let response = match make_neutered_response(&env, rtype) {
-                        Ok(r) => r,
-                        Err(why) => {
-                            crate::log::error(&format!(
-                                "shield: neuter failed for tab {tab} (request left untouched): {why}"
-                            ));
-                            return Ok(());
-                        }
-                    };
-                    if let Err(e) = args.SetResponse(&response) {
-                        crate::log::error(&format!(
-                            "shield: SetResponse failed for tab {tab} (request left untouched): {e}"
-                        ));
-                        return Ok(());
-                    }
-                    match hit {
-                        Hit::Shield(_) => {
-                            let (_, _, log_it) = runtime.record_block(tab);
-                            // 0.30: the savings book records
-                            // the same delivered block, credited
-                            // from the ledger (core::stats).
-                            stats.record_block(
-                                pico_core::core::stats::Engine::Shield,
-                                rtype,
-                                facts.method.as_deref(),
-                            );
-                            let _ = proxy.send_event(UserEvent::ShieldBlocked);
-                            if log_it {
-                                if let Some(host) = host_of(&uri) {
-                                    crate::log::info(&format!(
-                                        "shield block: tab={tab} host={host} type={}",
-                                        rtype.label()
-                                    ));
-                                }
-                            }
-                        }
-                        Hit::Lite(_) => {
-                            let (_, log_it) = lite.record_block();
-                            stats.record_block(
-                                pico_core::core::stats::Engine::Lite,
-                                rtype,
-                                facts.method.as_deref(),
-                            );
-                            let _ = proxy.send_event(UserEvent::LiteBlocked);
-                            if log_it {
-                                if let Some(host) = host_of(&uri) {
-                                    crate::log::info(&format!(
-                                        "lite block: tab={tab} host={host} type={}",
-                                        rtype.label()
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                    Ok(())
-                })();
-            }
-            Ok(())
-        }));
-        // AUDIT V26 (D7): SourceChanged — the platform's live
-        // URL signal, never wired before v26. The handler reads
-        // the sender's current Source and forwards it; the
-        // event loop feeds it to the tab's URL reducer.
-        let source_handler =
-            webview2_com::SourceChangedEventHandler::create(Box::new(move |sender, _args| {
-                let Some(sender) = sender else {
-                    return Ok(());
-                };
-                // SAFETY: the sender is the live core for this
-                // synchronous callback; Source writes a PWSTR
-                // whose ownership take_pwstr assumes, the same
-                // pattern as the resource handler's Uri read.
-                unsafe {
-                    let mut ptr = windows_core::PWSTR::null();
-                    if sender.Source(&mut ptr).is_ok() {
-                        let url = webview2_com::take_pwstr(ptr);
-                        if !url.is_empty() {
-                            let _ = src_proxy.send_event(UserEvent::SourceChanged {
-                                tab,
-                                url: pico_core::core::addr::normalize_pico_url(&url),
-                            });
-                        }
-                    }
-                }
-                Ok(())
-            }));
-        // HistoryChanged: no payload is read (Pico's own
-        // history machine is the nav-button authority, AUDIT
-        // V26 D7); the event only triggers a snapshot re-push.
-        let history_handler =
-            webview2_com::HistoryChangedEventHandler::create(Box::new(move |_sender, _args| {
-                let _ = hist_proxy.send_event(UserEvent::HistoryChanged { tab });
-                Ok(())
-            }));
-        let mut token: i64 = 0;
-        let mut token_src: i64 = 0;
-        let mut token_hist: i64 = 0;
-        // SAFETY: the handlers are webview2-com callback objects
-        // kept alive by the core's event table once registered.
-        unsafe {
-            core.add_WebResourceRequested(&handler, &mut token)
-                .map_err(|e| format!("add_WebResourceRequested: {e}"))?;
-            core.add_SourceChanged(&source_handler, &mut token_src)
-                .map_err(|e| format!("add_SourceChanged: {e}"))?;
-            core.add_HistoryChanged(&history_handler, &mut token_hist)
-                .map_err(|e| format!("add_HistoryChanged: {e}"))?;
-        }
-        Ok(())
-    })();
-    if let Err(why) = outcome {
-        log::info(&format!("shield unavailable for tab {tab}: {why}"));
-    }
-}
-
-#[cfg(not(windows))]
-fn attach_shield(
-    _view: &WebView,
-    _tab: u64,
-    _runtime: Arc<ShieldRuntime>,
-    _lite: Arc<LiteRuntime>,
-    _stats: Arc<pico_core::core::stats::StatsBook>,
-    _proxy: EventLoopProxy<UserEvent>,
-) {
-}
-
 /// Keep the chrome WebView's container HWND at the top of the
-/// sibling z-order (AUDIT V16-1). The v16 feather only works if the
+/// sibling z-order. The v16 feather only works if the
 /// chrome *composites over* the content in the 12-DIP overlap rows:
 /// the content's own top rows are opaque page, so a content HWND
 /// sitting above the chrome would paint straight over the gradient
@@ -2793,7 +2089,7 @@ enum UserEvent {
         tab: u64,
         note: NavNote,
     },
-    /// SourceChanged (AUDIT V26, defect D7): the WebView's live
+    /// SourceChanged : the WebView's live
     /// Source property, read by the platform handler at fire
     /// time. This is the authoritative URL signal the v25 shell
     /// never wired — it is what makes the address bar follow
@@ -2802,7 +2098,7 @@ enum UserEvent {
         tab: u64,
         url: String,
     },
-    /// HistoryChanged (AUDIT V26, defect D7): the page's
+    /// HistoryChanged : the page's
     /// session-history shape changed (SPA pushes/traversals).
     /// Carries no payload: Pico's own history machine is the
     /// authority for the nav buttons (it initiates traversals
@@ -2821,7 +2117,7 @@ enum UserEvent {
         url: String,
     },
     /// window.open / target=_blank from a content webview. The
-    /// handler itself decides nothing (AUDIT V22-10/15): the event
+    /// handler itself decides nothing : the event
     /// carries the target to the event loop, where the pure
     /// routing decision in `core::addr::route_new_window` is taken
     /// and logged.
@@ -2829,8 +2125,8 @@ enum UserEvent {
         tab: u64,
         url: String,
     },
-    /// A start-page action request, from either transport (AUDIT
-    /// V17-1): an IPC message from the start page's script, or a
+    /// A start-page action request, from either transport:
+    /// an IPC message from the start page's script, or a
     /// legacy `pico://…` action navigation. Decided centrally by
     /// `pico_core::core::action::dispatch` in `on_start_action` —
     /// the handlers that produce this event make no decisions.
@@ -2870,6 +2166,13 @@ enum UserEvent {
     /// opens the managed history page through
     /// `App::open_history_page`.
     HistoryPageShortcut,
+    /// Polish F3/G4 (UX): Alt+Left / Alt+Right / Alt+Home
+    /// forwarded from a content view (the chrome document
+    /// handles the same chords when IT has focus).
+    AltNavShortcut {
+        dir: i32,
+    },
+    AltHomeShortcut,
     /// Ctrl+D was pressed while a CONTENT webview held
     /// focus (0.41.0): the accelerator registration
     /// forwards it; the arm toggles the ACTIVE tab's
@@ -2884,7 +2187,7 @@ enum UserEvent {
     /// from its own args; 0.41.2 — the 0.41.1 form also
     /// carried the core's live Source, which names
     /// whatever page is current at dispatch time, not
-    /// the navigation that completed). AUDIT 0.41.3: the
+    /// the navigation that completed). the
     /// event also carries that navigation's own id
     /// (`nav_id`, 0 when the read failed); the arm pairs
     /// the verdict with its pending history candidate BY
@@ -2896,7 +2199,7 @@ enum UserEvent {
         http_status: i32,
     },
     /// A content webview's navigation started loading
-    /// its committed document (AUDIT 0.41.3, Front A
+    /// its committed document (
     /// F2): sent by the raw ContentLoading registration
     /// in `attach_nav_candidate`, carrying the
     /// navigation's own id and the URL read from the
@@ -3016,6 +2319,13 @@ enum UserEvent {
     /// on progress; the arm only re-pushes the snapshot — the
     /// signature gate decides whether anything is sent.
     DownloadsChanged,
+    /// The layout witness's trailing flush timer (Lane D,
+    /// F6): fired by the one-shot thread `layout` arms when
+    /// it rate-limits a witness line, carrying the arm's
+    /// sequence — a superseded arm logs nothing.
+    LayoutWitnessFlush {
+        seq: u64,
+    },
     /// The download notice's display window ended (0.32.3;
     /// coordinator-owned 0.34): fired by the one-shot timer
     /// thread the app arms when a coordinator notice opens
@@ -3027,21 +2337,123 @@ enum UserEvent {
     },
     DroppedPaths(Vec<PathBuf>),
     ServicesUpdated(ScanOutcome),
-    /// Deferred view retirement (0.41.3): posted by
-    /// `activate` / the reveal path AFTER the target view has
-    /// been shown, so the hide of every other view runs on a
-    /// LATER event-loop turn — by then the target's
-    /// compositor has had its beat to present its retained
-    /// frame, and no empty (window-background) frame can
-    /// appear between the two. Carries the tab that was
-    /// activated; the arm re-checks it against the CURRENT
-    /// active tab and does nothing when a newer activation
-    /// has superseded it (that activation posted its own
-    /// retire). See `core::visibility`.
-    RetireViews {
-        except: u64,
+    /// A view's presentation proof arrived (revamp2): the
+    /// in-page double-`requestAnimationFrame` probe the
+    /// gate armed at show time answered through the
+    /// content IPC channel, carrying the gate epoch it was
+    /// armed with. The arm correlates it against the
+    /// CURRENT pending gate (`core::visibility::
+    /// gate_ack_verdict`) — a stale epoch releases
+    /// nothing. See `App::on_paint_ack`.
+    PaintAck {
+        tab: u64,
+        epoch: u64,
     },
-    /// Chrome handshake watchdog (AUDIT V14-3): fired ~2.5 s after a
+    /// The presentation gate's timer fired (revamp2): armed
+    /// at `core::visibility::GATE_TIMEOUT` on every gated
+    /// show, and at the floor after an early ack. Carries
+    /// the gate epoch; a superseded epoch does nothing.
+    /// The arm is the gate's bound — proof or timeout, the
+    /// retire it releases is logged either way.
+    GateTimer {
+        epoch: u64,
+    },
+    /// The delayed real hide's timer fired (revamp2): a
+    /// tab's HWND was hidden `REAL_HIDE_DELAY` ago under
+    /// this sequence number. The arm applies the real
+    /// controller hide (+ Low memory target) only when
+    /// `core::visibility::real_hide_fires` confirms the
+    /// tab is still hidden, still background, and the
+    /// sequence is still current (any show/hide since the
+    /// arm supersedes it).
+    RealHide {
+        tab: u64,
+        seq: u64,
+    },
+    /// Warm the spare pool (revamp2): posted after startup's
+    /// first reveal and after every adoption. The arm is
+    /// idempotent and single-flight — a spare that exists
+    /// or is already warming makes it a no-op. The spare is
+    /// built on THIS turn, never inside a click's turn.
+    WarmSpare,
+    /// Destroy one graveyard entry on this later turn
+    /// (revamp2): posted by `close_tab` when the parked
+    /// view was already HWND-hidden with its handover
+    /// settled (a background close, or an immediate-retire
+    /// close). The arm re-checks `graveyard_destroy_due`
+    /// before dropping anything.
+    DestroyDying {
+        id: u64,
+    },
+    /// A WebView2 process failed (revamp 01 G1/R1): sent
+    /// by the raw ProcessFailed registration in
+    /// `attach_process_failed`, carrying only the compact
+    /// facts read from that event's own args. `tab` is
+    /// `None` for the chrome view. The arm classifies the
+    /// kind and decides the recovery through
+    /// `core::procfail` — recovery never runs inside the
+    /// handler itself.
+    ProcessFailed {
+        tab: Option<u64>,
+        kind: i32,
+        reason: i32,
+        exit_code: i32,
+        description: String,
+    },
+    /// The shared environment's browser process exited
+    /// (revamp 01 G1/R1): sent by the registration in
+    /// `attach_browser_process_exited`. Log-only — the
+    /// per-view [`UserEvent::ProcessFailed`] events drive
+    /// recovery; this is the environment-level witness
+    /// that the whole process group went down.
+    BrowserProcessExited {
+        kind: i32,
+        process_id: u32,
+    },
+    /// The reveal watchdog's timer fired (revamp 02
+    /// G4/R4): a fresh tab was activated reveal-pending
+    /// and neither its first page-load event nor its
+    /// navigation verdict arrived within
+    /// `core::visibility::REVEAL_TIMEOUT`. `seq` is the
+    /// arming sequence — a timer whose seq no longer
+    /// matches the app's current one was superseded by a
+    /// newer activation's arm and is ignored.
+    RevealWatchdog {
+        tab: u64,
+        seq: u64,
+    },
+    /// Ctrl+Shift+T was pressed while a CONTENT webview
+    /// held focus (revamp 02 R1): the accelerator
+    /// registration forwards it; the arm reopens the most
+    /// recently closed tab, exactly like the chrome's own
+    /// Ctrl+Shift+T (which rides the tab-command path).
+    ReopenClosedTab,
+    /// Ctrl+T was pressed while a CONTENT webview held
+    /// focus: the accelerator registration forwards it;
+    /// the arm opens a new tab through the same path the
+    /// chrome's own Ctrl+T command takes.
+    NewTabShortcut,
+    /// Ctrl+W was pressed while a CONTENT webview held
+    /// focus: the accelerator registration forwards it;
+    /// the arm closes the ACTIVE tab, exactly like the
+    /// chrome's own Ctrl+W command.
+    CloseTabShortcut,
+    /// Ctrl+Tab / Ctrl+Shift+Tab was pressed while a
+    /// CONTENT webview held focus: the accelerator
+    /// registration forwards it with the direction the
+    /// shift state selects (+1 forward, -1 back); the arm
+    /// cycles tabs, exactly like the chrome's own chord.
+    CycleTabShortcut {
+        dir: i32,
+    },
+    /// Ctrl+L was pressed while a CONTENT webview held
+    /// focus: the accelerator registration forwards it;
+    /// the arm raises the one-shot address-focus hint and
+    /// moves focus to the chrome, so the chrome focuses
+    /// and selects the address input — the same end state
+    /// as the chrome document's own Ctrl+L handler.
+    FocusAddressShortcut,
+    /// Chrome handshake watchdog : fired ~2.5 s after a
     /// chrome WebView of generation `gen` was created. If that
     /// generation never sent its `ready` command, the chrome is
     /// recreated once; a second miss escalates to a native dialog.
@@ -3054,12 +2466,12 @@ enum UserEvent {
         broadcast_at: Instant,
     },
     /// The Shield's filter lists finished compiling on the
-    /// background thread (AUDIT V21): the engine is installed in
+    /// background thread : the engine is installed in
     /// the shared runtime and already deciding requests; this
     /// event only lets the app push the cosmetic script into
     /// pages that loaded before it existed and refresh the shell.
     ShieldReady,
-    /// One request was blocked (AUDIT V21): the counters already
+    /// One request was blocked : the counters already
     /// moved in the shared runtime; this only refreshes the
     /// shell's chip (signature-gated, so floods cost nothing).
     ShieldBlocked,
@@ -3067,19 +2479,27 @@ enum UserEvent {
     /// moved in the Lite runtime; refresh the shell's Lite chip.
     LiteBlocked,
     /// The scriptlet payload in one tab reported prune counts
-    /// (AUDIT V23): a diagnostic hint from page context — the
+    /// : a diagnostic hint from page context — the
     /// items feed capped sample log lines only, never counters.
     ShieldPrune {
         tab: u64,
         items: Vec<PruneItem>,
     },
     /// A tab's Lite gate designated its chosen video
-    /// (AUDIT V29): a payload-free hint from page context. The
+    /// : a payload-free hint from page context. The
     /// handler validates the sender (a live, public, non-start
     /// content tab with Lite on) before the tab's chosen flag
     /// is set in the Lite runtime; the flag's only effect is
     /// as a `filterpipe` fact.
     LiteChosen {
+        tab: u64,
+    },
+    /// Polish F6: a tab's Lite gate released a STALE chosen
+    /// designation (the chosen element left the document).
+    /// Payload-free twin of `LiteChosen`; the handler applies
+    /// the same sender discipline, then clears the tab's
+    /// chosen flag so its Media exemption drops.
+    LiteUnchosen {
         tab: u64,
     },
     /// The scriptlet payload in one tab reported MEASURED
@@ -3103,12 +2523,18 @@ enum UserEvent {
 
 struct Tab {
     id: u64,
-    /// The tab's WebView. `None` when creation failed (AUDIT M6):
+    /// The tab's WebView. `None` when creation failed :
     /// the tab exists in the strip with its failure reason and can be
     /// retried via Reload or closed — the rest of the app lives on.
     view: Option<WebView>,
     /// Creation failure reason, when `view` is `None`.
     failed: Option<String>,
+    /// Polish F21: this tab's process failed and recovery
+    /// was spent (budget-exhausted) or a background death was
+    /// recovered — a per-tab signal the snapshot carries so a
+    /// dead background tab is not invisible. Cleared on the
+    /// next successful load of the tab.
+    proc_failed: bool,
     is_start: bool,
     /// True when this tab is the Downloads page (0.33):
     /// `pico://downloads`, classified live through
@@ -3136,11 +2562,11 @@ struct Tab {
     /// now.)
     nav_epoch: u64,
     /// The tab's current URL — a MIRROR of `urlstate`'s live
-    /// value (AUDIT V26, defect D7). Every write goes through
+    /// value. Every write goes through
     /// the reducer (`App::apply_url_event`); the snapshot and
     /// Teleport read this field, the reducer owns it.
     url: String,
-    /// The URL state machine (AUDIT V26, defect D7): the single
+    /// The URL state machine : the single
     /// source of truth for this tab's URL. Commits, SourceChanged
     /// events and observer notes all feed it, in arrival order.
     urlstate: UrlState,
@@ -3150,20 +2576,20 @@ struct Tab {
     root_id: Option<u64>,
     /// True when this tab *holds* a reference on `root_id` (it opened
     /// the folder); false when it merely borrowed the root by
-    /// navigating to a served URL. Only holders release (AUDIT M2).
+    /// navigating to a served URL. Only holders release.
     root_held: bool,
     /// Reconciled session-history state machine.
     hist: TabHistory,
     /// When the current/last load started (SSE live-reload fallback).
     last_load_start: Option<Instant>,
     /// True when this tab's WebView was built with the Shield's
-    /// document script (scriptlets + cosmetics, AUDIT V23) as a
-    /// document-start script (AUDIT V21). Tabs built before the
+    /// document script (scriptlets + cosmetics,
+    /// document-start script. Tabs built before the
     /// lists finished compiling (or while the Shield was off)
     /// get the script pushed per load instead.
     doc_start_script: bool,
     /// Whether a CommitStart has been applied for the document
-    /// currently loading (AUDIT 0.31, A2-F1). Set by
+    /// currently loading. Set by
     /// `apply_url_event` on CommitStart, consumed by
     /// CommitFinish: a finish WITH a preceding start must not
     /// clear a Lite chosen designation made during that
@@ -3178,7 +2604,7 @@ struct Tab {
     /// on it is a normal tab.
     adopted: bool,
     /// The tab's pending global-history visits (0.41.2;
-    /// id-keyed queue AUDIT 0.41.3, Front A F2):
+    /// id-keyed queue):
     /// navigations that have committed (their
     /// ContentLoading candidate arrived) but whose
     /// completion verdicts have not been processed yet.
@@ -3189,6 +2615,15 @@ struct Tab {
     /// `core::navstore::PendingVisit`). Runtime-only,
     /// like the rest of the tab's navigation state.
     pending_visit: navstore::PendingVisit,
+    /// The next navigation on this tab was submitted
+    /// from the address bar / a suggestion pick (revamp
+    /// 03, R2): set by `navigate_active`, consumed by
+    /// the first `NavCandidate` that follows, and
+    /// stashed on the pending-visit candidate so the
+    /// record path can count the visit as typed. Link
+    /// clicks, reloads and page-initiated navigations
+    /// never set it.
+    typed_next: bool,
     /// The current unsettled navigation's URL chain
     /// (0.35, WS2): every URL the in-flight navigation
     /// has occupied — its initial target (the
@@ -3238,6 +2673,39 @@ struct Tab {
     /// then an ordinary background tab). A tab with no view
     /// never carries it. See `core::visibility`.
     reveal_pending: bool,
+    /// True while this record is the parked SPARE (revamp2):
+    /// a real start tab, built and painted in the
+    /// background, waiting to be adopted by a new-tab
+    /// request. Parked records are projected out of the
+    /// tab strip, out of the visibility facts, out of the
+    /// close-successor arithmetic and out of tab cycling;
+    /// the record is always the LAST element of the tab
+    /// vec (the invariant the move arithmetic relies on).
+    /// Adoption clears the flag and the tab is ordinary
+    /// from that instant. See `App::adopt_spare`.
+    parked: bool,
+    /// Whether this tab's view container HWND is currently
+    /// shown (revamp2): the shell's own record of the HWND
+    /// half of visibility, maintained by the show/hide
+    /// primitives (the controller half is deliberately not
+    /// mirrored — it stays TRUE for every live view until
+    /// the delayed real hide). The graveyard's destroy
+    /// verdict and the real-hide arm read it: a view whose
+    /// HWND is shown is presenting (or covered by one that
+    /// is) and must never be destroyed or really hidden.
+    hwnd_shown: bool,
+    /// Whether this tab's view has EVER proven presentation
+    /// (revamp2): set when a gate ack names this tab. The
+    /// gate's timeout action reads it — a never-presented
+    /// view earns the one-shot #1077 visibility re-assert,
+    /// a proven one does not (`core::visibility::
+    /// gate_timeout_action`).
+    presented_once: bool,
+    /// The tab's visibility sequence (revamp2): bumped on
+    /// every HWND show and hide of this tab's view. The
+    /// delayed real hide arms with the sequence at hide
+    /// time; any later show or hide supersedes the arm.
+    vis_seq: u64,
 }
 
 impl Tab {
@@ -3250,22 +2718,90 @@ impl Tab {
 // App
 // ---------------------------------------------------------------------------
 
+/// The shared WebView2 environment's slot type (revamp
+/// 01 G2/R2): the real COM interface type on Windows, a
+/// never-populated placeholder off Windows so the App
+/// struct and its construction need no cfg splits.
+#[cfg(windows)]
+type SharedEnv = Option<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment>;
+#[cfg(not(windows))]
+type SharedEnv = Option<()>;
+
+/// The shell's pending presentation gate (revamp2): the
+/// record `core::visibility`'s verdicts judge. Installed
+/// by a gated show, released by the target's paint ack
+/// (or the bounded timeout), and cleared — never
+/// released — by any newer activation plan, whose own
+/// gate (if any) replaces it. `shown_at` is the show's
+/// Instant: every elapsed the verdicts consume is
+/// measured from it, and the release log line reports
+/// it, so the PC witness reads ack/timeout timings
+/// straight from pico.log.
+struct PendingGateState {
+    gate: visibility::PendingGate,
+    shown_at: Instant,
+    /// The target's ack arrived before the floor: the
+    /// release is armed for the floor and still counts
+    /// as an Ack release.
+    acked: bool,
+    /// When the ack arrived (revamp2): the release log
+    /// line reports ack ms measured from `shown_at`.
+    ack_at: Option<Instant>,
+    /// The gate already spent its one #1077 re-assert
+    /// (see `core::visibility::gate_timeout_action`).
+    reasserted: bool,
+}
+
+/// One parked closed tab (revamp2): the whole Tab record,
+/// view included, moved out of the tab vec by `close_tab`
+/// instead of being dropped in the close turn. The view
+/// is destroyed only when `core::visibility::
+/// graveyard_destroy_due` holds for it. `successor` is
+/// the tab whose activation replaced this one on screen;
+/// `handover_settled` turns true when a presentation
+/// gate release hides the parked view (the successor's
+/// own release, or any later release whose retire hid
+/// it), or at park time when the view was already hidden
+/// and no gate was needed (a background close).
+/// `parked_at` times the destroy log line.
+struct DyingTab {
+    successor: u64,
+    handover_settled: bool,
+    parked_at: Instant,
+    tab: Tab,
+}
+
 struct App {
     window: Rc<Window>,
     web_ctx: WebContext,
     chrome: WebView,
     tabs: Vec<Tab>,
+    /// The close graveyard (revamp2): closed tabs whose
+    /// views still exist, awaiting their destroy verdict.
+    /// Declared AFTER `tabs` so it drops AFTER them at
+    /// shutdown (fields drop in declaration order — first
+    /// declared, first dropped — so the graveyard's views
+    /// are destroyed after the tab views, last of all, when
+    /// nothing is presenting anyway; research 09 §5.6).
+    graveyard: Vec<DyingTab>,
     active: u64,
     next_tab_id: u64,
     server: FileServer,
     persist: PersistState,
+    /// The state this process loaded at startup (REMASTER
+    /// 04-F1): the baseline `save_state`'s two-process
+    /// merge compares against, so a field this process
+    /// never changed can take the other process's newer
+    /// on-disk value instead of rewinding it. Updated to
+    /// the merged value after every save.
+    persist_baseline: PersistState,
     shared: Shared,
     proxy: EventLoopProxy<UserEvent>,
     watchers: HashMap<u64, notify::RecommendedWatcher>,
     watch_tx: std::sync::mpsc::SyncSender<(u64, Vec<PathBuf>)>,
     dedupe: Dedupe,
     services_count: usize,
-    /// Non-qualifying local listeners (AUDIT V14-5 aggregate).
+    /// Non-qualifying local listeners.
     others_count: usize,
     /// The downloads coordinator (0.34): the pure core state
     /// machine that owns downloads coordination — capture
@@ -3304,13 +2840,19 @@ struct App {
     /// the card itself changed — speed ticks move it at
     /// the popover's cadence, idle pushes cost one hash.
     last_dl_card_sig: u64,
-    /// Signature of the last snapshot actually sent (AUDIT V28
+    /// Signature of the last snapshot actually sent (
     /// A1-M1): a cheap hash over the snapshot's primitive fields,
     /// computed BEFORE any snapshot construction, so a gated-out
     /// push costs a few hashes — not a themes-catalogue clone, a
     /// QR-matrix clone, and a full JSON serialization.
     last_snap_sig: u64,
-    /// Chrome shell health (AUDIT V14-3): generation of the current
+    /// Whether the current chrome generation has received the
+    /// picker catalogue (research 08 G5/R6): the catalogue is
+    /// a process constant, so it rides only the FIRST snapshot
+    /// of each chrome generation; later snapshots omit the
+    /// field and the chrome keeps the catalogue it has.
+    themes_sent: bool,
+    /// Chrome shell health : generation of the current
     /// chrome WebView (incremented on recreation), whether its
     /// `ready` handshake arrived, whether the first snapshot push was
     /// logged, and whether the single recreation has been spent.
@@ -3319,18 +2861,23 @@ struct App {
     chrome_snapshot_logged: bool,
     chrome_recreated: bool,
     /// The explicit user agent set on every content WebView
-    /// (AUDIT V18-1, form changed V22-14): composed once at startup
+    /// : composed once at startup
     /// from the installed WebView2 runtime's version
     /// (`core::media::compose_user_agent`).
     user_agent: String,
-    /// Per-tab media-probe log budgets (AUDIT V18-3), shared with
+    /// Per-tab media-probe log budgets, shared with
     /// every content WebView's response-received handler.
     probe_budget: Arc<Mutex<MediaProbeBudget>>,
-    /// The Shield runtime (AUDIT V21): shared with every content
+    /// The Shield runtime : shared with every content
     /// WebView's request handler. The engine is installed by the
     /// background compile thread; until then (and whenever the
     /// Shield is off) requests pass untouched.
     shield: Arc<ShieldRuntime>,
+    /// ROUND 3 SH-2: the wake slot shared with the Shield
+    /// list-acquire thread; `toggle_shield` signals it so
+    /// the thread's waits (for the toggle, and the retry
+    /// backoff) are interruptible by a toggle flip.
+    shield_wake: Arc<ShieldWake>,
     /// The savings book (0.30): exact blocked counts,
     /// calibrated byte/time credits, the response ledger and
     /// the Shield's exact pruned-payload figures, shared with
@@ -3358,7 +2905,7 @@ struct App {
     /// content rect never moves; see core::layout).
     teleport_panel_open: bool,
     /// Monotonic counter bumped at every `teleport` assignment
-    /// (AUDIT V28 A1-M1): the snapshot signature folds this in
+    /// : the snapshot signature folds this in
     /// instead of hashing/cloning the QR matrix per push.
     teleport_version: u64,
     /// Whether the theme picker panel is open (v27): same
@@ -3379,14 +2926,90 @@ struct App {
     /// and mutually exclusive with the panels and the
     /// content menu through the one funnel.
     tab_menu: Option<TabMenuState>,
-    /// One-shot address-focus hint (AUDIT V26, defect D4): set
+    /// The one shared WebView2 environment (revamp 01
+    /// G2/R2): taken from the chrome view at startup (the
+    /// first view built) and adopted again on every chrome
+    /// recreation; every content builder receives it via
+    /// `with_environment`, so all views share ONE
+    /// environment object over the one user-data folder
+    /// instead of wry minting a fresh environment object
+    /// per view. The COM reference each view holds keeps
+    /// its environment alive, so a chrome recreation never
+    /// strands existing content views — they keep the
+    /// (still live) environment they were built on, and
+    /// only NEW views adopt the replacement. The type is
+    /// a WebView2 COM interface on Windows and a unit
+    /// placeholder elsewhere (see `SharedEnv` below), so
+    /// the field itself needs no cfg.
+    shared_env: SharedEnv,
+    /// The closed-tab stack (revamp 02 G2/R1): the last
+    /// few closed tabs (URL + title + strip index),
+    /// in-memory only, recorded by `close_tab` under the
+    /// new-Pico credential screen (`core::tabcmd`), and
+    /// consumed by the reopen paths (Ctrl+Shift+T, the
+    /// tab menu's Reopen Closed Tab row).
+    /// Polish F9/F11: the shell notice — a one-line user
+    /// message riding the snapshot to the chrome's existing
+    /// toast pill (the downloads toast element), for refusals
+    /// that otherwise change nothing visible (tab cap,
+    /// bookmark cap). (seq, kind, text): kind distinguishes
+    /// the refusal ("tab-cap" / "bookmark-cap").
+    shell_notice: Option<(u64, String, String)>,
+    shell_notice_seq: u64,
+    /// Polish F7: whether a Shield engine is actually
+    /// installed (lists compiled). The snapshot carries it so
+    /// the chrome can say "lists missing — not protecting"
+    /// instead of claiming ON. Updated by the Shield thread's
+    /// ShieldReady events (sent only on an actual install —
+    /// and re-sent by the retry loop when one lands).
+    shield_available: bool,
+    closed_tabs: tabcmd::ClosedTabStack,
+    /// One-shot suppression of the closed-tab record
+    /// (revamp 02 R1): set by `open_tab_in_new_pico`
+    /// immediately before its MoveAndClose `close_tab` —
+    /// a tab that MOVED to a new Pico was not "closed"
+    /// and must not land in the undo stack. Consumed
+    /// (read and cleared) at the top of `close_tab`.
+    suppress_closed_record: bool,
+    /// The reveal watchdog's arming sequence (revamp 02
+    /// G4/R4): bumped on every arm; a timer event whose
+    /// seq no longer matches was superseded and is
+    /// ignored, so at most one watchdog is ever live.
+    reveal_watchdog_seq: u64,
+    /// The pending presentation gate (revamp2): at most
+    /// one is ever live — a gated show installs it, a
+    /// newer activation plan clears it. While it is
+    /// pending, NO view is hidden and NO graveyard view
+    /// is destroyed on its account: the gate is the only
+    /// road to a retire.
+    pending_gate: Option<PendingGateState>,
+    /// The gate epoch counter (revamp2): bumped on every
+    /// gated show; the correlation token the paint ack
+    /// and the gate timer carry back.
+    gate_epoch: u64,
+    /// The spare pool's single-flight flag (revamp2): a
+    /// warm is in progress (its build is synchronous, so
+    /// this only ever spans one event-loop turn — the
+    /// flag makes the deferred WarmSpare arm idempotent
+    /// even when several posts queue up).
+    spare_warming: bool,
+    /// Process-failure recovery bookkeeping (revamp 01
+    /// G1/R1): per view key (tab id; 0 = the chrome), the
+    /// count of failures seen inside the current
+    /// `core::procfail` window and the window's start.
+    /// Every failure counts (even LogOnly ones — the
+    /// unresponsive policy strikes on them). Bounds
+    /// recovery so a crash-looping page cannot spin
+    /// reloads forever.
+    proc_recovery: HashMap<u64, (u32, Instant)>,
+    /// One-shot address-focus hint : set
     /// when a fresh tab is created via the new-tab paths (the +
     /// button, Ctrl+T, the startup tab, a chrome (re)creation
     /// landing on a start tab); the next snapshot carries it as
     /// `focus_addr` and the chrome focuses + selects the address
     /// input. Consumed by push_state so it fires exactly once.
     pending_focus_addr: bool,
-    /// The live set of start-tab ids (AUDIT V26, defect D5),
+    /// The live set of start-tab ids,
     /// shared with the WebView navigation handlers so their
     /// start-tab classification follows CONVERSION: when a start
     /// tab converts in place it leaves this set, and its
@@ -3448,18 +3071,61 @@ struct App {
     /// a new mutation path MUST bump this (see
     /// BUILD_NOTES 0.41.2).
     nav_rev: u64,
+    /// Coalesced nav saves (revamp 03, R4): `save_nav`
+    /// marks the store dirty and writes at most once
+    /// per [`NAV_SAVE_COALESCE_MS`]; `nav_dirty` is the
+    /// pending-write flag and `nav_last_save_ms` the
+    /// wall time of the last completed write. Flush
+    /// points (tab close, app close, the coalesce
+    /// window expiring on any later shell beat) call
+    /// `flush_nav_save`, so a clean exit never loses a
+    /// record; a crash inside the window loses at most
+    /// the last second of visits — the bounded,
+    /// standard batching cost both reference browsers
+    /// also pay. The merge-on-save + tombstone
+    /// semantics are untouched: the flush IS
+    /// `save_merged`, exactly as before, just not once
+    /// per keystroke-paced mutation.
+    nav_dirty: bool,
+    nav_last_save_ms: u64,
+    /// Perf (Lane D, F4): the shared start-page mirror
+    /// (`shared.nav_bookmarks` / `nav_recent`) is stale —
+    /// set when `push_nav_to_start_tabs` early-outs because
+    /// no live start tab exists, cleared when the mirror is
+    /// rebuilt (a start tab appearing, activating, or a
+    /// forced push). While set, no JSON is built for start
+    /// tabs that do not exist.
+    nav_mirror_dirty: bool,
+    /// Perf (Lane D, F5): the downloads status signature
+    /// (task ids + statuses + unseen-failed + notice) at
+    /// the last executed DownloadsChanged push, and the
+    /// wall time of the last progress-only push — the
+    /// 1 Hz coalesce clock for progress ticks when no
+    /// downloads surface is visible.
+    dl_status_sig: u64,
+    dl_last_progress_push_ms: u64,
+    /// Perf (Lane D, F6): layout-witness rate limiting —
+    /// the wall time of the last witness line actually
+    /// logged, the newest suppressed signature waiting for
+    /// the trailing flush, and the flush timer's sequence
+    /// (a superseded timer is a no-op, like the reveal
+    /// watchdog's).
+    layout_witness_last_ms: u64,
+    layout_witness_pending: Option<String>,
+    layout_witness_seq: u64,
+    layout_witness_armed: bool,
     /// Icon-cache revision (0.41.2): bumped when a
     /// favicon is freshly stored, so the nav payloads
     /// (which inline icon data URIs) re-push. Packed
     /// with `nav_rev` by `nav_push_sig`.
     icon_rev: u64,
-    /// Last layout signature logged (AUDIT V26, defect D2): the
+    /// Last layout signature logged : the
     /// layout witness line is written when the computed geometry
     /// changes, so pico.log can answer "what rects did the shell
     /// actually apply" without logging every pass.
     last_layout_sig: String,
-    /// One-shot shell navigation expectations (AUDIT 0.31,
-    /// A6-F2), keyed PER TAB (AUDIT 0.32.1, P3-3: through
+    /// One-shot shell navigation expectations (
+    /// A6-F2), keyed PER TAB (through
     /// 0.32 a single global slot meant arming tab B silently
     /// disarmed tab A): `tab_id → exact URL` the shell itself
     /// most recently submitted for that tab from USER-TYPED
@@ -3474,7 +3140,7 @@ struct App {
     /// synchronous navigation handlers — not the event loop —
     /// consume it.
     expected_nav: std::sync::Arc<Mutex<std::collections::HashMap<u64, String>>>,
-    /// Credentialed-URL ADOPTION markers (AUDIT 0.32.1,
+    /// Credentialed-URL ADOPTION markers (
     /// P3-1): `tab_id → exact URL` set by the navigation
     /// handler at the moment it ALLOWS a userinfo navigation
     /// on the expectation match. `on_page_load` re-checks
@@ -3512,6 +3178,10 @@ struct TabSnap {
     loading: bool,
     start: bool,
     failed: bool,
+    /// Polish F21: a process failure hit this tab (see
+    /// `Tab::proc_failed`); the chrome reuses the failed-tab
+    /// visual language for it.
+    proc_failed: bool,
 }
 
 /// One palette as the chrome's picker consumes it (v27): the
@@ -3527,7 +3197,7 @@ struct ThemeSnap {
 }
 
 /// The picker catalogue, built once from the static palette
-/// table (AUDIT V28 A1-M1) — it cannot change at runtime, so it
+/// table — it cannot change at runtime, so it
 /// is shared by reference instead of being rebuilt (and cloned)
 /// on every snapshot.
 fn themes_snap() -> &'static Vec<ThemeSnap> {
@@ -3612,6 +3282,16 @@ fn ctx_menu_h_for(items: &[pico_core::core::ctxmenu::CtxItem]) -> f64 {
     layout::ctx_menu_h(rows, seps)
 }
 
+/// Polish F9/F11: one shell notice as the chrome consumes
+/// it — rendered into the existing downloads toast pill.
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct ShellNoticeSnap {
+    seq: u64,
+    kind: String,
+    text: String,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Snap {
@@ -3622,11 +3302,15 @@ struct Snap {
     /// the picker's open state.
     palette: String,
     /// The picker catalogue: a process constant behind a
-    /// OnceLock, so a snapshot clone is a pointer (AUDIT V28
-    /// A1-M1).
-    themes: &'static Vec<ThemeSnap>,
+    /// OnceLock, so a snapshot clone is a pointer (
+    /// A1-M1). Sent only on a chrome generation's first
+    /// snapshot (research 08 G5/R6) — `None` serializes as
+    /// an absent field and the chrome's renderPicker keeps
+    /// the catalogue it already holds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    themes: Option<&'static Vec<ThemeSnap>>,
     palette_open: bool,
-    /// Teleport's open state (AUDIT V28 A1-H1): the chrome syncs
+    /// Teleport's open state : the chrome syncs
     /// its panel from this exactly like `palette_open`, so a
     /// Rust-side close (navigation, tab switch, conversion) can
     /// no longer leave a stale panel painted in the chrome.
@@ -3658,9 +3342,14 @@ struct Snap {
     /// reports picks back as `core::tabcmd` bodies.
     tab_context_menu: Option<CtxMenuSnap>,
     active_error: String,
-    /// Shield state (AUDIT V21): on/off, requests blocked this
+    /// Shield state : on/off, requests blocked this
     /// session, and the active tab's own count.
     shield_on: bool,
+    /// Polish F7: a Shield engine is actually installed.
+    shield_available: bool,
+    /// Polish F9/F11: the shell notice (see `App::shell_notice`),
+    /// when one is showing.
+    shell_notice: Option<ShellNoticeSnap>,
     blocked_total: u64,
     blocked_tab: u64,
     /// Lite Mode state (v25): on/off and this session's count.
@@ -3668,7 +3357,7 @@ struct Snap {
     lite_blocked: u64,
     /// Teleport payload (v25) when the chrome asked for one.
     teleport: Option<TeleportSnap>,
-    /// Address-focus hint (AUDIT V26, defect D4): true on the
+    /// Address-focus hint : true on the
     /// one snapshot that follows a fresh tab's creation — the
     /// chrome focuses the address input and selects its text.
     focus_addr: bool,
@@ -3677,7 +3366,7 @@ struct Snap {
 
 /// Convert a core device-pixel rect into a wry bounds rect. Physical
 /// units end-to-end: what the tiling math computed is what the HWND
-/// gets — no second rounding anywhere (AUDIT V14-4).
+/// gets — no second rounding anywhere.
 fn phys_to_rect(r: layout::PhysRect) -> Rect {
     Rect {
         position: PhysicalPosition::new(r.x, r.y).into(),
@@ -3685,7 +3374,77 @@ fn phys_to_rect(r: layout::PhysRect) -> Rect {
     }
 }
 
+/// The index of the parked spare in the tab vec, when one
+/// exists (revamp2). The spare is always the LAST record;
+/// the search is by flag, not position, so a broken
+/// invariant degrades to "no spare" instead of corrupting
+/// a real tab.
+fn parked_index(tabs: &[Tab]) -> Option<usize> {
+    tabs.iter().position(|t| t.parked)
+}
+
 impl App {
+    /// Polish F9/F11: show a one-line shell notice through
+    /// the chrome's existing toast pill and force the push
+    /// (a refusal changes nothing else in the snapshot, so
+    /// an unforced push would be signature-gated away — the
+    /// F9 mechanism itself).
+    fn set_shell_notice(&mut self, kind: &str, text: &str) {
+        self.shell_notice_seq += 1;
+        self.shell_notice = Some((self.shell_notice_seq, kind.to_string(), text.to_string()));
+        self.push_state(true);
+    }
+
+    /// ROUND 3 (notice channel): clear the shell notice.
+    /// The dismiss verb's handler; the kind-scoped variant
+    /// below is for success paths. Clearing only mutates —
+    /// the caller pushes (the dismiss handler forces a
+    /// push; success paths already push as part of their
+    /// own state change, and the notice's seq is in the
+    /// snapshot signature so an unforced push still lands).
+    fn clear_shell_notice(&mut self) {
+        self.shell_notice = None;
+    }
+
+    /// Clear the shell notice ONLY when it is of `kind`,
+    /// so one kind's success never clears another kind's
+    /// notice (a tab open must not retire a bookmark
+    /// refusal, and vice versa). Returns true when a
+    /// notice was actually cleared.
+    fn clear_shell_notice_kind(&mut self, kind: &str) -> bool {
+        if self.shell_notice.as_ref().map(|n| n.1.as_str()) == Some(kind) {
+            self.shell_notice = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Polish F18: focus the revealed tab's view (focus
+    /// follows reveal) — used by `reveal_pending_tab` when
+    /// the revealed tab was the activation target.
+    fn focus_tab_view(&mut self, id: u64) {
+        if let Some(v) = self.tabs.iter().find(|t| t.id == id).and_then(|t| t.view()) {
+            let _ = v.focus();
+        }
+    }
+
+    /// Polish F2 (UX): stop the ACTIVE tab's load through
+    /// the controller's Stop().
+    fn stop_active_load(&mut self) {
+        let Some(tab) = self.active_tab() else { return };
+        if !tab.loading {
+            return;
+        }
+        if let Some(v) = tab.view() {
+            stop_view_load(v);
+        }
+        if let Some(t) = self.tabs.iter_mut().find(|t| t.id == self.active) {
+            t.loading = false;
+        }
+        self.push_state(false);
+    }
+
     fn active_tab(&self) -> Option<&Tab> {
         self.tabs.iter().find(|t| t.id == self.active)
     }
@@ -3696,7 +3455,7 @@ impl App {
         self.tabs.iter().position(|t| t.id == id)
     }
 
-    /// The single tiling computation (AUDIT V14-4): device-pixel
+    /// The single tiling computation : device-pixel
     /// rects from `pico_core::core::layout`, the only place logical
     /// chrome height becomes physical pixels.
     fn tiling(&self) -> (layout::PhysRect, layout::PhysRect) {
@@ -3711,7 +3470,7 @@ impl App {
 
     /// Any centered panel (Teleport's, the theme picker's, or
     /// Downloads') extends the chrome rect; they are mutually
-    /// exclusive, so one bool covers all three (AUDIT V27-A2).
+    /// exclusive, so one bool covers all three.
     fn any_panel_open(&self) -> bool {
         self.teleport_panel_open || self.palette_panel_open || self.downloads_panel_open
     }
@@ -3880,7 +3639,7 @@ impl App {
             self.push_state(false);
             return;
         }
-        // AUDIT 0.40.1: a pick may only name an item this menu
+        // a pick may only name an item this menu
         // actually offered AND enabled. The IPC gate checks the
         // global whitelist; without this second check a pick
         // naming a whitelisted-but-unoffered (or greyed) item —
@@ -3905,7 +3664,9 @@ impl App {
                 if let Some(u) = &state.target.link_url {
                     if is_web_url(u) {
                         let u = u.clone();
-                        self.add_tab(&u, false, true);
+                        // Revamp2: through the spare funnel
+                        // (adopt + convert; create on miss).
+                        self.open_new_tab(Some(&u));
                     }
                 }
             }
@@ -3913,7 +3674,7 @@ impl App {
                 if let Some(u) = &state.target.source_url {
                     if is_web_url(u) {
                         let u = u.clone();
-                        self.add_tab(&u, false, true);
+                        self.open_new_tab(Some(&u));
                     }
                 }
             }
@@ -3985,6 +3746,14 @@ impl App {
             _ => {
                 log::info(&format!("context menu: unknown pick id ignored: {id}"));
             }
+        }
+        // ROUND 3 (04 F5): a pick closes the menu too —
+        // focus returns to the menu tab's content view when
+        // that tab is still active (picks that opened and
+        // activated another tab leave focus with the new
+        // tab's own activation path).
+        if self.active == stored_tab && self.tab_index(stored_tab).is_some() {
+            self.focus_tab_view(stored_tab);
         }
         self.push_state(false);
     }
@@ -4062,14 +3831,24 @@ impl App {
     /// the single pricing path for the downloads branch of
     /// `chrome_phys`, factored out so `exec_dl_effects` can
     /// notice the price moving while the panel is open
-    /// (AUDIT 0.34.2: task/error-row changes used to leave
+    /// (task/error-row changes used to leave
     /// the chrome rect at the old height indefinitely when
     /// no notice open-state flip happened in the same batch).
     fn dl_popover_h(&self) -> f64 {
         let views = self.dl.snapshot().tasks;
         let rows = views.len();
         let errs = views.iter().filter(|v| v.error.is_some()).count();
-        layout::downloads_popover_h(rows, errs)
+        // A failed row with a pending auto-retry renders
+        // TWO extra lines (the error and the retry text),
+        // but the layout pricing counts only the error
+        // line per row — add the retry line's height for
+        // every row carrying both (the retry-pending
+        // signal is the presence of `retry_text`).
+        let retries = views
+            .iter()
+            .filter(|v| v.error.is_some() && v.retry_text.is_some())
+            .count();
+        layout::downloads_popover_h(rows, errs) + retries as f64 * f64::from(layout::DL_ROW_RETRY_H)
     }
 
     /// One layout pass: chrome on top, active content below it. The
@@ -4078,7 +3857,7 @@ impl App {
     /// so the content is already in place beneath the chrome's
     /// transparent fade — no unpainted seam can appear.
     fn layout(&mut self) {
-        // AUDIT V26 (D2): the layout witness. The v25 black-band
+        // the layout witness. The v25 black-band
         // defect shipped with no geometry evidence in pico.log;
         // from v26 the applied rects are on record whenever they
         // change, so a recurrence is diagnosable from the log
@@ -4121,13 +3900,41 @@ impl App {
                 },
             );
             if sig != self.last_layout_sig {
-                log::info(&sig);
-                self.last_layout_sig = sig;
+                // Perf (Lane D, F6): during a drag-resize a
+                // new signature arrives on nearly every
+                // event, and each used to cost a log line
+                // (a stat + a file append on the UI thread).
+                // The witness is now rate-limited to at most
+                // one line per 500 ms; a suppressed signature
+                // is remembered and a one-shot timer (the
+                // gate timers' pattern) flushes the FINAL
+                // geometry once the burst settles, so the
+                // log still ends up holding the size the
+                // resize landed on.
+                let now = wall_now_ms();
+                if now.saturating_sub(self.layout_witness_last_ms) >= 500 {
+                    log::info(&sig);
+                    self.last_layout_sig = sig;
+                    self.layout_witness_last_ms = now;
+                    self.layout_witness_pending = None;
+                } else {
+                    self.layout_witness_pending = Some(sig);
+                    if !self.layout_witness_armed {
+                        self.layout_witness_armed = true;
+                        self.layout_witness_seq += 1;
+                        let seq = self.layout_witness_seq;
+                        let proxy = self.proxy.clone();
+                        std::thread::spawn(move || {
+                            std::thread::sleep(Duration::from_millis(500));
+                            let _ = proxy.send_event(UserEvent::LayoutWitnessFlush { seq });
+                        });
+                    }
+                }
             }
         }
         let _ = self.chrome.set_bounds(self.chrome_rect());
         // The feather overlap only renders if the chrome composites
-        // above the content in the shared rows (AUDIT V16-1).
+        // above the content in the shared rows.
         raise_chrome_above_content(&self.chrome);
         if let Some(tab) = self.active_tab() {
             if let Some(view) = tab.view() {
@@ -4137,8 +3944,27 @@ impl App {
         }
     }
 
+    /// The layout witness's trailing flush (Lane D, F6):
+    /// the one-shot timer armed by a rate-limited witness
+    /// lands here; a superseded sequence is a no-op, and a
+    /// live one logs the newest suppressed signature — the
+    /// final geometry of the resize burst — exactly once.
+    fn on_layout_witness_flush(&mut self, seq: u64) {
+        if seq != self.layout_witness_seq {
+            return;
+        }
+        self.layout_witness_armed = false;
+        if let Some(sig) = self.layout_witness_pending.take() {
+            if sig != self.last_layout_sig {
+                log::info(&sig);
+                self.last_layout_sig = sig;
+                self.layout_witness_last_ms = wall_now_ms();
+            }
+        }
+    }
+
     /// Build one content WebView for a tab. On failure the error is
-    /// returned (AUDIT M6) — creating a tab must never kill the app.
+    /// returned — creating a tab must never kill the app.
     fn build_content_view(
         &mut self,
         id: u64,
@@ -4158,7 +3984,7 @@ impl App {
         let note_proxy = proxy.clone();
         let action_proxy = proxy.clone();
         let download_proxy = proxy.clone();
-        // AUDIT V26 (D5): the navigation handler classifies
+        // the navigation handler classifies
         // "is this the start tab" LIVE from this set, not from
         // the build-time flag — a start tab that converts in
         // place leaves the set and its handler follows.
@@ -4169,11 +3995,11 @@ impl App {
         // 0.41.0: the same live classification for the
         // History page (see `live_history_tabs` on App).
         let live_history = self.live_history_tabs.clone();
-        // AUDIT 0.31 (A6-F2): the one-shot credentialed-nav
+        // the one-shot credentialed-nav
         // expectation, consumed by this handler (see the
         // `expected_nav` field on App).
         let expected_nav = self.expected_nav.clone();
-        // AUDIT 0.32.1 (P3-1): the adoption marker this
+        // the adoption marker this
         // handler sets when it allows a credentialed URL (see
         // the `userinfo_adopt` field on App).
         let userinfo_adopt = self.userinfo_adopt.clone();
@@ -4182,12 +4008,12 @@ impl App {
         let protocol = pico_protocol_handler(self.shared.clone());
         let builder = WebViewBuilder::new_with_web_context(&mut self.web_ctx)
             .with_url(url)
-            // Explicit desktop-Chrome-form user agent (AUDIT
-            // V18-1, form changed by V22-14), composed at startup
+            // Explicit desktop-Chrome-form user agent (form
+            // as changed in v22), composed at startup
             // from the installed runtime's version; no Pico token
             // in it, ever.
             .with_user_agent(self.user_agent.clone())
-            // Explicit themed background (AUDIT V14-2): before the
+            // Explicit themed background : before the
             // page paints — and if it ever fails to — the surface is
             // the theme color, never unpainted black.
             .with_background_color(theme_bg_rgba(&self.persist.theme_id, &self.persist.theme))
@@ -4195,7 +4021,7 @@ impl App {
             .with_initialization_script_for_main_only(NAV_OBSERVER_SCRIPT, true)
             .with_ipc_handler(move |request: Request<String>| {
                 let body = request.body();
-                // AUDIT 0.40.1 (the A1-L5 symmetry fix): drop
+                // drop
                 // oversize bodies HERE, like the chrome handler
                 // does. Every parser on this channel caps at or
                 // below MAX_NAV_BODY_BYTES (16 KB), so a larger
@@ -4204,7 +4030,7 @@ impl App {
                 if body.len() > pico_core::core::ipc::MAX_NAV_BODY_BYTES {
                     return;
                 }
-                // Start-page actions (AUDIT V17-1) share this IPC
+                // Start-page actions share this IPC
                 // channel with navigation notes; the two families
                 // are disjoint by their `kind` field. An action
                 // body is forwarded undecided — the gate lives in
@@ -4246,7 +4072,21 @@ impl App {
                     });
                     return;
                 }
-                // Shield prune reports (AUDIT V23) share the
+                // Paint acks (revamp2) share the channel too:
+                // the presentation gate's proof reports —
+                // disjoint by `kind`, one u64 of payload,
+                // validated in core. The arm correlates the
+                // epoch and ignores anything stale; a page
+                // forging one can only release a retire
+                // early, the pre-gate behaviour (see
+                // core::ipc::parse_paint_ack).
+                if looks_like_paint_ack(body) {
+                    if let Some(epoch) = parse_paint_ack(body) {
+                        let _ = note_proxy.send_event(UserEvent::PaintAck { tab: id, epoch });
+                    }
+                    return;
+                }
+                // Shield prune reports share the
                 // channel too: disjoint by `kind`, parsed under
                 // strict caps in core, and worth only log lines.
                 if looks_like_shield_prune(body) {
@@ -4258,10 +4098,21 @@ impl App {
                     }
                     return;
                 }
-                // Lite chosen reports (AUDIT V29) share the
+                // Lite chosen reports share the
                 // channel too: disjoint by `kind`, payload-free,
                 // validated in core; the app-side handler applies
                 // the sender checks before anything is recorded.
+                if looks_like_lite_unchosen(body) {
+                    if parse_lite_unchosen(body) {
+                        // Polish F6: the page released a stale
+                        // (detached) chosen designation — the
+                        // event arm drops the host mirror under
+                        // the same sender discipline as
+                        // lite_chosen.
+                        let _ = note_proxy.send_event(UserEvent::LiteUnchosen { tab: id });
+                    }
+                    return;
+                }
                 if looks_like_lite_chosen(body) {
                     if parse_lite_chosen(body) {
                         let _ = note_proxy.send_event(UserEvent::LiteChosen { tab: id });
@@ -4302,7 +4153,7 @@ impl App {
                     .lock()
                     .map(|set| set.contains(&id))
                     .unwrap_or(false);
-                // Shield page-state (AUDIT V21): WebView2 raises
+                // Shield page-state : WebView2 raises
                 // NavigationStarting for the MAIN frame only, so
                 // every URL seen here is a main-frame target —
                 // record it for the request handler's main-frame
@@ -4311,7 +4162,7 @@ impl App {
                     nav_shield.set_pending_main(id, &url);
                 }
                 // Start-page action links (the legacy transport —
-                // AUDIT V17-1: clicks now travel by IPC, anchors
+                // clicks now travel by IPC, anchors
                 // remain as the fallback) are forwarded UNDECIDED
                 // to the single dispatch in `core::action`. This
                 // handler only classifies: an action URL from the
@@ -4367,7 +4218,7 @@ impl App {
                 // instead, through the same events the
                 // Ctrl+J / Ctrl+H accelerators send.
                 //
-                // AUDIT 0.41.1 (Front E F1): the funnel is
+                // the funnel is
                 // gated to MANAGED tabs. The downloads and
                 // history tabs returned above, so the start
                 // tab is the only managed tab that can reach
@@ -4415,7 +4266,7 @@ impl App {
                     // The start tab may (re)load only the start page.
                     return url == START_URL || url == "pico://start/";
                 }
-                // AUDIT 0.31 (A6-F2): same-tab credentialed
+                // same-tab credentialed
                 // navigations. Through 0.30 only popup/new-window
                 // credentialed URLs were denied — a page could
                 // navigate its OWN tab to
@@ -4493,7 +4344,7 @@ impl App {
                 // dropped file:// itself.
                 true
             })
-            // Sign-in flows and window.open (AUDIT V22-10/15): the
+            // Sign-in flows and window.open : the
             // handler forwards the target undecided; the event
             // loop takes the pure routing decision in
             // `core::addr::route_new_window`. Deny here only stops
@@ -4509,7 +4360,7 @@ impl App {
             .with_devtools(true)
             .with_bounds(rect)
             .with_visible(false);
-        // Pin the WebView2 browser arguments (AUDIT V18-2). The
+        // Pin the WebView2 browser arguments. The
         // pinned string is byte-identical to the default wry
         // substituted in v17 — the change is that it is now Pico's
         // own tested constant, not a framework default nobody
@@ -4521,7 +4372,31 @@ impl App {
             use wry::WebViewBuilderExtWindows;
             builder.with_additional_browser_args(pico_core::core::media::PICO_BROWSER_ARGS)
         };
-        // Shield document script (AUDIT V21, contents V23):
+        // Share ONE WebView2 environment across all views
+        // (revamp 01 G2/R2): without this, wry mints a
+        // fresh ICoreWebView2Environment object for every
+        // view — same user-data folder and identical
+        // options, so the same process group, but a full
+        // environment-creation wait inside every tab build
+        // and a divergence from Microsoft's stated
+        // tabbed-app pattern. The environment is the
+        // chrome's, adopted at startup (and re-adopted on
+        // chrome recreation); when none is held (a build
+        // before adoption — not a startup shape, kept as a
+        // safe fallback) wry creates one as before. The
+        // identical-args discipline above is unchanged:
+        // environments over one folder must agree on
+        // options, and now there is only one environment
+        // for them to agree on.
+        #[cfg(windows)]
+        let builder = match &self.shared_env {
+            Some(env) => {
+                use wry::WebViewBuilderExtWindows;
+                builder.with_environment(env.clone())
+            }
+            None => builder,
+        };
+        // Shield document script :
         // when the compiled script exists and the Shield is on,
         // it rides as a document-start script on every frame of
         // this content view (never the chrome view). The script
@@ -4538,7 +4413,7 @@ impl App {
         } else {
             builder
         };
-        // Lite play gate (AUDIT V29, A2-F4): when Lite is on at
+        // Lite play gate : when Lite is on at
         // build, the gate ALSO rides as a document-start script
         // — main frame only (it is a top-document law; subframe
         // players are the documented A2-F10 limitation), chained
@@ -4562,7 +4437,36 @@ impl App {
         let view = builder
             .build_as_child(&*self.window)
             .map_err(|e| e.to_string())?;
-        harden_webview_profile(&view, "content");
+        // Revamp2: paint the container's erase background
+        // with the theme surface (research 07) — the
+        // container is the presenter of every pre-commit
+        // frame this view will ever have.
+        install_container_paint(&view);
+        // Revamp2: the controller is told it is visible
+        // from birth, so it composes its first frame while
+        // its HWND is still hidden (the HWND half alone
+        // decides screen presence — see the presentation
+        // layer helpers). wry's init set it FALSE (the
+        // builder's `.with_visible(false)`); this is the
+        // one sanctioned flip, and tab switches never
+        // touch the controller half again — only the
+        // delayed real hide and the gate's re-assert do.
+        controller_set_visible(&view, true);
+        // Revamp 01 G8: profile hardening is once per
+        // PROFILE, not once per view — with the shared
+        // environment every view sits on the chrome's
+        // profile, which the chrome's own hardening at
+        // startup (and at every recreation) already
+        // covered. Only the no-shared-environment fallback
+        // still hardens per view, as before.
+        #[cfg(windows)]
+        let profile_hardened = self.shared_env.is_some();
+        #[cfg(not(windows))]
+        let profile_hardened = false;
+        if !profile_hardened {
+            harden_webview_profile(&view, "content");
+        }
+        attach_process_failed(&view, Some(id), self.proxy.clone());
         attach_panel_focus_close(&view, id, self.proxy.clone());
         attach_downloads_shortcut(&view, self.proxy.clone());
         attach_nav_settled(&view, id, self.proxy.clone());
@@ -4581,16 +4485,34 @@ impl App {
         Ok(view)
     }
 
+    /// The tab count the cap judges: real tabs only — the
+    /// parked spare rides in the same vec but is not a tab
+    /// the user opened, and must never be the reason an
+    /// open is refused. (warm_spare's slot check is the one
+    /// deliberate exception: it counts the whole vec,
+    /// because the spare itself needs a slot.)
+    fn tab_count_for_cap(&self) -> usize {
+        self.tabs.iter().filter(|t| !t.parked).count()
+    }
+
     fn add_tab(&mut self, url: &str, is_start: bool, activate: bool) -> u64 {
-        if self.tabs.len() >= MAX_TABS {
+        // Revamp2: the cap counts REAL tabs (tab_count_for_cap).
+        if self.tab_count_for_cap() >= MAX_TABS {
             log::error(&format!(
                 "tab cap ({MAX_TABS}) reached; refusing to open {}",
                 redact_url(url)
             ));
-            self.push_state(false);
+            // Polish F9: a refused open must be VISIBLE — the
+            // snapshot otherwise does not change and the push
+            // is gated away, so the refusal rides the shell
+            // notice through the existing toast pill.
+            self.set_shell_notice(
+                "tab-cap",
+                &format!("({MAX_TABS}) — close a tab to open another."),
+            );
             return 0;
         }
-        // AUDIT 0.33: `is_allowed_navigation_url` (core::addr)
+        // `is_allowed_navigation_url` (core::addr)
         // pattern-matches the start URL specifically and does
         // not know `pico://downloads` yet — the Downloads page
         // is admitted here, in the shell, under the same
@@ -4608,10 +4530,10 @@ impl App {
         self.next_tab_id += 1;
         // Was the Shield's cosmetic script available as a
         // document-start script for this build? (Same predicate
-        // build_content_view applies; AUDIT V21.)
+        // build_content_view applies;
         let doc_start_script = self.shield.on.load(std::sync::atomic::Ordering::Relaxed)
             && self.shield.document_script().is_some();
-        // AUDIT 0.31 (A6-F2): a new tab's initial load is
+        // a new tab's initial load is
         // shell-initiated — record the expectation BEFORE the
         // view is built (the navigation handler fires for the
         // initial load during construction). Every caller of
@@ -4621,6 +4543,14 @@ impl App {
         // pre-gated by route_new_window, which already denies
         // credentialed URLs, so this can never bless one.
         self.expect_nav(id, url);
+        // Perf (Lane D, F4): a new start tab's view build
+        // serves the start page from the shared mirror —
+        // rebuild the mirror FIRST when it went stale while
+        // no start tab was live, so the serve-time INIT bake
+        // is current, not just the live push that follows.
+        if is_start && self.nav_mirror_dirty {
+            self.push_nav_to_start_tabs(true);
+        }
         let (view, failed) = match self.build_content_view(id, url, is_start) {
             Ok(v) => (Some(v), None),
             Err(why) => {
@@ -4645,7 +4575,11 @@ impl App {
                 .unwrap_or_else(|p| p.into_inner())
                 .insert(id);
         }
-        self.tabs.push(Tab {
+        // Revamp2: the parked spare (when one exists) is
+        // always the LAST record — a new real tab inserts
+        // BEFORE it, so strip indices and vec indices stay
+        // the same thing for every real tab.
+        let new_tab = Tab {
             id,
             view,
             failed,
@@ -4665,10 +4599,20 @@ impl App {
             commit_started: false,
             adopted: false,
             pending_visit: navstore::PendingVisit::new(),
+            typed_next: false,
             pending_chain: Vec::new(),
             pending_adopted: false,
+            proc_failed: false,
             reveal_pending: !failed_flag,
-        });
+            parked: false,
+            hwnd_shown: false,
+            presented_once: false,
+            vis_seq: 0,
+        };
+        match self.tabs.iter().position(|t| t.parked) {
+            Some(parked_at) => self.tabs.insert(parked_at, new_tab),
+            None => self.tabs.push(new_tab),
+        }
         // Seed the Shield's page-state for this tab: the initial
         // URL is both the pending main-frame target and (until the
         // first commit says otherwise) the page context.
@@ -4677,6 +4621,27 @@ impl App {
         if activate {
             self.activate(id, false);
         }
+        // Revamp 01 G7/R6: a tab that opens in the
+        // BACKGROUND starts at the Low memory target — it
+        // was built hidden and nothing has shown it, so
+        // the hide loop never saw it. Its activation
+        // restores Normal through the plan's ShowNow arm.
+        if self.active != id {
+            if let Some(v) = self.tabs.iter().find(|t| t.id == id).and_then(|t| t.view()) {
+                set_view_memory_level(v, true);
+            }
+            // Revamp2: a tab born in the background arms
+            // the same delayed real hide as a retired one —
+            // if it is still unshown REAL_HIDE_DELAY from
+            // now, its controller gets the real hide too.
+            // (The spare is exempted by the verdict itself.)
+            self.arm_real_hide(id);
+        }
+        // ROUND 3 (notice channel): a tab open actually
+        // succeeded — a standing tab-cap notice is stale
+        // and clears deterministically (tab-cap kind only;
+        // the push below carries the clear).
+        self.clear_shell_notice_kind("tab-cap");
         self.push_state(false);
         id
     }
@@ -4696,6 +4661,15 @@ impl App {
                 let tab = &mut self.tabs[idx];
                 tab.view = Some(v);
                 tab.failed = None;
+                // Polish F4: a rebuilt view is FRESH — its
+                // native history has exactly one entry (the
+                // URL it was built with). Reset the tab's
+                // TabHistory model to a fresh single-entry
+                // model for it, so Back/Forward stop claiming
+                // traversals the new view cannot make. The
+                // first commit of the rebuilt view seeds the
+                // entry through the ordinary commit path.
+                tab.hist = TabHistory::new();
                 // 0.41.3: a retry-built view is FRESH like a
                 // new tab's — it has never composed a frame.
                 // It reveals on its first page-load event
@@ -4711,6 +4685,12 @@ impl App {
             Err(why) => {
                 log::error(&format!("tab {id} webview retry failed: {why}"));
                 self.tabs[idx].failed = Some(why);
+                // ROUND 3 VIS-2: the active tab just became
+                // view-less — retire the others for it now
+                // (see visglue::retire_others_for_viewless_active).
+                if self.active == id {
+                    self.retire_others_for_viewless_active();
+                }
             }
         }
         let is_active = self.active == id;
@@ -4723,12 +4703,26 @@ impl App {
             // Through 0.41.2 this arm showed the view at once,
             // presenting an unpainted controller.
             self.layout();
+            // Revamp 02 G4/R4: the retry-built view is
+            // reveal-pending on the ACTIVE tab — the same
+            // watchdog the activation path arms.
+            self.arm_reveal_watchdog(id);
+        } else {
+            // Revamp2: a background retry is born hidden
+            // like a background add — Low now, and the
+            // delayed real hide armed for if it stays
+            // unshown (the parked spare never reaches this
+            // path; its failures discard instead).
+            if let Some(v) = self.tabs[idx].view() {
+                set_view_memory_level(v, true);
+            }
+            self.arm_real_hide(id);
         }
         self.push_state(false);
     }
 
     /// Move a tab's root pointer, releasing the old root first when
-    /// this tab held a reference on it (AUDIT M2). The new root is
+    /// this tab held a reference on it. The new root is
     /// *borrowed* (reload scoping only) until explicitly held.
     fn set_tab_root(&mut self, idx: usize, new_root: Option<u64>) {
         let old_root = self.tabs[idx].root_id;
@@ -4759,9 +4753,12 @@ impl App {
     /// The tabs' view facts for the pure visibility plan
     /// (0.41.3, `core::visibility`): the shell's only
     /// translation of its live tab records into plan inputs.
+    /// Revamp2: the parked spare is excluded — it is not a
+    /// tab a plan may show, hide or retire against.
     fn view_facts(&self) -> Vec<TabViewFact> {
         self.tabs
             .iter()
+            .filter(|t| !t.parked)
             .map(|t| TabViewFact {
                 id: t.id,
                 paint: if t.view.is_none() {
@@ -4775,110 +4772,16 @@ impl App {
             .collect()
     }
 
-    /// Hide every tab's view except `except`'s, right now.
-    /// The immediate-retire step of the visibility plan
-    /// (failed targets) and the body of the deferred retire
-    /// event arm share this one loop — note it is keyed by
-    /// tab id at EXECUTION time, never a single pass that
-    /// also shows (that was the 0.41.2 flash shape).
-    fn hide_views_except(&mut self, except: u64) {
-        for t in &self.tabs {
-            if t.id != except {
-                if let Some(v) = t.view() {
-                    let _ = v.set_visible(false);
-                }
-            }
-        }
-    }
-
-    /// Execute one visibility plan's steps in order
-    /// (0.41.3). `target` is the tab the plan was made for:
-    /// the deferred retire posts it as the exception, and
-    /// the retire arm re-validates it against the then-
-    /// current active tab.
-    fn exec_vis_plan(&mut self, plan: &[VisStep], target: u64) {
-        for step in plan {
-            match step {
-                VisStep::ShowNow(id) => {
-                    if let Some(v) = self
-                        .tabs
-                        .iter()
-                        .find(|t| t.id == *id)
-                        .and_then(|t| t.view())
-                    {
-                        let _ = v.set_visible(true);
-                    }
-                }
-                VisStep::RevealOnFirstLoad(id) => {
-                    if let Some(t) = self.tab_mut(*id) {
-                        t.reveal_pending = true;
-                    }
-                }
-                VisStep::RetireOthersDeferred => {
-                    let _ = self
-                        .proxy
-                        .send_event(UserEvent::RetireViews { except: target });
-                }
-                VisStep::RetireOthersImmediate => {
-                    self.hide_views_except(target);
-                }
-            }
-        }
-    }
-
-    /// The deferred retire event arm (0.41.3): hide every
-    /// view that is not the CURRENT active tab's. A retire
-    /// posted by an activation that a newer activation has
-    /// since superseded does nothing — the newer activation
-    /// posted its own retire, and hiding everything except
-    /// the STALE target would hide the tab the user is now
-    /// looking at. Tabs that vanished since the post (the
-    /// closed tab of an active-tab close, above all) are
-    /// simply not in the vec anymore: tolerated by
-    /// construction.
-    fn retire_views(&mut self, except: u64) {
-        if self.active != except {
-            return;
-        }
-        self.hide_views_except(except);
-    }
-
-    /// Reveal a reveal-pending tab (0.41.3): called from
-    /// `on_page_load` (Started AND Finished — whichever
-    /// arrives first for the tab) and from the
-    /// NavigationSettled arm (the failure resolution: a
-    /// navigation refused at NavigationStarting produces no
-    /// page-load event, but its completion verdict still
-    /// arrives, and the pending tab must not strand the
-    /// previous view forever). The flag clears in every
-    /// case; the show happens only when the tab is the
-    /// active one, under `core::visibility::reveal_plan`.
-    /// A pending tab whose load starts in the background
-    /// becomes an ordinary background tab — its later
-    /// activation shows it under the painted arm, and no
-    /// future load event is needed (or waited for) to make
-    /// that activation work.
-    fn reveal_pending_tab(&mut self, id: u64) {
-        let Some(idx) = self.tab_index(id) else {
-            return;
-        };
-        if !self.tabs[idx].reveal_pending {
-            return;
-        }
-        let is_active = self.active == id;
-        let plan = visibility::reveal_plan(&self.view_facts(), id, is_active);
-        self.tabs[idx].reveal_pending = false;
-        if !plan.is_empty() {
-            // Bounds correct before presentation, as in
-            // activate: the layout pass targets the ACTIVE
-            // tab, which this tab is (the plan is empty
-            // otherwise).
-            self.layout();
-            self.exec_vis_plan(&plan, id);
-            log::info(&format!(
-                "tab visibility: fresh tab {id} revealed on first load"
-            ));
-        }
+    /// The real (non-parked) tab ids in vec order
+    /// (revamp2): the close-successor arithmetic's input —
+    /// the parked spare is never a close successor (it is
+    /// adopted explicitly, by the last-tab path only).
+    fn real_tab_ids(&self) -> Vec<u64> {
+        self.tabs
+            .iter()
+            .filter(|t| !t.parked)
+            .map(|t| t.id)
+            .collect()
     }
 
     fn activate(&mut self, id: u64, focus_content: bool) {
@@ -4905,6 +4808,11 @@ impl App {
             // A tab menu names ONE tab (0.41.0): a switch
             // retires it, like the panels above.
             self.tab_menu = None;
+            // Polish F3: the CONTENT context menu retires on
+            // a switch too — its Back/Forward/Reload picks run
+            // against the ACTIVE tab, so a menu surviving a
+            // switch would navigate the wrong tab.
+            self.context_menu = None;
         }
         // 0.41.3: activating a DIFFERENT tab retires every
         // other tab's reveal-pending flag — a pending tab
@@ -4913,7 +4821,11 @@ impl App {
         // its load, whenever it starts, finds the flag
         // already clear and changes nothing visible).
         for t in &mut self.tabs {
-            if t.id != id {
+            // Revamp2: the parked spare is NOT cleared —
+            // its reveal-pending flag is what keeps its
+            // adoption verdict honest until its own first
+            // load proves it (see `adopt_spare`).
+            if t.id != id && !t.parked {
                 t.reveal_pending = false;
             }
         }
@@ -4934,6 +4846,14 @@ impl App {
         let plan = visibility::activation_plan(&self.view_facts(), id);
         let shown_now = plan.contains(&VisStep::ShowNow(id));
         self.exec_vis_plan(&plan, id);
+        // Revamp 02 G4/R4: a fresh target waits for its
+        // first load event — arm the reveal watchdog so a
+        // navigation that never starts AND never settles
+        // cannot strand the previous view on screen
+        // forever (see `arm_reveal_watchdog`).
+        if plan.contains(&VisStep::RevealOnFirstLoad(id)) {
+            self.arm_reveal_watchdog(id);
+        }
         if focus_content && shown_now {
             if let Some(tab) = self.active_tab() {
                 if let Some(v) = tab.view() {
@@ -4952,6 +4872,19 @@ impl App {
             self.exec_dl_effects(effects);
         }
         self.push_state(false);
+        // Perf (Lane D, F2a/F4): activation is the refresh
+        // guarantee for surfaces whose live pushes are now
+        // active-only / early-outed. A history tab that
+        // becomes active is force-pushed the current
+        // history payload here; a start tab whose shared
+        // mirror went stale while no start tab was live is
+        // rebuilt and pushed here.
+        if self.tabs.iter().any(|t| t.id == id && t.is_history) {
+            self.push_history_page(true);
+        }
+        if self.nav_mirror_dirty && self.tabs.iter().any(|t| t.id == id && t.is_start) {
+            self.push_nav_to_start_tabs(true);
+        }
     }
 
     fn close_tab(&mut self, id: u64) {
@@ -4963,6 +4896,36 @@ impl App {
         if self.tab_menu.as_ref().map(|m| m.tab) == Some(id) {
             self.tab_menu = None;
         }
+        // Polish F3: the content context menu dies with ANY
+        // close, exactly like the tab menu — a surviving menu
+        // would act on whatever tab becomes active.
+        self.context_menu = None;
+        // Revamp 02 G2/R1: the undo-close record, captured
+        // BEFORE anything about the tab changes. The
+        // screen is the tab's own new-Pico plan
+        // (`core::tabcmd::closed_tab_recordable`): a URL
+        // that may not cross to a new process (local-server
+        // token, userinfo, query/fragment secret) is never
+        // recorded, and an internal page has no openable
+        // URL to record. The one-shot suppression is the
+        // new-Pico MOVE's: that close is a handoff, not a
+        // close, and the flag is consumed here whether or
+        // not the record would have passed the screen.
+        let suppress_record = std::mem::take(&mut self.suppress_closed_record);
+        let closed_entry = if suppress_record {
+            None
+        } else {
+            let plan = tabcmd::new_pico_plan(&self.new_pico_facts(&self.tabs[idx]));
+            if tabcmd::closed_tab_recordable(plan) {
+                Some(tabcmd::ClosedTabEntry {
+                    url: self.tabs[idx].url.clone(),
+                    title: self.tabs[idx].title.clone(),
+                    index: idx,
+                })
+            } else {
+                None
+            }
+        };
         let was_active = self.active == id;
         // Per-tab cleanup that does NOT involve the view
         // (0.41.3: unchanged semantics, unchanged position —
@@ -4971,24 +4934,35 @@ impl App {
         self.shield.forget_tab(id);
         self.lite.clear_chosen(id);
         self.stats.forget_tab(id);
+        // The download coordinator's capture records and
+        // the process-recovery attempt record for this tab
+        // die with it too — neither is reachable once the
+        // tab is gone, and tab ids are never reused.
+        self.dl.forget_tab(id);
+        self.proc_recovery.remove(&id);
         // 0.41.2: a visit still pending its verdict
         // records before the tab goes — the page
         // committed and displayed, and its verdict can
         // no longer arrive once the view is gone.
-        // AUDIT 0.41.3: the pending set is the id-keyed
+        // the pending set is the id-keyed
         // candidate queue — flush ALL of it, each record
         // carrying the tab's settled title (A-F4).
-        for url in self.tabs[idx].pending_visit.flush_all() {
-            self.record_visit_and_title(idx, &url);
+        for rec in self.tabs[idx].pending_visit.flush_all() {
+            self.record_visit_and_title(idx, &rec.url, rec.typed, None);
         }
-        // AUDIT 0.32.1 (P3-5): the media probe budget's per-tab
+        // Revamp 03 (R4): tab close is a nav-save flush
+        // point — the records above (and any coalesced
+        // mutation still pending) persist now, not at
+        // some later window.
+        self.flush_nav_save();
+        // the media probe budget's per-tab
         // entry was the one per-tab map never forgotten here —
         // closed tab ids accumulated for the app's lifetime.
         self.probe_budget
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .forget_tab(id);
-        // AUDIT 0.32.1 (P3-1/P3-3): the per-tab navigation
+        // the per-tab navigation
         // expectation and adoption marker die with the tab.
         self.expected_nav
             .lock()
@@ -5010,7 +4984,11 @@ impl App {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(&id);
-        if was_active && self.tabs.len() > 1 {
+        // Revamp2: the branch arithmetic counts REAL tabs —
+        // the parked spare (always the vec's last record)
+        // is not a successor candidate and must not make a
+        // one-real-tab close take the multi-tab branch.
+        if was_active && self.tabs.iter().filter(|t| !t.parked).count() > 1 {
             // 0.41.3: activate the successor FIRST, while the
             // closing tab (and its view) still exists — the
             // successor is shown under the new visibility
@@ -5022,7 +5000,10 @@ impl App {
             // The successor is core's pure arithmetic over
             // the CURRENT vec (core::visibility), the same
             // neighbour the old post-removal index picked.
-            let ids: Vec<u64> = self.tabs.iter().map(|t| t.id).collect();
+            // Revamp2: the arithmetic runs over the REAL
+            // tab ids — the parked spare is never a close
+            // successor.
+            let ids: Vec<u64> = self.real_tab_ids();
             if let Some(next) = visibility::successor_after_close(&ids, id) {
                 self.activate(next, true);
             }
@@ -5036,7 +5017,14 @@ impl App {
             // the dying view stays on screen until the new
             // start page's first load reveals its tab. Only
             // then is the old record removed, below.
-            let new_id = self.add_tab(START_URL, true, false);
+            // Revamp2: the replacement comes from the spare
+            // pool when a painted spare is parked (its
+            // activation takes the Painted arm — no fresh
+            // reveal wait at all); the create path is the
+            // pool-miss fallback, unchanged.
+            let new_id = self
+                .adopt_spare()
+                .unwrap_or_else(|| self.add_tab(START_URL, true, false));
             if new_id > 0 {
                 self.activate(new_id, false);
             }
@@ -5050,15 +5038,57 @@ impl App {
             self.push_state(false);
             return;
         };
-        let removed = self.tabs.remove(idx); // dropping the WebView closes it
+        let removed = self.tabs.remove(idx);
+        // Revamp 02 R1: the record lands only now, when
+        // the close has actually happened.
+        if let Some(entry) = closed_entry {
+            self.closed_tabs.push(entry);
+        }
         if removed.root_held {
             if let Some(r) = removed.root_id {
                 self.server.release_root(r);
                 self.note_root_maybe_gone(r);
             }
         }
-        drop(removed);
-        if self.tabs.is_empty() {
+        // Revamp2: the record is NOT dropped here. Through
+        // revamp1 this drop ran `controller.Close()` +
+        // `DestroyWindow` synchronously in the close turn —
+        // for an active close, destroying the one surface
+        // that was certainly presenting before its
+        // successor had proven presentation (the blank-
+        // frame failure the deferred destroy exists to
+        // avoid; research 03/09). The
+        // record moves to the graveyard instead; its view
+        // is hidden and destroyed by `drain_graveyard` once
+        // the successor's gate releases (or, for a
+        // background close whose handover is already
+        // settled, on the next turn via DestroyDying).
+        let settled = !was_active;
+        // Polish F13: when the successor has NO view (a failed
+        // tab), its activation plan retires others immediately
+        // and no presentation gate will ever fire for it — so
+        // nothing would ever settle this handover. Treat the
+        // handover as settled in that case too: the DestroyDying
+        // posted below (after activation has settled, on the
+        // next turn) destroys the parked closing view instead
+        // of leaking it until an unrelated switch.
+        let successor_has_no_view = self
+            .tabs
+            .iter()
+            .find(|t| t.id == self.active)
+            .map(|t| t.view.is_none())
+            .unwrap_or(false);
+        let settled = settled || (was_active && successor_has_no_view);
+        self.graveyard.push(DyingTab {
+            successor: self.active,
+            handover_settled: settled,
+            parked_at: Instant::now(),
+            tab: removed,
+        });
+        if settled {
+            let _ = self.proxy.send_event(UserEvent::DestroyDying { id });
+        }
+        if !self.tabs.iter().any(|t| !t.parked) {
             // Defensive only: the active paths above both
             // guarantee a successor or a replacement exists,
             // and a background close cannot empty the vec
@@ -5070,16 +5100,186 @@ impl App {
         self.push_state(false);
     }
 
-    fn cycle_tab(&mut self, dir: i32) {
-        if self.tabs.len() < 2 {
+    // -- The spare pool (revamp2) ---------------------------
+
+    /// Adopt the parked spare, when it is adoptable
+    /// (`core::visibility::spare_adoptable`: a live view
+    /// whose start page has presented). Returns the
+    /// adopted tab's id; the caller runs the ordinary
+    /// activation (and, for a URL open, the start-tab
+    /// conversion). A FAILED spare is discarded and a
+    /// re-warm posted — a dead renderer is never adopted.
+    /// A FRESH spare (still loading its start page) is
+    /// left parked and the caller falls back to the
+    /// create path. Adoption posts the replenishment
+    /// warm — deferred to a later turn, never built
+    /// inside the click that consumed the spare.
+    fn adopt_spare(&mut self) -> Option<u64> {
+        let pidx = parked_index(&self.tabs)?;
+        let (id, failed, adoptable) = {
+            let t = &self.tabs[pidx];
+            (
+                t.id,
+                t.failed.is_some(),
+                visibility::spare_adoptable(t.view.is_some(), t.reveal_pending),
+            )
+        };
+        if failed {
+            let dead = self.tabs.remove(pidx);
+            log::error(&format!(
+                "spare: parked tab={} failed before adoption; discarded, re-warming",
+                dead.id
+            ));
+            drop(dead);
+            let _ = self.proxy.send_event(UserEvent::WarmSpare);
+            return None;
+        }
+        if !adoptable {
+            return None;
+        }
+        if let Some(t) = self.tab_mut(id) {
+            t.parked = false;
+        }
+        log::info(&format!("spare: adopted tab={id} (painted start tab)"));
+        let _ = self.proxy.send_event(UserEvent::WarmSpare);
+        Some(id)
+    }
+
+    /// The new-tab funnel (revamp2): every user-facing
+    /// open that used to create a fresh start tab goes
+    /// through here — adopt the spare when one is ready,
+    /// create otherwise (a pool miss is today's path,
+    /// never a wait). A plain open activates the adopted
+    /// spare under the ordinary plan (it takes the
+    /// Painted arm: open collapses into switch). A URL
+    /// open adopts, activates, then converts the start
+    /// tab onto the URL through the ordinary conversion —
+    /// the spare's painted start frame covers the load
+    /// under the presentation gate.
+    fn open_new_tab(&mut self, url: Option<&str>) -> u64 {
+        self.open_new_tab_mode(url, false)
+    }
+
+    /// Polish F1 (UX): the new-tab funnel with an open
+    /// disposition. `background` = create + load, do NOT
+    /// activate (Ctrl+click / middle-click semantics). A
+    /// background plain open adopts the spare WITHOUT
+    /// activating it (adoption is just un-parking); a
+    /// background URL open takes the create path directly —
+    /// spare conversion is activation-bound (it converts the
+    /// ACTIVE start tab), so this is the pool-miss shape.
+    fn open_new_tab_mode(&mut self, url: Option<&str>, background: bool) -> u64 {
+        match url {
+            None => {
+                if let Some(id) = self.adopt_spare() {
+                    if !background {
+                        self.activate(id, true);
+                    } else {
+                        // ROUND 3 VIS-S1: background adoption
+                        // only un-parks the spare — it was
+                        // exempt from the real hide while
+                        // parked, and no other path arms one
+                        // for it. Bump vis_seq (superseding
+                        // any warm-time arm) and arm the real
+                        // hide now, so the 45 s grace runs
+                        // from adoption, not from warming.
+                        if let Some(t) = self.tab_mut(id) {
+                            t.vis_seq += 1;
+                        }
+                        self.arm_real_hide(id);
+                    }
+                    self.push_state(false);
+                    id
+                } else {
+                    self.add_tab(START_URL, true, !background)
+                }
+            }
+            Some(u) => {
+                if u == START_URL {
+                    return self.open_new_tab_mode(None, background);
+                }
+                if background {
+                    return self.add_tab(u, false, false);
+                }
+                if let Some(id) = self.adopt_spare() {
+                    self.activate(id, true);
+                    self.convert_start_tab(u);
+                    id
+                } else {
+                    // Pool miss = the create path the
+                    // context menu always used: a direct
+                    // tab on the URL.
+                    self.add_tab(u, false, true)
+                }
+            }
+        }
+    }
+
+    /// The WarmSpare arm (revamp2): build the parked
+    /// spare, unless one exists or a warm is in flight
+    /// (idempotent, single-flight). The spare is an
+    /// ordinary background start tab built by `add_tab`,
+    /// flagged parked at birth and left at Memory-Low —
+    /// the one designed exception to the delayed real
+    /// hide, since it has never been shown. With no spare
+    /// present, `add_tab` appends it at the vec end: the
+    /// always-last invariant's home.
+    fn warm_spare(&mut self) {
+        if self.spare_warming || parked_index(&self.tabs).is_some() {
             return;
         }
-        let Some(idx) = self.tabs.iter().position(|t| t.id == self.active) else {
+        if self.tabs.len() >= MAX_TABS {
+            return; // no room even counting the spare slot
+        }
+        self.spare_warming = true;
+        let t0 = Instant::now();
+        let id = self.add_tab(START_URL, true, false);
+        self.spare_warming = false;
+        if id == 0 {
+            return;
+        }
+        if let Some(t) = self.tab_mut(id) {
+            t.parked = true;
+        }
+        log::info(&format!(
+            "spare: warmed tab={id} in {}ms (parked; start page presenting in background)",
+            t0.elapsed().as_millis()
+        ));
+    }
+
+    /// Polish F19/A4: cycle relative to the FOCUSED tab
+    /// (named by the strip's arrow-key handler), wrapping —
+    /// the ARIA tablist pattern: arrows move focus, and the
+    /// newly focused tab is the one activated by the strip.
+    fn cycle_tab_from(&mut self, from: u64, dir: i32) {
+        let ids = self.real_tab_ids();
+        if ids.len() < 2 {
+            return;
+        }
+        let Some(pos) = ids.iter().position(|&t| t == from) else {
+            return self.cycle_tab(dir);
+        };
+        let n = ids.len() as i32;
+        let next = ((pos as i32 + dir).rem_euclid(n)) as usize;
+        let id = ids[next];
+        self.activate(id, true);
+    }
+
+    fn cycle_tab(&mut self, dir: i32) {
+        // Revamp2: cycling runs over the REAL tabs — the
+        // parked spare is not a cycle stop (activating it
+        // would surface an invisible record the strip does
+        // not show).
+        let ids = self.real_tab_ids();
+        if ids.len() < 2 {
+            return;
+        }
+        let Some(pos) = ids.iter().position(|&t| t == self.active) else {
             return;
         };
-        let n = self.tabs.len() as i32;
-        let next = ((idx as i32 + dir).rem_euclid(n)) as usize;
-        let id = self.tabs[next].id;
+        let n = ids.len() as i32;
+        let next = ((pos as i32 + dir).rem_euclid(n)) as usize;
+        let id = ids[next];
         self.activate(id, true);
     }
 
@@ -5108,8 +5308,8 @@ impl App {
         self.push_state(true);
     }
 
-    /// Drag-to-reorder (0.41.0; named-neighbour form
-    /// AUDIT 0.41.3, Front B B-3): the strip names the
+    /// Drag-to-reorder (0.41.0; named-neighbour form):
+    /// the strip names the
     /// NEIGHBOUR tab the dragged tab should land
     /// immediately before (`before`; `None` = the end of
     /// the strip) — never a bare gap index, which named a
@@ -5125,7 +5325,11 @@ impl App {
             log::error(&format!("tab move: tab={id} decision=deny reason=tab-gone"));
             return;
         };
-        let ids: Vec<u64> = self.tabs.iter().map(|t| t.id).collect();
+        // Revamp2: the neighbour math runs over the REAL
+        // ids — the parked spare is not a strip neighbour,
+        // and because it is always the vec's last record,
+        // a real subsequence index IS the vec index.
+        let ids: Vec<u64> = self.real_tab_ids();
         let Some(fin) = tabcmd::final_from_neighbor(&ids, id, before) else {
             log::error(&format!(
                 "tab move: tab={id} before={before:?} decision=deny reason=neighbour-not-found"
@@ -5144,7 +5348,11 @@ impl App {
             log::error(&format!("tab move: tab={id} decision=deny reason=tab-gone"));
             return;
         };
-        let Some(fin) = tabcmd::step_final(self.tabs.len(), from, dir) else {
+        // Revamp2: the step clamps at the last REAL tab —
+        // the parked spare rides past it in the vec and is
+        // never a move target.
+        let real_len = self.tabs.iter().filter(|t| !t.parked).count();
+        let Some(fin) = tabcmd::step_final(real_len, from, dir) else {
             log::error(&format!(
                 "tab move: tab={id} dir={dir} decision=deny reason=bad-step"
             ));
@@ -5190,7 +5398,12 @@ impl App {
         };
         self.close_all_panels();
         let plan = tabcmd::new_pico_plan(&self.new_pico_facts(&self.tabs[idx]));
-        let items = tabcmd::tab_menu_items(idx, self.tabs.len(), plan);
+        let items = tabcmd::tab_menu_items(
+            idx,
+            self.tabs.iter().filter(|t| !t.parked).count(),
+            plan,
+            !self.closed_tabs.is_empty(),
+        );
         let menu_h = ctx_menu_h_for(&items);
         let scale = self.window.scale_factor();
         let inner = self.window.inner_size();
@@ -5283,6 +5496,10 @@ impl App {
                     // window tab-less — it opens a start tab
                     // if this was the only one, which is the
                     // honest end state of "moved away").
+                    // Revamp 02 R1: a moved tab is not a
+                    // CLOSED tab — keep it out of the
+                    // undo-close stack.
+                    self.suppress_closed_record = true;
                     self.close_tab(tab_id);
                 }
             }
@@ -5309,7 +5526,61 @@ impl App {
             tabcmd::TabCommand::Move { tab, before } => self.move_tab_before(*tab, *before),
             tabcmd::TabCommand::MoveStep { tab, dir } => self.move_tab_step(*tab, *dir),
             tabcmd::TabCommand::OpenInNewPico { tab } => self.open_tab_in_new_pico(*tab),
+            tabcmd::TabCommand::ReopenClosed => self.reopen_closed_tab(),
         }
+    }
+
+    /// Reopen the most recently closed tab (revamp 02
+    /// G2/R1): pop the closed-tab stack and re-open its
+    /// URL as a fresh tab at the strip index it closed
+    /// from (clamped to the current strip). The reopen is
+    /// an ordinary `add_tab` — fresh-tab reveal rules,
+    /// the tab cap, and the URL allowlist all apply as
+    /// for any new tab; a refusal (the cap, above all)
+    /// puts the entry BACK on the stack rather than
+    /// losing it. The position restore rides the one
+    /// reorder path (`apply_tab_move`), so the record —
+    /// view, history, root — moves as a unit like every
+    /// other reorder. An empty stack is a logged no-op:
+    /// Ctrl+Shift+T with nothing closed does nothing,
+    /// visibly explainable from the log.
+    fn reopen_closed_tab(&mut self) {
+        let Some(entry) = self.closed_tabs.pop() else {
+            log::info("tab reopen: closed-tab stack empty; nothing to reopen");
+            return;
+        };
+        log::info(&format!(
+            "tab reopen: {} (closed at index {})",
+            redact_url(&entry.url),
+            entry.index
+        ));
+        // Revamp2: a painted spare adopts the reopen —
+        // activate + convert, then the same position
+        // restore. A miss is the create path, unchanged.
+        let id = if entry.url == START_URL {
+            self.open_new_tab(None)
+        } else if let Some(sid) = self.adopt_spare() {
+            self.activate(sid, true);
+            self.convert_start_tab(&entry.url);
+            sid
+        } else {
+            self.add_tab(&entry.url, false, true)
+        };
+        if id == 0 {
+            self.closed_tabs.push(entry);
+            log::error("tab reopen: refused (tab cap or allowlist); entry kept on the stack");
+            return;
+        }
+        if let Some(from) = self.tab_index(id) {
+            // The clamp counts REAL tabs (post-open): the
+            // parked spare is never a move target.
+            let real_len = self.tabs.iter().filter(|t| !t.parked).count();
+            let fin = entry.index.min(real_len - 1);
+            if fin != from {
+                self.apply_tab_move(id, from, fin);
+            }
+        }
+        self.push_state(false);
     }
 
     /// One tab body from the CHROME (0.41.0): tab bodies
@@ -5362,7 +5633,7 @@ impl App {
     /// Push the UI state snapshot to the chrome page. Signature-gated:
     /// if the snapshot's content is unchanged, nothing is sent.
     ///
-    /// AUDIT V28 A1-M1: the gate used to be the serialized JSON
+    /// the gate used to be the serialized JSON
     /// itself — every call cloned the themes catalogue and the
     /// Teleport QR matrix and serialized the whole snapshot just
     /// to discover nothing changed, and block events call this
@@ -5372,6 +5643,15 @@ impl App {
     /// actually be sent, when forced, or when the one-shot focus
     /// hint rides it.
     fn push_state(&mut self, force: bool) {
+        // Revamp 03 (R4): push_state runs on every shell
+        // beat, so it is the coalesced nav save's clock —
+        // a dirty store whose window has expired flushes
+        // here even if no further nav mutation arrives.
+        if self.nav_dirty
+            && wall_now_ms().saturating_sub(self.nav_last_save_ms) >= NAV_SAVE_COALESCE_MS
+        {
+            self.flush_nav_save();
+        }
         use std::hash::{Hash, Hasher};
         let (address, can_back, can_forward, active_error) = match self.active_tab() {
             Some(t) => (
@@ -5411,6 +5691,12 @@ impl App {
             t.loading.hash(&mut hasher);
             t.is_start.hash(&mut hasher);
             t.failed.is_some().hash(&mut hasher);
+            t.proc_failed.hash(&mut hasher);
+            // Revamp2: the parked flag rides the signature —
+            // adoption flips it without touching any hashed
+            // field above, and the strip must re-render the
+            // moment the spare becomes a real tab.
+            t.parked.hash(&mut hasher);
         }
         self.active.hash(&mut hasher);
         self.persist.theme.hash(&mut hasher);
@@ -5455,6 +5741,10 @@ impl App {
         self.persist.downloads_speed_limit_kbps.hash(&mut hasher);
         active_error.hash(&mut hasher);
         shield_on.hash(&mut hasher);
+        self.shield_available.hash(&mut hasher);
+        // Polish F9/F11: the shell notice's seq — a new notice
+        // always moves the signature.
+        self.shell_notice.as_ref().map(|n| n.0).hash(&mut hasher);
         blocked_total.hash(&mut hasher);
         blocked_tab.hash(&mut hasher);
         lite_on.hash(&mut hasher);
@@ -5462,7 +5752,7 @@ impl App {
         bookmarked.hash(&mut hasher);
         self.suggest_open.hash(&mut hasher);
         let sig = hasher.finish();
-        // The hint is one-shot (AUDIT V26 D4): it rides exactly
+        // The hint is one-shot : it rides exactly
         // one snapshot, and a gated-out push would strand it — so
         // a set hint forces the send, exactly as before.
         let focus_hint = self.pending_focus_addr;
@@ -5491,6 +5781,10 @@ impl App {
             tabs: self
                 .tabs
                 .iter()
+                // Revamp2: the parked spare is projected OUT
+                // of the strip — the chrome never learns it
+                // exists until adoption unflags it.
+                .filter(|t| !t.parked)
                 .map(|t| TabSnap {
                     id: t.id,
                     title: t.title.clone(),
@@ -5498,12 +5792,17 @@ impl App {
                     loading: t.loading,
                     start: t.is_start,
                     failed: t.failed.is_some(),
+                    proc_failed: t.proc_failed,
                 })
                 .collect(),
             active: self.active,
             theme: self.persist.theme.clone(),
             palette: self.persist.theme_id.clone(),
-            themes: themes_snap(),
+            themes: if self.themes_sent {
+                None
+            } else {
+                Some(themes_snap())
+            },
             palette_open: self.palette_panel_open,
             teleport_open: self.teleport_panel_open,
             address,
@@ -5545,6 +5844,15 @@ impl App {
             }),
             active_error,
             shield_on,
+            shield_available: self.shield_available,
+            shell_notice: self
+                .shell_notice
+                .as_ref()
+                .map(|(seq, kind, text)| ShellNoticeSnap {
+                    seq: *seq,
+                    kind: kind.clone(),
+                    text: text.clone(),
+                }),
             blocked_total,
             blocked_tab,
             lite_on,
@@ -5554,6 +5862,9 @@ impl App {
             version: DISPLAY_VERSION,
         };
         let json = serde_json::to_string(&snap).unwrap_or_else(|_| "{}".to_string());
+        if snap.themes.is_some() {
+            self.themes_sent = true;
+        }
         let _ = self
             .chrome
             .evaluate_script(&format!("window.__pico&&window.__pico({json})"));
@@ -5600,7 +5911,7 @@ impl App {
     /// What the address bar shows for a tab: the file path for locally
     /// served pages (friendlier than the 127.0.0.1 URL), blank for the
     /// start page, the URL otherwise. Derived from the server's
-    /// structured URL parse (AUDIT L14), never substring splitting.
+    /// structured URL parse, never substring splitting.
     fn display_address(&self, tab: &Tab) -> String {
         if tab.is_start {
             return String::new();
@@ -5649,7 +5960,7 @@ impl App {
     }
 
     /// Push the "other listeners" aggregate to live start tabs
-    /// (AUDIT V14-5): one muted count line, never per-port cards.
+    /// : one muted count line, never per-port cards.
     fn push_others_to_start_tabs(&mut self) {
         let n = self.others_count;
         for t in &self.tabs {
@@ -5739,7 +6050,7 @@ impl App {
     fn push_theme_to_internal_tabs(&mut self) {
         // Mode and palette both come from closed sets
         // ("light"/"dark", the palette table).
-        // AUDIT 0.31 (A3-F10): that safety rests entirely on
+        // that safety rests entirely on
         // upstream sanitization, so re-check the closed sets AT
         // the sink: a value outside them (a future state-load
         // regression, a hand-edited state.json) must never
@@ -5876,17 +6187,50 @@ impl App {
 
     // -- Bookmarks + history (0.41.0, Workstream B) ----------------
 
-    /// Persist the nav store (0.41.0): called at every
-    /// mutation point, mirroring `save_state`'s discipline
-    /// (failures logged once per session; the store simply
-    /// does not persist past a failed save).
+    /// Persist the nav store (0.41.0), coalesced
+    /// (revamp 03, R4): called at every mutation point,
+    /// but the write itself is batched — a burst of
+    /// visits (a page load used to cost TWO full
+    /// read-merge-rewrite cycles, one for the visit and
+    /// one for its title follow) now costs at most one
+    /// write per [`NAV_SAVE_COALESCE_MS`]. The write,
+    /// when it happens, is the unchanged merge-on-save:
+    /// a second running Pico (Move to New Window spawns
+    /// one) must not have its records silently erased by
+    /// this process's whole-store write, nor erase ours —
+    /// and deletions in particular still ride the
+    /// in-memory store's tombstones into that merge, so
+    /// coalescing can delay a deletion's persistence by
+    /// the window but can never resurrect what it
+    /// deleted.
     fn save_nav(&mut self) {
-        // AUDIT 0.41.1 (Front B F9): merge-on-save — a
-        // second running Pico (Move to New Window spawns
-        // one) must not have its records silently erased
-        // by this process's whole-store write, nor erase
-        // ours.
-        if let Err(e) = navstore::save_merged(&navstore::nav_path(), &self.nav, wall_now_ms()) {
+        self.nav_dirty = true;
+        if wall_now_ms().saturating_sub(self.nav_last_save_ms) >= NAV_SAVE_COALESCE_MS {
+            self.flush_nav_save();
+        }
+    }
+
+    /// Write the nav store NOW if a coalesced save is
+    /// pending (revamp 03, R4): the flush half of
+    /// `save_nav`, called by the coalesce check itself,
+    /// by `push_state` when the window has expired, and
+    /// unconditionally at the clean-exit points (tab
+    /// close, WinClose, CloseRequested) so a clean exit
+    /// never loses a record.
+    fn flush_nav_save(&mut self) {
+        if !self.nav_dirty {
+            return;
+        }
+        self.nav_dirty = false;
+        self.nav_last_save_ms = wall_now_ms();
+        // Lane D (F1): the adopting save — on success
+        // `self.nav` becomes the merged, sanitized store
+        // that was written, which is what licenses the
+        // stat-guard fast path's direct write next time
+        // (see `core::navstore::save_merged_adopt`).
+        if let Err(e) =
+            navstore::save_merged_adopt(&navstore::nav_path(), &mut self.nav, wall_now_ms())
+        {
             log_nav_save_failure(&e);
         }
     }
@@ -5908,6 +6252,24 @@ impl App {
         self.icons.uri_map()
     }
 
+    /// The start surface's icon map (research 07 §5.5):
+    /// preload only what the start page actually paints —
+    /// bookmarks + the recent tiles. History-only hosts load
+    /// lazily through the full map when the history surface
+    /// opens (`nav_icon_map` via `push_history_page`).
+    fn nav_icon_map_start(&mut self) -> std::collections::HashMap<String, String> {
+        let recent = self.nav.recent(navcmd::RECENT_TILES);
+        let urls: Vec<&str> = self
+            .nav
+            .bookmarks
+            .iter()
+            .map(|b| b.url.as_str())
+            .chain(recent.iter().map(|e| e.url.as_str()))
+            .collect();
+        self.icons.preload(urls);
+        self.icons.uri_map()
+    }
+
     /// The History page's one data shape (0.41.0): the full
     /// entry list as `{entries: [...]}` — the page's stored
     /// init data and every full `__picoSetHistory` push.
@@ -5916,8 +6278,7 @@ impl App {
     /// downloads shape. 0.41.2: entries carry `icon`.
     fn history_init_json(&mut self) -> String {
         let icon_map = self.nav_icon_map();
-        serde_json::json!({ "entries": history_entries_json(&self.nav.history, &icon_map) })
-            .to_string()
+        history_payload_json(&self.nav.history, &icon_map).to_string()
     }
 
     /// Push the History page's data to every live history
@@ -5956,11 +6317,24 @@ impl App {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             data.history_init = json.clone();
+            data.history_init_ready = true;
+            data.nav_history = self.nav.history.clone();
             data.icon_uris = icon_map;
         }
         let safe = json.replace("</", "<\\/");
+        // Perf (Lane D, F2a): only the ACTIVE history tab
+        // receives the push. A background history tab used
+        // to pay the full payload + DOM rebuild on every
+        // recorded navigation in another tab; it now keeps
+        // its last paint and is refreshed when it becomes
+        // active — `activate` force-pushes the history page
+        // for a history tab (see there), and a history tab's
+        // own load finish does the same, so an activated
+        // history tab never shows stale data. The shared
+        // init mirror above is refreshed either way, so a
+        // fresh serve is current too.
         for t in &self.tabs {
-            if t.is_history {
+            if t.is_history && t.id == self.active {
                 if let Some(v) = t.view() {
                     let _ = v.evaluate_script(&format!(
                         "window.__picoSetHistory&&window.__picoSetHistory({safe})"
@@ -6009,8 +6383,24 @@ impl App {
         if !force && sig == self.last_nav_sig {
             return;
         }
+        // Perf (Lane D, F4): with no live start tab there is
+        // nobody to push to — early-out BEFORE building any
+        // JSON or cloning the bookmark/recent mirrors. The
+        // signature is NOT consumed and the mirror is marked
+        // dirty: the mirror is rebuilt when a start surface
+        // actually appears — `add_tab` force-pushes before a
+        // new start tab's view is built (so its serve-time
+        // INIT bake reads the fresh mirror), `activate`
+        // force-pushes a start tab while the mirror is
+        // dirty, and the start page's own bookmarks-list
+        // request force-pushes after load.
+        if !force && !self.tabs.iter().any(|t| t.is_start) {
+            self.nav_mirror_dirty = true;
+            return;
+        }
         self.last_nav_sig = sig;
-        let icon_map = self.nav_icon_map();
+        self.nav_mirror_dirty = false;
+        let icon_map = self.nav_icon_map_start();
         let bookmarks = bookmarks_json(&self.nav.bookmarks, &icon_map).to_string();
         let recent =
             history_entries_json(self.nav.recent(navcmd::RECENT_TILES), &icon_map).to_string();
@@ -6041,7 +6431,7 @@ impl App {
 
     /// Record one committed navigation in the history
     /// store (0.41.0). Called through
-    /// `record_visit_and_title` (AUDIT 0.41.3, A-F4) from
+    /// `record_visit_and_title` from
     /// the NavigationSettled arm when a pending
     /// candidate's verdict confirms it, and from the
     /// pending-candidate flush points (CommitStart, tab
@@ -6053,8 +6443,8 @@ impl App {
     /// other unrecordable URL are refused inside the
     /// store (the recording rules live in
     /// `core::navstore`, nowhere else).
-    fn record_nav_visit(&mut self, url: &str) {
-        // AUDIT 0.41.1 (Front B F12): visits to Pico's
+    fn record_nav_visit(&mut self, url: &str, typed: bool, verdict: Option<(bool, i32)>) {
+        // visits to Pico's
         // own file-server pages (per-session port + root
         // token URLs) are not history — the entry would
         // be a dead link next session, and the start
@@ -6064,7 +6454,16 @@ impl App {
         {
             return;
         }
-        if self.nav.record_visit(url, "", wall_now_ms()) {
+        // Revamp 03 (R2+R3): the record carries the
+        // candidate's typed flag and, on the verdict
+        // path, the verdict itself — the store counts
+        // typed visits and applies the hidden rule.
+        // Verdict-less flush records pass `None` and
+        // count as proven, never hidden.
+        if self
+            .nav
+            .record_visit_full(url, "", wall_now_ms(), typed, verdict)
+        {
             self.nav_rev += 1;
             self.save_nav();
             self.push_nav_to_start_tabs(false);
@@ -6074,7 +6473,7 @@ impl App {
 
     /// Record one visit AND follow the recording tab's
     /// already-settled title into the new entry
-    /// (AUDIT 0.41.3, A-F4): every `PendingVisit` record
+    /// : every `PendingVisit` record
     /// site (verdict, flush, eviction) goes through here
     /// instead of calling `record_nav_visit` bare. The
     /// title follow is what the bare call missed: at
@@ -6085,8 +6484,14 @@ impl App {
     /// settled title (non-empty, not the "Loading…"
     /// placeholder) belongs on the entry now, not only
     /// if a later title event happens to fire for it.
-    fn record_visit_and_title(&mut self, idx: usize, url: &str) {
-        self.record_nav_visit(url);
+    fn record_visit_and_title(
+        &mut self,
+        idx: usize,
+        url: &str,
+        typed: bool,
+        verdict: Option<(bool, i32)>,
+    ) {
+        self.record_nav_visit(url, typed, verdict);
         let title = self.tabs[idx].title.clone();
         if !title.is_empty() && title != "Loading…" {
             self.nav_follow_title(url, &title);
@@ -6126,9 +6531,22 @@ impl App {
                 "nav command: action=bookmark-toggle decision=skip reason=unrecordable url={}",
                 redact_url(&url)
             ));
+            // ROUND 3 (audit 02 F2): when the refusal is
+            // because the address carries a secret
+            // (userinfo, or a secret query/fragment value),
+            // the user gets the bookmark-secret notice —
+            // a silent star on a secret-bearing page read
+            // as a broken star. Other unrecordable shapes
+            // (internal pages, local files) stay log-only.
+            if url_has_userinfo(&url) || tabcmd::has_persisted_secret(&url) {
+                self.set_shell_notice(
+                    "bookmark-secret",
+                    "The address carries a secret, so it isn't saved.",
+                );
+            }
             return;
         }
-        // AUDIT 0.41.1 (Front B F8): the doc above always
+        // the doc above always
         // promised a failed tab is a logged no-op, but
         // only the recordability check ran — a failed tab
         // (no view) bookmarked its dead URL, and a tab
@@ -6143,7 +6561,7 @@ impl App {
             ));
             return;
         }
-        // AUDIT 0.41.1 (Front B F12): Pico's own file-
+        // Pico's own file-
         // server pages carry a per-session port + root
         // token — a bookmark of one is a dead link next
         // session. (The local FILE stays reachable from
@@ -6157,15 +6575,46 @@ impl App {
             ));
             return;
         }
-        let on = self.nav.toggle_bookmark(&url, &title, wall_now_ms());
+        // Polish F11: the outcome is distinguishable — a cap
+        // refusal is not an un-bookmark, and it gets feedback
+        // through the shell notice instead of a silent star.
+        let outcome = self
+            .nav
+            .toggle_bookmark_outcome(&url, &title, wall_now_ms());
+        let on = outcome == navstore::BookmarkOutcome::Added;
         self.nav_rev += 1;
         log::info(&format!(
-            "nav command: action=bookmark-toggle decision=ok bookmarked={on} url={}",
+            "nav command: action=bookmark-toggle decision=ok bookmarked={on} outcome={outcome:?} url={}",
             redact_url(&url)
         ));
         self.save_nav();
         self.push_state(true);
         self.push_nav_to_start_tabs(false);
+        if outcome == navstore::BookmarkOutcome::RefusedCap {
+            self.set_shell_notice(
+                "bookmark-cap",
+                "(1,000) — remove a bookmark to add another.",
+            );
+        } else if outcome == navstore::BookmarkOutcome::Unrecordable {
+            // ROUND 3 (audit 02 F2): the Unrecordable
+            // outcome got no feedback at all — the star
+            // silently did nothing. Same notice as the
+            // secret-bearing early refusal above.
+            self.set_shell_notice(
+                "bookmark-secret",
+                "The address carries a secret, so it isn't saved.",
+            );
+        } else if outcome == navstore::BookmarkOutcome::Added {
+            // ROUND 3 (notice channel): a bookmark actually
+            // landed — any standing bookmark notice (cap or
+            // secret kind) is stale and clears; a tab-cap
+            // notice is a different kind and survives.
+            let cleared = self.clear_shell_notice_kind("bookmark-cap")
+                || self.clear_shell_notice_kind("bookmark-secret");
+            if cleared {
+                self.push_state(true);
+            }
+        }
     }
 
     /// Execute one parsed nav command whose surface gate
@@ -6191,10 +6640,16 @@ impl App {
             C::HistorySearch { query } => {
                 let entries = self.nav.search_history(query);
                 let icon_map = self.nav_icon_map();
-                let payload = serde_json::json!({
-                    "entries": history_entries_json(&entries, &icon_map),
-                    "query": query,
-                });
+                // Lane D (F2b): the search answer rides the
+                // same v2 side-map shape as the full payload,
+                // plus its query tag.
+                let mut payload = history_payload_json(&entries, &icon_map);
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert(
+                        "query".to_string(),
+                        serde_json::Value::String(query.clone()),
+                    );
+                }
                 let safe = payload.to_string().replace("</", "<\\/");
                 if let Some(t) = tab_id.and_then(|id| self.tabs.iter().find(|t| t.id == id)) {
                     if let Some(v) = t.view() {
@@ -6216,6 +6671,24 @@ impl App {
                 if !self.nav.history.is_empty() {
                     self.nav.clear_history(wall_now_ms());
                     self.nav_rev += 1;
+                    // Polish F15: Clear History also clears
+                    // the closed-tab stack — the session's
+                    // revisitable list of closed pages must not
+                    // survive an explicit clear. Per-tab
+                    // back/forward stacks STAY: that is the
+                    // mainstream convention (a clear empties
+                    // the stored history, not the live session's
+                    // traversal state) — recorded here as a
+                    // deliberate decision.
+                    self.closed_tabs.clear();
+                    // Polish F14 (flow B): visits still pending
+                    // their verdict at the clear belong to the
+                    // cleared history — drop every tab's pending
+                    // candidates now, so a later flush cannot
+                    // record them past the watermark.
+                    for t in &mut self.tabs {
+                        let _ = t.pending_visit.flush_all();
+                    }
                     self.save_nav();
                     self.push_history_page(true);
                     self.push_nav_to_start_tabs(false);
@@ -6441,7 +6914,7 @@ impl App {
         // panel changes; the notice had no such hook in
         // 0.33's field writes either — its show/retire
         // helpers called layout() directly).
-        // AUDIT 0.34.2: the popover's height claim moves with
+        // the popover's height claim moves with
         // the task list too — a task added/removed or an
         // error row appearing while the panel is open changes
         // the implied extension without any notice flip, and
@@ -6465,7 +6938,7 @@ impl App {
     /// the fate's state half where the capture is
     /// concerned — these run the view/history half).
     ///
-    /// AUDIT 0.34.1 (field addition): each executed fate
+    /// each executed fate
     /// logs exactly one `download tab fate: …` line, at
     /// the point of commitment inside its arm (see the
     /// RestoreTo / GoBack notes) — through 0.34 a fate
@@ -6476,7 +6949,7 @@ impl App {
         match fate {
             TabFate::None => {}
             TabFate::RestoreTo(url) => {
-                // AUDIT 0.34.1 (field addition): the fate
+                // the fate
                 // log line sits AFTER this early return, at
                 // the point of commitment below — a missing
                 // tab restores nothing, so it must not claim
@@ -6488,7 +6961,7 @@ impl App {
                 };
                 // The restore target is host data; if it
                 // carries userinfo, register the navigation
-                // expectation first (AUDIT 0.32.1 P2-3: an
+                // expectation first (an
                 // unmarked expectation-free load of a
                 // credentialed URL is denied by the
                 // navigation handler).
@@ -6518,7 +6991,7 @@ impl App {
                 // machine (it returns the target), let the
                 // webview perform the move, and re-arm the
                 // one-shot expectation if the target is a
-                // credentialed entry (AUDIT 0.32.1 P3-2).
+                // credentialed entry.
                 // The landing reconciles through the reducer
                 // like any traversal.
                 let now_ms = stats_now_ms();
@@ -6602,7 +7075,7 @@ impl App {
     /// over the normalized body; a denial writes exactly
     /// one log line — no silent drop.
     fn on_chrome_dl_body(&mut self, raw: &str) {
-        // AUDIT 0.40.1: the envelope is mandatory on this
+        // the envelope is mandatory on this
         // transport. Through 0.35.1 a body whose boot/req were
         // absent or mistyped skipped the dedupe — and with it
         // the stale/retired-boot rejection — and dispatched
@@ -6622,7 +7095,7 @@ impl App {
             // `check` returns true for a FIRST delivery (the
             // pair was unseen and is now recorded) — the same
             // polarity as the command path in `on_chrome_cmd`.
-            // AUDIT 0.34.2: through 0.34.1 this guard was
+            // through 0.34.1 this guard was
             // inverted (it returned early on a variable
             // holding the check's "accepted"), which dropped every
             // chrome-surface downloads verb on its normal
@@ -6648,7 +7121,7 @@ impl App {
         match pico_core::core::dlcmd::parse_dl_body(&body) {
             Ok(cmd) => {
                 let name = cmd.name();
-                // AUDIT 0.40.1: the per-verb surface table is a
+                // the per-verb surface table is a
                 // gate, not documentation — a verb the chrome
                 // surface never emits is denied here, so a
                 // compromised chrome context cannot reach
@@ -6680,67 +7153,6 @@ impl App {
             }
         }
     }
-
-    /// One downloads body from the DOWNLOADS PAGE (0.34):
-    /// the page's action bridge, gated by the frozen
-    /// `core::dlcmd::page_gate` over the app's own tab
-    /// state, parsed by the same frozen parser, dispatched
-    /// as `DlSource::Page`. EVERY body — allowed or denied
-    /// — writes exactly one pico.log line naming the action
-    /// and the decision, mirroring `on_start_action`.
-    fn on_downloads_page_body(&mut self, tab_id: u64, raw: &str) {
-        let label = pico_core::core::dlcmd::action_label(raw);
-        let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) else {
-            log::error(&format!(
-                "downloads action: kind={label} tab={tab_id} decision=deny reason=tab-gone"
-            ));
-            return;
-        };
-        let gate = pico_core::core::dlcmd::page_gate(
-            tab.is_downloads,
-            pico_core::core::dlcmd::is_downloads_url(&tab.url),
-        );
-        if !gate {
-            log::error(&format!(
-                "downloads action: kind={label} tab={tab_id} decision=deny reason=not-on-downloads-page"
-            ));
-            return;
-        }
-        let body = normalize_dl_body(raw);
-        match pico_core::core::dlcmd::parse_dl_body(&body) {
-            Ok(cmd) => {
-                // AUDIT 0.40.1: same surface gate as the chrome
-                // transport — the page may only send page verbs,
-                // never chrome-only ones (set-connections,
-                // set-default-connections, panel verbs, …).
-                if !pico_core::core::dlcmd::spec_for(cmd.name())
-                    .is_some_and(|s| s.allows(pico_core::core::dlcmd::DlSurface::Page))
-                {
-                    log::error(&format!(
-                        "downloads action: kind={label} tab={tab_id} decision=deny reason=surface"
-                    ));
-                    return;
-                }
-                log::info(&format!(
-                    "downloads action: kind={label} tab={tab_id} decision=ok cmd={}",
-                    cmd.name()
-                ));
-                let effects = if cmd == pico_core::core::dlcmd::DlCommand::DismissNotice {
-                    self.dl.notice_clicked()
-                } else {
-                    self.dl
-                        .dispatch(cmd, pico_core::core::dlcoord::DlSource::Page)
-                };
-                self.exec_dl_effects(effects);
-            }
-            Err(deny) => {
-                log::error(&format!(
-                    "downloads action: kind={label} tab={tab_id} decision=deny reason={}",
-                    deny.label()
-                ));
-            }
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -6763,7 +7175,7 @@ fn clean_display_path(p: &Path) -> String {
 
 impl App {
     fn save_state(&mut self) {
-        // The Shield's persisted fields ride along (AUDIT V21):
+        // The Shield's persisted fields ride along :
         // the toggle mirrors the runtime flag. 0.30: the
         // savings book is the lifetime authority — its figures
         // mirror into `persist.stats`, and the legacy
@@ -6775,18 +7187,52 @@ impl App {
         self.persist.lite_on = self.lite.on.load(std::sync::atomic::Ordering::Relaxed);
         self.persist.stats = self.stats.lifetime();
         self.persist.blocked_total = self.persist.stats.shield.blocked;
-        if let Err(e) = pstore::save(&self.persist) {
-            log_save_failure(&e);
-        }
+        // REMASTER 04-F1: two-process merge on save, the
+        // state.json counterpart of the nav store's
+        // merge-on-save. Move to New Window spawns a second
+        // process by design; without this, whichever
+        // process saved last rewound the other's whole
+        // session from its startup snapshot (theme, recents,
+        // the lifetime stats book, the set-once legacy
+        // downloads folder). Re-read the on-disk state
+        // through the checked loader, merge against the
+        // startup baseline, save the merged value, and
+        // adopt it as both the in-memory state and the new
+        // baseline. A disk read that fails (missing or
+        // corrupt) saves ours exactly as before.
+        // ROUND 3 ST-2: the load → merge → write sequence
+        // runs under the state SaveLock (see
+        // `save_state_snapshot_merged`), mirroring the nav
+        // store's discipline.
+        let merged = save_state_snapshot_merged(
+            &pstore::state_path(),
+            &self.persist_baseline,
+            &self.persist,
+        );
+        self.persist = merged.clone();
+        self.persist_baseline = merged;
         self.sync_shared();
     }
 
-    /// The Shield's lists finished compiling (AUDIT V21): pages
+    /// The Shield's lists finished compiling : pages
     /// that loaded before the cosmetic script existed get it
     /// pushed now (later loads of doc-start-less tabs are handled
     /// in on_page_load), and the shell learns the blocked counts.
     fn on_shield_ready(&mut self) {
-        log::info("shield: engine active");
+        // Polish F7: ShieldReady is now sent ONLY when an
+        // engine actually installed (the acquire thread's
+        // contract) — so this log line is true, and the
+        // snapshot's shield_available flips with it.
+        self.shield_available = self.shield.engine_snapshot().is_some();
+        if self.shield_available && self.shield.on.load(std::sync::atomic::Ordering::Relaxed) {
+            log::info("shield: engine active");
+        } else if self.shield_available {
+            // ROUND 3 SH-S2: an engine is installed but the
+            // toggle is off — say that, not "engine active".
+            log::info("shield: engine installed, Shield off");
+        } else {
+            log::error("shield: lists unavailable — Shield is NOT protecting this session yet");
+        }
         if self.shield.on.load(std::sync::atomic::Ordering::Relaxed) {
             if let Some(script) = self.shield.document_script() {
                 for t in &self.tabs {
@@ -6802,14 +7248,14 @@ impl App {
         self.push_state(true);
     }
 
-    /// Scriptlet prune reports (AUDIT V23): log a capped sample
+    /// Scriptlet prune reports : log a capped sample
     /// — `shield prune: host=<page host> path=<p> n=<count>` —
     /// so pico.log carries positive proof the scriptlet layer
     /// stripped ad data. The items come from page context and
     /// are otherwise worthless by design: they move no counter
     /// and gate nothing (a page could forge them; the log is a
     /// diagnostic, not a ledger).
-    /// AUDIT 0.41.3 (C-F2): through 0.41.2 this handler had
+    /// through 0.41.2 this handler had
     /// NO sender checks at all — any page context (including
     /// the start tab's privileged channel) could write these
     /// lines naming arbitrary paths. It now carries the same
@@ -6853,7 +7299,7 @@ impl App {
     }
 
     /// A tab's Lite gate designated its chosen video
-    /// (AUDIT V29). The report is a payload-free hint from page
+    ///. The report is a payload-free hint from page
     /// context — any page can post it — so it is honored only
     /// when the sender is exactly what the gate runs on: a live
     /// content tab (never the start tab, whose privileged
@@ -6879,6 +7325,29 @@ impl App {
             let host = pico_core::core::shield::host_of(&t.url).unwrap_or_default();
             log::info(&format!("lite chosen: tab={tab} host={host}"));
         }
+    }
+
+    /// Polish F6: a tab's Lite gate released its chosen
+    /// designation because the chosen element is no longer in
+    /// the document. Same sender discipline as
+    /// `on_lite_chosen`; the effect is only clearing the host
+    /// mirror, so the tab's chosen Media exemption drops.
+    fn on_lite_unchosen(&mut self, tab: u64) {
+        if !self.lite.on.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        let Some(t) = self.tabs.iter().find(|t| t.id == tab) else {
+            return;
+        };
+        if t.is_start || t.view().is_none() {
+            return;
+        }
+        if pico_core::core::filterpipe::classify_origin(&t.url)
+            != pico_core::core::filterpipe::OriginClass::Public
+        {
+            return;
+        }
+        self.lite.clear_chosen(tab);
     }
 
     /// A measured prune report (0.30). The figures come from
@@ -6916,332 +7385,6 @@ impl App {
         }
     }
 
-    /// A content tab's download attempt (0.34): the thin
-    /// app side of a capture. The facts come from the tab
-    /// as it stands at capture time; the coordinator
-    /// triages, decides the tab's fate and (on acceptance)
-    /// holds the capture open under a token until the
-    /// cookie leg lands it. The app's remaining jobs: run
-    /// the returned effects, then run the cookie leg for an
-    /// ACCEPTED capture (acceptance is pre-triaged here
-    /// with the core's pure `triage_download_uri` — the
-    /// coordinator re-triages internally for its own
-    /// decision; the double triage is pure and cheap).
-    /// Only the host is ever logged — never the URL, never
-    /// a cookie.
-    ///
-    /// 0.35, WS2: the facts carry the captured navigation's
-    /// URL CHAIN (see the assembly in the body), and
-    /// `from_context_menu` marks the context menu's
-    /// Download Link / Download Image captures, which are
-    /// NOT navigations: their chain is the file URL alone,
-    /// so the page being read (their live URL) is outside
-    /// it and their fate stays None, exactly as through
-    /// 0.34.
-    fn on_download_starting(
-        &mut self,
-        tab: u64,
-        uri: String,
-        suggested: String,
-        from_context_menu: bool,
-    ) {
-        use pico_core::core::dlcoord::CaptureFacts;
-        // App-side accept pre-triage, for the cookie leg
-        // only (see the doc above).
-        let accepted = matches!(
-            pico_core::core::download::triage_download_uri(&uri),
-            pico_core::core::download::DownloadTriage::Accept
-        );
-        // Capture facts from the tab's CURRENT state. A
-        // gone tab still gets a capture call (its facts are
-        // the gone-tab shape); the landing revalidation
-        // dominates the outcome there.
-        let (facts, referer) = match self.tabs.iter().find(|t| t.id == tab) {
-            Some(t) => {
-                let committed = t.hist.current().map(|s| s.to_string());
-                let prev = committed.as_ref().and_then(|_| {
-                    let entries = t.hist.entries();
-                    let idx = t.hist.index()?;
-                    if idx > 0 {
-                        entries.get(idx - 1).cloned()
-                    } else {
-                        None
-                    }
-                });
-                // The capture's URL chain (0.35, WS2),
-                // deduped, order preserved. A navigation
-                // capture assembles it from the tab's
-                // pending-navigation record (initial target
-                // + redirect hops) plus the live URL plus
-                // the captured URI — the live URL is a
-                // pre-redirect hop the record may not have
-                // seen (e.g. no Source event fired for it),
-                // and the captured URI is the final hop the
-                // record cannot have seen (the handler hands
-                // it over post-redirect). A context-menu
-                // capture is not a navigation: its chain is
-                // the file URL alone, so the page being read
-                // (its live URL) stays outside the chain and
-                // the fate gate refuses, as through 0.34.
-                // AUDIT 0.41.3 (B-1): the live URL joins the
-                // chain ONLY when a navigation is actually
-                // in flight (the pending record is
-                // non-empty). A NON-navigation capture — an
-                // `<a download>` click on a settled page —
-                // has an empty pending record, so its chain
-                // is the captured URI alone, exactly like
-                // the context-menu path: pushing the live
-                // URL unconditionally put the page being
-                // read IN the chain, which made the fate
-                // matrix choose Back (leaving that page) or
-                // close/convert on a first-entry page, and
-                // made the referer the previous page instead
-                // of the page being read (the referer branch
-                // below keys off committed ∉ chain).
-                let mut chain: Vec<String> = Vec::new();
-                let push_unique = |chain: &mut Vec<String>, u: &str| {
-                    if !chain.iter().any(|c| c == u) {
-                        chain.push(u.to_string());
-                    }
-                };
-                if from_context_menu {
-                    push_unique(&mut chain, &uri);
-                } else {
-                    let nav_in_flight = !t.pending_chain.is_empty();
-                    for hop in &t.pending_chain {
-                        let hop = hop.clone();
-                        push_unique(&mut chain, &hop);
-                    }
-                    if nav_in_flight {
-                        push_unique(&mut chain, &t.url.clone());
-                    }
-                    push_unique(&mut chain, &uri);
-                }
-                let in_chain = |u: &str| chain.iter().any(|c| c == u);
-                let committed_in_chain = committed.as_ref().is_some_and(|c| in_chain(c));
-                let prev_is_real = prev.as_ref().is_some_and(|p| !in_chain(p));
-                // Pre-capture-commit defense (0.35, WS2,
-                // bounded): a committed entry that is IN
-                // the chain is the captured navigation's own
-                // artifact — a download renders no page, so
-                // that "commit" is the WebView2Feedback-#5172
-                // shape, a Finished for the file that landed
-                // before this capture and polluted the
-                // history (and, being a Commit, cleared the
-                // tab's live `adopted`). When NO real page
-                // sits behind it (the previous entry is
-                // absent or itself a chain hop), the artifact
-                // is presented to the matrix as NO committed
-                // page, and the origin is recovered from the
-                // pending record's adopted-at-start snapshot
-                // — the download-only tab then closes as it
-                // should instead of converting. When a real
-                // previous page DOES sit behind it, the
-                // committed entry is left in place on
-                // purpose: the chain matrix judges a
-                // chain-committed entry with a real previous
-                // entry as GoBack to that page, origin
-                // regardless, and presenting None here would
-                // destroy exactly that row.
-                let (committed_url, origin) =
-                    if !from_context_menu && committed_in_chain && !prev_is_real {
-                        (
-                            None,
-                            if t.pending_adopted {
-                                pico_core::core::dlcoord::CaptureOrigin::Adopted
-                            } else {
-                                pico_core::core::dlcoord::CaptureOrigin::User
-                            },
-                        )
-                    } else {
-                        (
-                            committed.clone(),
-                            if t.adopted {
-                                pico_core::core::dlcoord::CaptureOrigin::Adopted
-                            } else {
-                                pico_core::core::dlcoord::CaptureOrigin::User
-                            },
-                        )
-                    };
-                // The 0.33 referer rule: the page the
-                // download was captured from (the committed
-                // page when it differs from the download
-                // URL); the manager/coordinator sanitizes
-                // (userinfo-stripped http/https) downstream.
-                // 0.35: an in-chain committed entry is the
-                // artifact above, not a referring page — the
-                // real page behind it (when there is one)
-                // refers instead.
-                let referer = if !from_context_menu && committed_in_chain {
-                    if prev_is_real {
-                        prev.clone().filter(|c| c != &uri)
-                    } else {
-                        None
-                    }
-                } else {
-                    committed.clone().filter(|c| c != &uri)
-                };
-                (
-                    CaptureFacts {
-                        live_url: t.url.clone(),
-                        captured_url: uri.clone(),
-                        chain,
-                        committed_url,
-                        prev_url: prev,
-                        origin,
-                        only_tab: self.tabs.len() <= 1,
-                        traversal_pending: t.hist.has_pending(),
-                        nav_epoch: t.nav_epoch,
-                    },
-                    referer,
-                )
-            }
-            None => (
-                CaptureFacts {
-                    live_url: uri.clone(),
-                    captured_url: uri.clone(),
-                    chain: vec![uri.clone()],
-                    committed_url: None,
-                    prev_url: None,
-                    origin: pico_core::core::dlcoord::CaptureOrigin::User,
-                    only_tab: self.tabs.len() <= 1,
-                    traversal_pending: false,
-                    nav_epoch: 0,
-                },
-                None,
-            ),
-        };
-        let (token, effects) =
-            self.dl
-                .capture_started(tab, uri.clone(), suggested, referer.clone(), facts);
-        self.exec_dl_effects(effects);
-        if !accepted {
-            // A rejected capture is complete: the effects
-            // carried the fate and the blocked notice. No
-            // cookie leg, no token to land.
-            return;
-        }
-        // The cookie leg (0.32's plumbing, token-shaped):
-        // the page's session cookies ride the task when the
-        // capture crosses within the page's own site. Any
-        // shortcut — no tab, no view, cross-site, COM error
-        // — lands the capture immediately with no cookies:
-        // a download must never hang on its session fetch.
-        let page_url = {
-            let t = self.tabs.iter().find(|t| t.id == tab);
-            match (t, &referer) {
-                (Some(_), Some(r)) => Some(r.clone()),
-                (Some(t), None) => Some(t.url.clone()),
-                _ => None,
-            }
-        };
-        let has_view = self
-            .tabs
-            .iter()
-            .find(|t| t.id == tab)
-            .and_then(|t| t.view())
-            .is_some();
-        let (true, Some(page_url)) = (has_view, page_url) else {
-            let effects = self
-                .dl
-                .cookies_arrived(token, Vec::new(), self.landing_facts_now(tab));
-            self.exec_dl_effects(effects);
-            return;
-        };
-        if !pico_core::core::download::cookie_capture_allowed(&page_url, &uri) {
-            // P2-1 (AUDIT 0.32.1), preserved: the page's
-            // cookies are withheld when the download host is
-            // not host-related to the page's host (neither the
-            // same host nor a subdomain of it — the predicate
-            // is host-relatedness only; AUDIT 0.40.1 corrected
-            // this comment, which used to claim scheme/port
-            // checks the predicate never made) — a hostile page
-            // must not pass its session to a third-party host by
-            // pointing the browser at it, and the third party
-            // must not receive the page's cookies either. The
-            // jar slice itself is WebView2's, taken for the
-            // download URI, and the send predicate re-checks
-            // host-only/secure/path/expiry per request.
-            log::info(&format!(
-                "download cookies skipped (cross-site): page host {} download host {}",
-                pico_core::core::download::url_host(&page_url)
-                    .unwrap_or_else(|| "unknown host".to_string()),
-                pico_core::core::download::url_host(&uri)
-                    .unwrap_or_else(|| "unknown host".to_string())
-            ));
-            let effects = self
-                .dl
-                .cookies_arrived(token, Vec::new(), self.landing_facts_now(tab));
-            self.exec_dl_effects(effects);
-            return;
-        }
-        // The 1500 ms cookie timeout (0.32): whichever of
-        // the answer and the timeout arrives first lands
-        // the capture; the loser is ignored by the
-        // coordinator (unknown token).
-        let timeout_proxy = self.proxy.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(1500));
-            let _ = timeout_proxy.send_event(UserEvent::DownloadCookiesTimeout { tab, token });
-        });
-        let fetch_result = {
-            // AUDIT 0.40.1: was an `expect` on an invariant the
-            // guard above establishes — under panic="abort" a
-            // broken invariant would kill the browser, so this
-            // now takes the same graceful path as a failed
-            // fetch instead of panicking.
-            let Some(view) = self
-                .tabs
-                .iter()
-                .find(|t| t.id == tab)
-                .and_then(|t| t.view())
-            else {
-                log::error(&format!(
-                    "download cookie fetch skipped for tab {tab}: view gone (continuing without cookies)"
-                ));
-                let effects =
-                    self.dl
-                        .cookies_arrived(token, Vec::new(), self.landing_facts_now(tab));
-                self.exec_dl_effects(effects);
-                return;
-            };
-            fetch_download_cookies(view, &uri, tab, token, self.proxy.clone())
-        };
-        if let Err(why) = fetch_result {
-            log::error(&format!(
-                "download cookie fetch failed for tab {tab}: {why} (continuing without cookies)"
-            ));
-            let effects = self
-                .dl
-                .cookies_arrived(token, Vec::new(), self.landing_facts_now(tab));
-            self.exec_dl_effects(effects);
-        }
-    }
-
-    /// A capture's cookies arrived (0.34): land it in the
-    /// coordinator with the tab's CURRENT landing facts —
-    /// the coordinator revalidates the deferred fate
-    /// against them (a tab that committed a real page
-    /// since capture keeps it).
-    fn on_download_cookies(
-        &mut self,
-        tab: u64,
-        token: u64,
-        cookies: Vec<pico_core::core::download::CookiePair>,
-    ) {
-        let effects = self
-            .dl
-            .cookies_arrived(token, cookies, self.landing_facts_now(tab));
-        self.exec_dl_effects(effects);
-    }
-
-    /// A capture's cookie fetch timed out (0.34): land it
-    /// with no cookies rather than not at all.
-    fn on_download_cookies_timeout(&mut self, tab: u64, token: u64) {
-        let effects = self.dl.cookies_timeout(token, self.landing_facts_now(tab));
-        self.exec_dl_effects(effects);
-    }
-
     /// Convert a content tab into the start tab in place
     /// (0.32.3): the mirror image of `convert_start_tab`.
     /// Used by the download unwind when the tab has no
@@ -7273,7 +7416,7 @@ impl App {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(&tab_id);
-        // AUDIT 0.41.3 (B-S3): the tab's one-shot
+        // the tab's one-shot
         // navigation expectation and userinfo adoption
         // marker die with the conversion too — the start
         // page this tab becomes must not inherit a
@@ -7340,13 +7483,12 @@ impl App {
         self.push_state(true);
     }
 
-    /// Flip the Shield (AUDIT V21). Turning off is immediate for
+    /// Flip the Shield. Turning off is immediate for
     /// the network layer (a flag the handlers read per request)
     /// and best-effort for the in-page layers already applied to
     /// live documents: the injected stylesheet is removed and
     /// the scriptlet wrappers are disarmed through the one
     /// atomic in-page flag they all consult (`__picoShieldOff`,
-    /// AUDIT V23 — the OFF law covers all three layers). New
     /// documents get no payload at all. The choice persists via
     /// save_state.
     fn toggle_shield(&mut self) {
@@ -7354,8 +7496,13 @@ impl App {
         self.shield
             .on
             .store(now, std::sync::atomic::Ordering::Relaxed);
+        // ROUND 3 SH-2: wake the list-acquire thread — an
+        // ON flip starts an attempt now (or interrupts a
+        // backoff wait); an OFF flip returns it to
+        // waiting-for-on before any new attempt starts.
+        self.shield_wake.signal();
         log::info(&format!("shield: {}", if now { "on" } else { "off" }));
-        // AUDIT V28 (A2-M7): the collapse layer's arming flag is
+        // the collapse layer's arming flag is
         // maintained on toggles too, not only at load
         // boundaries — through v27 a mid-session toggle left
         // live documents in the previous posture until the next
@@ -7399,7 +7546,7 @@ impl App {
     /// Persists via save_state, like the Shield's flag.
     ///
     /// v28: the DOCUMENT layers follow the live toggle too
-    /// (the hover-preview fix's state sync, plus AUDIT A2-M7).
+    /// (the hover-preview fix's state sync, plus
     /// Turning on pushes the combined Lite document script
     /// (collapse layer + play gate) into every live content
     /// view — idempotent per document: pages that already have
@@ -7415,12 +7562,12 @@ impl App {
         self.lite
             .on
             .store(now, std::sync::atomic::Ordering::Relaxed);
-        // AUDIT V29: designations reset on Lite toggle — the
+        // designations reset on Lite toggle — the
         // gate resets its own state on re-arm, and the app-side
         // flags clear in step, in both directions.
         self.lite.clear_all_chosen();
         let shield_on = self.shield.on.load(std::sync::atomic::Ordering::Relaxed);
-        // AUDIT V29 (A6-L8): the sync count names only the
+        // the sync count names only the
         // views the document layers can actually arm — public
         // content tabs. Through v28 the line also counted the
         // start tab and loopback pages, where both runtimes
@@ -7481,7 +7628,7 @@ impl App {
         let url = tab.url.clone();
         let is_start = tab.is_start;
         // Pico-served pages are the ones the built-in server
-        // serves. AUDIT 0.31 (A4-F1): detection is the PARSED
+        // serves. detection is the PARSED
         // check in core::server — through 0.30 url_parts
         // string-matched this server's canonical 127.0.0.1
         // prefix, so the same server spelled localhost /
@@ -7491,7 +7638,7 @@ impl App {
         let lan_ip = if is_start {
             None
         } else {
-            // AUDIT V28 A4-M1: the egress address — the interface
+            // the egress address — the interface
             // this machine actually routes through — is probed
             // ALWAYS and given to the chooser as a hint, not only
             // as a last-resort candidate: a merely-enumerated
@@ -7510,7 +7657,7 @@ impl App {
             resolved.kind.label(),
             host_label
         ));
-        // The QR encodes the QR-eligible URL only (AUDIT V28
+        // The QR encodes the QR-eligible URL only (
         // A4-L5): for NoNetwork the display URL is a loopback
         // address a phone cannot open, so no matrix is encoded —
         // the text stays copyable for use on this PC. A URL
@@ -7548,7 +7695,7 @@ impl App {
     }
 
     /// Record the current window geometry into the persisted state
-    /// (AUDIT L7). Called on Resized (so the in-memory value is always
+    ///. Called on Resized (so the in-memory value is always
     /// fresh) and again before the state file is written on close.
     /// A maximized window does not overwrite the stored restore size —
     /// only the flag moves.
@@ -7591,7 +7738,7 @@ impl App {
     ///
     /// Resolution itself — the lexical UNC gate, canonicalization,
     /// and the folder/rel split — is the host-tested core function
-    /// `core::fileopen::resolve_open_target` (AUDIT V17-2: the
+    /// `core::fileopen::resolve_open_target` (the
     /// in-line version checked `canonical.join(&rel)`, which for a
     /// file appends its name to itself and failed EVERY file open
     /// from v13 to v16).
@@ -7627,16 +7774,21 @@ impl App {
         let folder = resolved.folder;
         let rel = resolved.rel;
         let canonical = resolved.file;
-        // AUDIT V28 A6-4: check the tab cap BEFORE taking a root
+        // check the tab cap BEFORE taking a root
         // reference and a watcher — at the cap, add_tab refuses,
         // and the pre-registered root/watcher used to leak for
         // the whole session (and the file was still recorded in
         // Recents as if it had opened).
-        if self.tabs.len() >= MAX_TABS {
+        if self.tab_count_for_cap() >= MAX_TABS {
             log::error(&format!(
                 "open_path: tab cap ({MAX_TABS}) reached; refusing to open {}",
                 canonical.display()
             ));
+            // Polish F9: same visible refusal as add_tab's.
+            self.set_shell_notice(
+                "tab-cap",
+                &format!("({MAX_TABS}) — close a tab to open another."),
+            );
             return;
         }
         let root_id = match self.server.register_root(&folder) {
@@ -7668,6 +7820,57 @@ impl App {
         }
     }
 
+    /// Polish F1 (UX): open_path's background twin — same
+    /// resolution and root registration, but the tab is
+    /// created WITHOUT activation (Ctrl/middle-click on a
+    /// start-page recent).
+    fn open_path_background(&mut self, path: &Path) {
+        let resolved = match resolve_open_target(path) {
+            Ok(r) => r,
+            Err(e) => {
+                log::error(&format!(
+                    "open_path_background: cannot resolve {}: {e:?}",
+                    path.display()
+                ));
+                return;
+            }
+        };
+        let folder = resolved.folder;
+        let rel = resolved.rel;
+        let canonical = resolved.file;
+        if self.tab_count_for_cap() >= MAX_TABS {
+            self.set_shell_notice(
+                "tab-cap",
+                &format!("({MAX_TABS}) — close a tab to open another."),
+            );
+            return;
+        }
+        let root_id = match self.server.register_root(&folder) {
+            Ok(id) => id,
+            Err(e) => {
+                log::error(&format!(
+                    "open_path_background: cannot register root {}: {e}",
+                    folder.display()
+                ));
+                return;
+            }
+        };
+        ensure_watch(&mut self.watchers, &self.watch_tx, &self.server, root_id);
+        let url = self.server.url_for(root_id, &rel);
+        let id = self.add_tab(&url, false, false);
+        if id > 0 {
+            if let Some(t) = self.tab_mut(id) {
+                t.root_held = t.root_id == Some(root_id);
+            }
+            pstore::push_recent(&mut self.persist, &canonical.to_string_lossy());
+            self.save_state();
+            self.push_recents_to_start_tabs();
+        } else {
+            self.server.release_root(root_id);
+            self.note_root_maybe_gone(root_id);
+        }
+    }
+
     fn open_target(&mut self, target: Target) {
         match target {
             Target::Url(url) => {
@@ -7684,7 +7887,7 @@ impl App {
     }
 
     /// Convert the ACTIVE start tab into a content tab in place
-    /// (AUDIT V26, defect D5): an address-bar submission on a
+    /// : an address-bar submission on a
     /// fresh start tab navigates THAT tab instead of spawning
     /// another one. The conversion is total and immediate: the
     /// tab leaves the live start set (its navigation handler
@@ -7708,16 +7911,16 @@ impl App {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(&id);
-        // AUDIT 0.31 (A6-F2): the conversion load below is a
+        // the conversion load below is a
         // shell-initiated load of user-typed text.
         self.expect_nav(id, url);
-        // AUDIT V28 A6-11: the conversion retires any Teleport
+        // the conversion retires any Teleport
         // payload/panel naming the start page, immediately — not
         // whenever a later URL event happens to land.
         self.teleport = None;
         self.teleport_version += 1;
         self.teleport_panel_open = false;
-        // AUDIT 0.31 (A1-F1): the theme picker panel retires on
+        // the theme picker panel retires on
         // conversion too, mirroring Teleport (layout() follows).
         self.palette_panel_open = false;
         self.layout();
@@ -7746,7 +7949,7 @@ impl App {
             let _ = v.load_url(url);
             let _ = v.focus();
         } else {
-            // AUDIT V29 (A6-L1): a FAILED start tab converts
+            // a FAILED start tab converts
             // its record but has no view to load into — the
             // A6-3 retry existed only on the content-tab arm.
             // The record is already retargeted above; build
@@ -7764,7 +7967,7 @@ impl App {
         self.push_state(true);
     }
 
-    /// The file-target half of the conversion (AUDIT V26 D5):
+    /// The file-target half of the conversion :
     /// resolve + register exactly like `open_path`, then convert
     /// the start tab onto the served URL instead of opening a
     /// new tab.
@@ -7808,7 +8011,7 @@ impl App {
     }
 
     /// Record the one-shot navigation expectation for a
-    /// shell-initiated load (AUDIT 0.31, A6-F2): the NEXT
+    /// shell-initiated load : the NEXT
     /// navigation event for `tab` — and only that one — may
     /// carry userinfo if it is exactly `url`. See the
     /// `expected_nav` field.
@@ -7817,7 +8020,7 @@ impl App {
         slot.insert(tab, url.to_string());
     }
 
-    /// Address-bar submission (AUDIT V26, defect D5): routed by
+    /// Address-bar submission : routed by
     /// core::addr::submit_route — on a start tab the submission
     /// converts the tab in place; on a content tab a URL loads
     /// in place and a file opens in a new tab (the v12-proven
@@ -7852,7 +8055,7 @@ impl App {
             None => {}
         }
         let active_is_start = self.active_tab().map(|t| t.is_start).unwrap_or(false);
-        // AUDIT V29 (A6-M1): the start page's own URL typed
+        // the start page's own URL typed
         // into the address bar means "home" — it must never
         // enter the route table. Through v28 it dead-ended on
         // content tabs (the navigation handler refuses pico:
@@ -7871,6 +8074,13 @@ impl App {
             Some(target) => match submit_route(active_is_start, &target) {
                 SubmitRoute::ConvertStart => {
                     if let Target::Url(url) = target {
+                        // Revamp 03 (R2): a typed
+                        // submission — flag the tab before
+                        // the conversion load; the first
+                        // NavCandidate consumes the flag.
+                        if let Some(tab) = self.tab_mut(self.active) {
+                            tab.typed_next = true;
+                        }
                         self.convert_start_tab(&url);
                     }
                 }
@@ -7882,10 +8092,17 @@ impl App {
                 SubmitRoute::LoadCurrent => {
                     if let Target::Url(url) = target {
                         if let Some(tab_id) = self.active_tab().map(|t| t.id) {
-                            // AUDIT 0.31 (A6-F2): user-typed text
+                            // user-typed text
                             // loaded in place — record the
                             // one-shot expectation before loading.
                             self.expect_nav(tab_id, &url);
+                            // Revamp 03 (R2): typed
+                            // submission — the first
+                            // NavCandidate for this tab
+                            // consumes the flag.
+                            if let Some(tab) = self.tab_mut(tab_id) {
+                                tab.typed_next = true;
+                            }
                             if let Some(tab) = self.tab_mut(tab_id) {
                                 // A fresh navigation pre-empts any
                                 // pending back/forward intent.
@@ -7903,7 +8120,7 @@ impl App {
                                     }
                                 }
                             } else {
-                                // AUDIT V28 A6-3: a FAILED tab has
+                                // a FAILED tab has
                                 // no view to load into — the typed
                                 // URL used to vanish silently.
                                 // Retarget the tab record first
@@ -7915,7 +8132,7 @@ impl App {
                                     tab.urlstate = UrlState::with_url(&url);
                                     tab.url = url.clone();
                                     tab.title = String::new();
-                                    // AUDIT V29 (A6-L2): the
+                                    // the
                                     // retarget is total, like
                                     // convert_start_tab's — the
                                     // stale history machine and
@@ -7927,7 +8144,7 @@ impl App {
                                     // session's entries.
                                     tab.hist = TabHistory::new();
                                 }
-                                // AUDIT 0.30.1 (A4-2): the
+                                // the
                                 // retarget rewrites the tab's URL
                                 // directly, and a failed tab has
                                 // no view — so no URL event will
@@ -7971,10 +8188,17 @@ impl App {
     }
 
     fn go_home(&mut self) {
+        // Revamp2: the parked spare is a start tab by URL
+        // but NOT a Home target — it is invisible in the
+        // strip, and activating it directly would surface
+        // a record the user never opened (and strand its
+        // parked bookkeeping). With no real start tab,
+        // Home goes through the new-tab funnel, which
+        // ADOPTS the spare through the front door.
         let start_ids: Vec<u64> = self
             .tabs
             .iter()
-            .filter(|t| t.is_start)
+            .filter(|t| t.is_start && !t.parked)
             .map(|t| t.id)
             .collect();
         if let Some(&first) = start_ids.first() {
@@ -7988,7 +8212,7 @@ impl App {
                 }
             }
         } else {
-            self.add_tab(START_URL, true, true);
+            self.open_new_tab(None);
         }
     }
 
@@ -8000,7 +8224,7 @@ impl App {
     fn go(&mut self, forward: bool) {
         let Some(t) = self.active_tab() else { return };
         let id = t.id;
-        // AUDIT V29 (A6-L4): no view, no intent. A failed tab
+        // no view, no intent. A failed tab
         // used to record the pending intent anyway; nothing
         // would ever land it, and the no-stacking guard then
         // blocked every later go() until an unrelated commit
@@ -8016,11 +8240,11 @@ impl App {
         if !ok {
             return;
         }
-        // AUDIT V28 A6-7: never stack a second intent on a
+        // never stack a second intent on a
         // pending one — the single pending slot cannot represent
         // both, and the eventual landing would reconcile against
         // the wrong direction's branch.
-        // AUDIT 0.30.1 (A6-MED residue): …unless the pending
+        // …unless the pending
         // intent is dead. An intent whose landing signal never
         // arrives (the webview's stack and Pico's model diverged
         // far enough that `history.back()` was a silent no-op)
@@ -8061,7 +8285,7 @@ impl App {
                 }
             }
         }
-        // AUDIT 0.32.1 (P3-2): a traversal landing on a
+        // a traversal landing on a
         // credentialed history entry must re-arm the one-shot
         // expectation, exactly as the original typed
         // submission did — through 0.32 reload/traversal never
@@ -8079,11 +8303,11 @@ impl App {
         let Some(tab) = self.active_tab() else { return };
         let id = tab.id;
         if tab.view.is_none() {
-            // Failed tab: Reload retries WebView creation (AUDIT M6).
+            // Failed tab: Reload retries WebView creation.
             self.retry_tab_view(id);
             return;
         }
-        // AUDIT 0.32.1 (P3-2): reloading a credentialed page
+        // reloading a credentialed page
         // re-arms the one-shot expectation for its exact URL
         // (see go()) — the navigation the reload triggers is
         // the user's own act on their own typed URL.
@@ -8112,7 +8336,7 @@ impl App {
             return;
         }
         if self.persist.theme_id == id {
-            // AUDIT V28 A3-LOW-2: a same-id re-pick still re-pushes
+            // a same-id re-pick still re-pushes
             // the theme to internal tabs — an internal page that
             // missed the first push (recreated, not yet ready)
             // heals here instead of staying on the old palette
@@ -8124,6 +8348,10 @@ impl App {
         self.persist.theme_id = id.to_string();
         log::info(&format!("theme: palette set to {id}"));
         self.save_state();
+        // Revamp2: the container erase paint follows the
+        // theme — the subclass proc reads this atomic per
+        // erase, so one store re-tints every container.
+        set_container_bg(&self.persist.theme_id, &self.persist.theme);
         let rgba = theme_bg_rgba(&self.persist.theme_id, &self.persist.theme);
         self.window.set_background_color(Some(rgba));
         for t in &self.tabs {
@@ -8143,12 +8371,14 @@ impl App {
         };
         self.save_state();
         // Keep every surface's explicit background in step with the
-        // theme (AUDIT V14-2) — an unpainted frame mid-toggle must
+        // theme — an unpainted frame mid-toggle must
         // show the new surface, not the old one and never black.
+        // Revamp2: the container erase paint follows too.
+        set_container_bg(&self.persist.theme_id, &self.persist.theme);
         let rgba = theme_bg_rgba(&self.persist.theme_id, &self.persist.theme);
         self.window.set_background_color(Some(rgba));
-        // The chrome is deliberately NOT re-backgrounded (AUDIT
-        // V16-2): its controller background is transparent, and
+        // The chrome is deliberately NOT re-backgrounded:
+        // its controller background is transparent, and
         // wry's runtime set_background_color forces alpha to 255 —
         // calling it here would silently turn the chrome opaque and
         // kill the feather on the first theme toggle. The chrome
@@ -8200,6 +8430,26 @@ impl App {
             self.push_state(false);
             return;
         }
+        // ROUND 3 (notice channel): the shell-notice
+        // dismiss verb (`{t:"shell_notice_dismiss"}`) rides
+        // the chrome transport like the bodies above — it
+        // is not a `Command` either. Clear the notice and
+        // force a push so the chrome mirrors the clear.
+        // Idempotent: a duplicate delivery finds no notice
+        // and does nothing.
+        if serde_json::from_str::<serde_json::Value>(raw)
+            .ok()
+            .and_then(|v| {
+                v.get("t")
+                    .and_then(|t| t.as_str())
+                    .map(|t| t == "shell_notice_dismiss")
+            })
+            .unwrap_or(false)
+        {
+            self.clear_shell_notice();
+            self.push_state(true);
+            return;
+        }
         let env = match parse_command(raw) {
             Ok(e) => e,
             Err(why) => {
@@ -8216,7 +8466,7 @@ impl App {
         }
         match env.cmd {
             Command::Ready => {
-                // Shell health bookkeeping (AUDIT V14-3): pico.log
+                // Shell health bookkeeping : pico.log
                 // must always be able to answer "did the chrome come
                 // up?" — the handshake and the first snapshot are
                 // logged unconditionally.
@@ -8226,8 +8476,9 @@ impl App {
                         "chrome handshake received (generation {})",
                         self.chrome_gen
                     ));
+                    log_startup_summary();
                 }
-                // AUDIT V26 (D4): landing on a start tab (first
+                // landing on a start tab (first
                 // boot, or a watchdog chrome recreation) focuses
                 // the address bar — the hint rides this very
                 // (forced) snapshot, so recreation cannot strand
@@ -8244,9 +8495,12 @@ impl App {
             }
             Command::Navigate { text } => self.navigate_active(&text),
             Command::NewTab => {
-                let id = self.add_tab(START_URL, true, true);
+                // Revamp2: through the spare funnel — an
+                // adopted spare is already painted, so the
+                // open is a switch, not a cold creation.
+                let id = self.open_new_tab(None);
                 if id > 0 {
-                    // AUDIT V26 (D4): the fresh tab's snapshot
+                    // the fresh tab's snapshot
                     // carries the address-focus hint (add_tab's
                     // own push already ran without it, so push
                     // once more with the hint set).
@@ -8261,8 +8515,10 @@ impl App {
             Command::Back => self.go(false),
             Command::Forward => self.go(true),
             Command::Reload => self.reload_active(),
+            Command::StopLoad => self.stop_active_load(),
             Command::Home => self.go_home(),
             Command::CycleTab { dir } => self.cycle_tab(dir),
+            Command::CycleTabFrom { tab, dir } => self.cycle_tab_from(tab, dir),
             Command::ThemeToggle => self.toggle_theme(),
             Command::ShieldToggle => self.toggle_shield(),
             Command::LiteToggle => self.toggle_lite(),
@@ -8316,8 +8572,17 @@ impl App {
                 // (0.34.1): drop the stored state and restore
                 // the plain chrome bounds; a close with no
                 // menu open is a no-op.
-                if self.context_menu.take().is_some() {
+                if let Some(state) = self.context_menu.take() {
                     self.layout();
+                    // ROUND 3 (04 F5): the menu held keyboard
+                    // focus in the chrome — on close, focus
+                    // returns to the content view of the tab
+                    // the menu belonged to (the same
+                    // `view.focus()` mechanism reveal uses),
+                    // when that tab is still the active one.
+                    if self.active == state.tab {
+                        self.focus_tab_view(state.tab);
+                    }
                     self.push_state(false);
                 }
             }
@@ -8360,24 +8625,252 @@ impl App {
                 // record before the final save — those pages
                 // committed and displayed, and no verdict can
                 // arrive after teardown.
-                // AUDIT 0.41.3: flush the whole id-keyed
+                // flush the whole id-keyed
                 // candidate queue per tab, titles included
                 // (A-F4).
                 for idx in 0..self.tabs.len() {
-                    for url in self.tabs[idx].pending_visit.flush_all() {
-                        self.record_visit_and_title(idx, &url);
+                    for rec in self.tabs[idx].pending_visit.flush_all() {
+                        self.record_visit_and_title(idx, &rec.url, rec.typed, None);
                     }
                 }
                 self.save_state();
-                self.save_nav();
+                // Revamp 03 (R4): app close flushes any
+                // coalesced nav save unconditionally.
+                self.flush_nav_save();
                 *control_flow = ControlFlow::Exit;
             }
         }
         self.push_state(false);
     }
 
+    /// Adopt the CURRENT chrome view's WebView2
+    /// environment as the one shared environment (revamp
+    /// 01 G2/R2): called once at startup (before the first
+    /// content view is built) and again after every chrome
+    /// recreation, so views built afterwards share the
+    /// live chrome's environment. Also (re)registers the
+    /// environment's BrowserProcessExited log observer —
+    /// the registration belongs to the environment object,
+    /// so a replacement environment needs its own. Views
+    /// built on a previous environment keep working: each
+    /// holds its own COM reference to it.
+    #[cfg(windows)]
+    fn adopt_chrome_environment(&mut self) {
+        use wry::WebViewExtWindows;
+        let env = self.chrome.environment();
+        attach_browser_process_exited(&env, self.proxy.clone());
+        self.shared_env = Some(env);
+    }
+
+    #[cfg(not(windows))]
+    fn adopt_chrome_environment(&mut self) {}
+
+    /// Forward a parent-window move to the controllers
+    /// that can composite against the parent right now
+    /// (revamp 01 G5/R5; narrowed by Lane D, F7): the tao
+    /// `Moved` arm's body. Wry's own WM_MOVE forwarding
+    /// subclass never attaches to child views, so the shell
+    /// does it — but only for the chrome, the ACTIVE tab's
+    /// view, and a reveal-pending gate target (a view about
+    /// to be shown mid-drag). The old shape notified every
+    /// tab view (up to 31 COM calls per Moved event, ~100/s
+    /// during a drag); background views are HWND-hidden and
+    /// cannot composite against the parent, and a view that
+    /// becomes active runs `layout()` on activation and
+    /// receives the notify on the next Moved event, so its
+    /// dialogs/IME never anchor to a stale position once it
+    /// is actually shown.
+    fn notify_parent_moved(&mut self) {
+        notify_parent_position_changed(&self.chrome);
+        let gate_target = self.pending_gate.as_ref().map(|pg| pg.gate.target);
+        for t in &self.tabs {
+            if t.id == self.active || Some(t.id) == gate_target {
+                if let Some(v) = t.view() {
+                    notify_parent_position_changed(v);
+                }
+            }
+        }
+    }
+
+    /// One WebView2 process failure (revamp 01 G1/R1):
+    /// the event arm for [`UserEvent::ProcessFailed`].
+    /// Core's pure policy (`core::procfail`) classifies
+    /// the kind and picks the recovery against this view's
+    /// attempt budget; the shell executes. Every failure
+    /// is logged with its facts — through the revamp these
+    /// deaths were invisible. Recovery by kind: a
+    /// browser-process exit recreates the view (its
+    /// controller is Closed; nothing less recovers it —
+    /// the chrome goes through `recreate_chrome_view`),
+    /// a renderer exit reloads within budget, renderer
+    /// unresponsiveness is logged and only reloaded after
+    /// repeated strikes, and utility/GPU exits are
+    /// diagnostics only (the runtime recreates those
+    /// itself). A view whose recreation build fails lands
+    /// in the ordinary failed-tab state — Reload retries
+    /// it, as for any creation failure.
+    fn on_process_failed(
+        &mut self,
+        tab: Option<u64>,
+        kind_raw: i32,
+        reason: i32,
+        exit_code: i32,
+        description: String,
+    ) {
+        use pico_core::core::procfail::{self, ProcRecovery};
+        let kind = procfail::classify(kind_raw);
+        // Revamp2: a parked spare's renderer failure is
+        // not a recovery case — the spare is invisible and
+        // unadopted, so the whole handling is: discard the
+        // record and re-warm. (Reloading or recreating an
+        // invisible spare through the user-facing recovery
+        // ladder would surface failure UI for a tab the
+        // user never opened.)
+        if let Some(tid) = tab {
+            if let Some(pidx) = parked_index(&self.tabs).filter(|&p| self.tabs[p].id == tid) {
+                let dead = self.tabs.remove(pidx);
+                log::error(&format!(
+                    "spare: parked tab={tid} renderer failed kind={kind:?}; discarded, re-warming"
+                ));
+                drop(dead);
+                let _ = self.proxy.send_event(UserEvent::WarmSpare);
+                return;
+            }
+        }
+        let is_chrome = tab.is_none();
+        let key = tab.unwrap_or(0);
+        let now = Instant::now();
+        let attempts = {
+            let slot = self.proc_recovery.entry(key).or_insert((0, now));
+            if now.duration_since(slot.1).as_secs() > procfail::RECOVERY_WINDOW_SECS {
+                *slot = (0, now);
+            }
+            slot.0
+        };
+        let recovery = procfail::recovery(kind, is_chrome, attempts);
+        log::error(&format!(
+            "webview process failed: view={} kind={kind:?} reason={reason} \
+             exit_code={exit_code} process={description:?} recovery={recovery:?} \
+             (failure {} in window)",
+            tab.map(|t| format!("tab {t}"))
+                .unwrap_or_else(|| "chrome".to_string()),
+            attempts + 1
+        ));
+        // Polish F5: only failures whose kind CONSUMES the
+        // budget count toward the window (core::procfail::
+        // consumes_budget). Benign Other failures (utility /
+        // GPU exits, answered LogOnly) used to increment the
+        // shared slot and starve a later genuine renderer
+        // death of its recovery. Unresponsive strikes still
+        // count — their LogOnly strikes ARE the count the
+        // reload-on-third-strike policy reads.
+        if procfail::consumes_budget(kind) {
+            if let Some(slot) = self.proc_recovery.get_mut(&key) {
+                slot.0 += 1;
+            }
+        }
+        if recovery == ProcRecovery::LogOnly {
+            // Polish F21: a budget-exhausted failure (a real
+            // recovery kind answered LogOnly because the
+            // budget is spent) marks the tab — the user gets
+            // a per-tab signal instead of a silent error page.
+            if !matches!(kind, procfail::ProcKind::Other) {
+                if let Some(id) = tab {
+                    if attempts >= procfail::RECOVERY_BUDGET {
+                        if let Some(t) = self.tab_mut(id) {
+                            t.proc_failed = true;
+                        }
+                        self.push_state(false);
+                    }
+                }
+            }
+            return;
+        }
+        // Polish F21: a recovered process death is still a
+        // signal worth one snapshot flag (a background tab
+        // that silently reloaded) — set it; the next
+        // successful load clears it.
+        if let Some(id) = tab {
+            if let Some(t) = self.tab_mut(id) {
+                t.proc_failed = true;
+            }
+        }
+        match recovery {
+            ProcRecovery::ReloadView => {
+                if is_chrome {
+                    let _ = self.chrome.reload();
+                } else if let Some(v) = tab
+                    .and_then(|id| self.tabs.iter().find(|t| t.id == id))
+                    .and_then(|t| t.view())
+                {
+                    let _ = v.reload();
+                }
+            }
+            ProcRecovery::RecreateView => {
+                if let Some(id) = tab {
+                    if let Some(t) = self.tab_mut(id) {
+                        t.view = None;
+                        t.failed = Some(
+                            "the WebView2 browser process exited; the view was recreated"
+                                .to_string(),
+                        );
+                    }
+                    self.retry_tab_view(id);
+                }
+            }
+            ProcRecovery::RecreateChrome => self.recreate_chrome_view(),
+            ProcRecovery::LogOnly => {}
+        }
+    }
+
+    /// Rebuild the chrome view after its controller died
+    /// (revamp 01 G1/R1): the watchdog recreation's shape
+    /// — retire the dead generation's boot id, rebuild,
+    /// re-harden, re-register the process-failure
+    /// observer, adopt the replacement environment,
+    /// re-arm the handshake watchdog — driven by a
+    /// process failure instead of a missing handshake. A
+    /// failed rebuild escalates like a failed watchdog
+    /// recreation: a native dialog, never a silent black
+    /// rectangle.
+    fn recreate_chrome_view(&mut self) {
+        self.dedupe.retire_current_boot();
+        let bounds = self.chrome_rect();
+        match build_chrome(
+            &self.window,
+            &mut self.web_ctx,
+            &self.shared,
+            &self.proxy,
+            bounds,
+        ) {
+            Ok(view) => {
+                self.chrome = view;
+                harden_webview_profile(&self.chrome, "chrome");
+                attach_process_failed(&self.chrome, None, self.proxy.clone());
+                self.adopt_chrome_environment();
+                self.chrome_gen += 1;
+                self.chrome_ready = false;
+                self.last_snap_sig = 0;
+                self.layout();
+                log::error(&format!(
+                    "chrome webview recreated after process failure (generation {}); \
+                     awaiting handshake",
+                    self.chrome_gen
+                ));
+                let gen = self.chrome_gen;
+                self.schedule_chrome_watchdog(gen);
+            }
+            Err(e) => {
+                log::error(&format!(
+                    "chrome recreation after process failure failed: {e}"
+                ));
+                self.escalate_chrome_failure();
+            }
+        }
+    }
+
     /// Arm the handshake watchdog for chrome generation `gen`
-    /// (AUDIT V14-3): a one-shot timer thread that reports back
+    /// : a one-shot timer thread that reports back
     /// through the event loop after [`CHROME_WATCHDOG_DELAY`].
     fn schedule_chrome_watchdog(&self, gen: u64) {
         let proxy = self.proxy.clone();
@@ -8391,7 +8884,7 @@ impl App {
     /// stale timer is ignored; a missing handshake spends the single
     /// recreation; a second miss escalates to a native dialog. The
     /// shell's failure is a headline event, never a silent black
-    /// rectangle (AUDIT V14-3).
+    /// rectangle.
     fn on_chrome_watchdog(&mut self, gen: u64) {
         if gen != self.chrome_gen || self.chrome_ready {
             return;
@@ -8401,7 +8894,7 @@ impl App {
                 "chrome handshake missing (generation {gen}); recreating the chrome webview once"
             ));
             self.chrome_recreated = true;
-            // AUDIT V15-1: the destroyed generation must never speak
+            // the destroyed generation must never speak
             // again — retire its boot id so any of its commands still
             // queued in the event loop (including a late `ready`) are
             // dropped instead of being adopted by the new generation.
@@ -8417,10 +8910,18 @@ impl App {
                 Ok(view) => {
                     self.chrome = view;
                     harden_webview_profile(&self.chrome, "chrome");
+                    // Revamp 01 G1/G2: the replacement
+                    // chrome gets its process-failure
+                    // observer, and its environment becomes
+                    // the shared one for views built later.
+                    attach_process_failed(&self.chrome, None, self.proxy.clone());
+                    self.adopt_chrome_environment();
                     self.chrome_gen += 1;
                     // Force the next snapshot out even if its bytes
                     // match the one the dead chrome never received.
                     self.last_snap_sig = 0;
+                    // The new chrome has no picker catalogue yet.
+                    self.themes_sent = false;
                     self.layout();
                     log::info(&format!(
                         "chrome webview recreated (generation {}); awaiting handshake",
@@ -8455,7 +8956,7 @@ impl App {
         show_native_dialog("Pico — chrome failed to start", &msg);
     }
 
-    /// Decide and execute ONE start-page action (AUDIT V17-1). The
+    /// Decide and execute ONE start-page action. The
     /// decision itself is the pure core function
     /// `core::action::dispatch` over the app's own tab state (the
     /// requester identity and current URL come from `self.tabs`,
@@ -8466,6 +8967,10 @@ impl App {
     /// URLs redacted.
     fn on_start_action(&mut self, tab_id: u64, source: ActionSource) {
         let kind = kind_label(&source);
+        // Polish F1 (UX): the click's open disposition,
+        // forwarded by postAction (Ctrl/middle = background).
+        let background = pico_core::core::action::open_mode(&source)
+            == pico_core::core::action::OpenMode::Background;
         let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) else {
             log::error(&format!(
                 "start action: kind={kind} tab={tab_id} decision=deny reason=tab-gone"
@@ -8474,6 +8979,12 @@ impl App {
         };
         let requester = Requester {
             is_start_tab: tab.is_start,
+            // ROUND 3 (history background-open): the
+            // internal-page flag comes from the app's own
+            // tab records (start or history tab), never
+            // from the page — it widens the dispatch gate
+            // for `service` actions only (see core::action).
+            is_internal_tab: tab.is_start || tab.is_history,
             current_url: tab.url.clone(),
         };
         match dispatch_action(&source, &requester, &self.persist.recents) {
@@ -8483,9 +8994,13 @@ impl App {
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 log::info(&format!(
-                    "start action: kind={kind} tab={tab_id} decision=open-recent file={base}"
+                    "start action: kind={kind} tab={tab_id} decision=open-recent file={base} background={background}"
                 ));
-                self.open_path(&path);
+                if background {
+                    self.open_path_background(&path);
+                } else {
+                    self.open_path(&path);
+                }
             }
             Decision::OpenPicker => {
                 log::info(&format!(
@@ -8495,11 +9010,14 @@ impl App {
             }
             Decision::OpenService(url) => {
                 log::info(&format!(
-                    "start action: kind={kind} tab={tab_id} decision=open-service url={}",
+                    "start action: kind={kind} tab={tab_id} decision=open-service url={} background={background}",
                     redact_url(&url)
                 ));
-                let id = self.add_tab(&url, false, true);
-                if id > 0 {
+                // Revamp2: through the spare funnel (polish
+                // F1: in the background disposition when the
+                // click asked for one).
+                let id = self.open_new_tab_mode(Some(&url), background);
+                if id > 0 && !background {
                     if let Some(v) = self.active_tab().and_then(|t| t.view()) {
                         let _ = v.focus();
                     }
@@ -8507,10 +9025,14 @@ impl App {
             }
             Decision::OpenSocial(site) => {
                 log::info(&format!(
-                    "start action: kind={kind} tab={tab_id} decision=open-social site={}",
+                    "start action: kind={kind} tab={tab_id} decision=open-social site={} background={background}",
                     redact_url(site.url())
                 ));
-                self.open_social(site);
+                if background {
+                    self.open_new_tab_mode(Some(site.url()), true);
+                } else {
+                    self.open_social(site);
+                }
             }
             Decision::RemoveRecent(idx) => {
                 // dispatch range-checked idx against this same
@@ -8588,7 +9110,8 @@ impl App {
     fn open_social(&mut self, site: SocialSite) {
         let url = site.url();
         log::info(&format!("social link opened: {}", redact_url(url)));
-        let id = self.add_tab(url, false, true);
+        // Revamp2: through the spare funnel.
+        let id = self.open_new_tab(Some(url));
         if id > 0 {
             if let Some(v) = self.active_tab().and_then(|t| t.view()) {
                 let _ = v.focus();
@@ -8599,7 +9122,7 @@ impl App {
     // -- user-event processing ----------------------------------------------
 
     /// Feed one URL event into a tab's state machine and apply
-    /// the outcome (AUDIT V26, defect D7): mirror the live URL
+    /// the outcome : mirror the live URL
     /// into the tab record, record the history effect, keep the
     /// Shield's page state and the live-reload root scope keyed
     /// to the LIVE URL (never a stale commit), and close a
@@ -8609,14 +9132,14 @@ impl App {
     /// Returns whether the event was a refused (stale) observer
     /// note — the only outcome any caller acts on directly.
     fn apply_url_event(&mut self, idx: usize, ev: UrlEvent) -> bool {
-        // AUDIT 0.30.1 (A2-C4): the chosen-flag retirement
+        // the chosen-flag retirement
         // below judges the change from the URL being replaced
         // and the event's kind (a commit is a new document; a
         // Source/Note is the same document changing its URL) —
         // both must be captured before the reducer consumes
         // the event.
         let old_url = self.tabs[idx].url.clone();
-        // AUDIT 0.31 (A2-F1): which commit event this is,
+        // which commit event this is,
         // judged BEFORE the reducer consumes it — CommitStart
         // and CommitFinish now retire the Lite chosen flag
         // under different rules (see the adopted block below).
@@ -8629,7 +9152,7 @@ impl App {
         // 0.41.2: a new navigation starting flushes the
         // tab's pending history visit as a record — the
         // page committed and displayed, so it records
-        // rather than being lost. AUDIT 0.41.3: candidates are
+        // rather than being lost. candidates are
         // queued by navigation id (the ContentLoading
         // registration), so a verdict can legitimately
         // still be outstanding for an earlier navigation
@@ -8641,8 +9164,8 @@ impl App {
         // at this point still the outgoing page's, which
         // is the point (A-F4).
         if is_commit_start {
-            for url in self.tabs[idx].pending_visit.flush_all() {
-                self.record_visit_and_title(idx, &url);
+            for rec in self.tabs[idx].pending_visit.flush_all() {
+                self.record_visit_and_title(idx, &rec.url, rec.typed, None);
             }
         }
         // The pending-navigation chain (0.35, WS2), maintained
@@ -8672,7 +9195,7 @@ impl App {
         //   duplicates deduped. Recording the FIRST hop of
         //   an as-yet empty chain snapshots `adopted` the
         //   same way a Start does (a Source can precede its
-        //   document's CommitStart, AUDIT V28 A6-9; the
+        // document's CommitStart,
         //   Start that follows resets to the same URL and
         //   re-snapshots the same flag). A Source observed
         //   while NOT loading is a same-document change of
@@ -8724,7 +9247,7 @@ impl App {
             _ => {}
         }
         let pending = self.tabs[idx].hist.pending_target().map(|t| t.to_string());
-        // AUDIT 0.31 (A6-F1, core half): a commit start is a
+        // a commit start is a
         // history-machine fact in its own right — note it
         // before the reducer runs, so the machine can tell a
         // traversal's commit from a fresh navigation's.
@@ -8732,7 +9255,7 @@ impl App {
             self.tabs[idx].hist.note_commit_start(u);
             self.tabs[idx].commit_started = true;
         }
-        // AUDIT V29 (A6-H1): for a Source event, does its URL
+        // for a Source event, does its URL
         // already live in this tab's history at a non-current
         // entry? That fact is what separates an uninitiated
         // traversal (Pop) from a genuine push in the reducer.
@@ -8751,7 +9274,7 @@ impl App {
             .urlstate
             .apply_landing(ev, pending.as_deref(), in_history);
         let stale_note = outcome.stale_note;
-        // AUDIT 0.31 (A2-F1): a CommitFinish consumes the
+        // a CommitFinish consumes the
         // tab's commit_started flag whether or not it adopts
         // a URL. It clears the chosen flag only when it is an
         // ORPHAN finish (no CommitStart was applied for this
@@ -8767,7 +9290,7 @@ impl App {
         };
         let live = self.tabs[idx].urlstate.url().to_string();
         match outcome.hist {
-            // AUDIT 0.31 (A6-F1): record_commit is the
+            // record_commit is the
             // started-aware commit — it consumes the
             // note_commit_start recorded above, so a load that
             // started on a history entry under a pending
@@ -8778,7 +9301,7 @@ impl App {
             HistEffect::Push => self.tabs[idx].hist.record_push(&live),
             HistEffect::Replace => self.tabs[idx].hist.record_replace(&live),
             HistEffect::Pop => self.tabs[idx].hist.record_pop(&live),
-            // AUDIT V28 A6-1: a Traversal outcome is NOT a no-op —
+            // a Traversal outcome is NOT a no-op —
             // the intent only recorded `pending`, so this signal
             // is what moves the history index and consumes it.
             HistEffect::Traversal => self.tabs[idx].hist.record_traversal(&live),
@@ -8790,7 +9313,7 @@ impl App {
             // (site-opened) tab that commits a page is a
             // normal tab from then on, and a later download
             // capture in it must never close it.
-            // AUDIT 0.33 (WS1): the clear is gated on COMMIT
+            // the clear is gated on COMMIT
             // only. The pre-0.33 rule cleared on ANY landing
             // (Push/Replace included), and a download file's
             // SourceChanged — classified Push — cleared it
@@ -8814,13 +9337,13 @@ impl App {
             // landing, one visit. (Push/Replace outcomes
             // are same-document moves and never record;
             // the store itself refuses internal pages and
-            // every other unrecordable URL.) AUDIT
-            // 0.41.3: the recording point moved OUT of
+            // every other unrecordable URL.)
+            // The recording point moved OUT of
             // this Commit — see the A-F2 block below.
             // 0.41.2: the commit did not record at once
             // — it stashed the URL as the tab's pending
             // visit for the completion verdict to decide.
-            // AUDIT 0.41.3 (A-F2): the stash is GONE. The
+            // the stash is GONE. The
             // candidate now arrives on its own channel —
             // the ContentLoading registration queues
             // `(nav_id, url)` in the tab's `PendingVisit`
@@ -8848,7 +9371,7 @@ impl App {
         if let Some(new_url) = outcome.adopted {
             let id = self.tabs[idx].id;
             self.tabs[idx].url = new_url.clone();
-            // AUDIT 0.30.1 (A2-C4): retire the tab's
+            // retire the tab's
             // chosen-video flag when the designation does not
             // survive this URL change. The document gate resets
             // its designation on every route change; through
@@ -8883,8 +9406,8 @@ impl App {
                     || self.downloads_panel_open)
             {
                 // The panel names the page it was computed for;
-                // a navigation retires it (AUDIT V26 D3).
-                // AUDIT 0.31 (A1-F1): the theme picker follows
+                // a navigation retires it.
+                // the theme picker follows
                 // the same dismissal law — through 0.30 only
                 // Teleport was retired here, so the picker (and
                 // the grown chrome rect) survived navigation.
@@ -8904,7 +9427,7 @@ impl App {
         stale_note
     }
 
-    /// SourceChanged (AUDIT V26, defect D7): the platform's
+    /// SourceChanged : the platform's
     /// live URL for a tab. Start tabs are skipped (their URL is
     /// the internal start URL by definition; a converted tab is
     /// no longer start and flows normally from then on).
@@ -8931,7 +9454,7 @@ impl App {
             return; // the start page manages itself
         }
         // Observer notes are untrusted hints from page script
-        // (AUDIT V26 D7): the reducer owns acceptance now. In
+        // : the reducer owns acceptance now. In
         // the pre-Source window it applies the same-origin gate
         // v25 applied here (a page must never spoof another
         // origin into the bar); once Source has settled the
@@ -9005,7 +9528,7 @@ impl App {
         }
         let root_id = self.server.root_id_for_url(&url);
         let real = !url.is_empty() && url != "about:blank";
-        // AUDIT 0.33: the Downloads page's own load is exempt
+        // the Downloads page's own load is exempt
         // from the allowlist check for its tab, under the
         // same exact-spelling discipline as add_tab's
         // admission (core's allowlist does not know
@@ -9031,7 +9554,7 @@ impl App {
             return;
         }
         if real {
-            // AUDIT 0.32.1 (P3-1): the same defense for
+            // the same defense for
             // credentialed URLs. The layer above checks only
             // the scheme, so a userinfo URL that reached the
             // load stage without the navigation handler's
@@ -9067,7 +9590,7 @@ impl App {
             }
         }
         if !finished {
-            // AUDIT V29: a new document retires the old
+            // a new document retires the old
             // document's chosen-video designation.
             if real {
                 self.lite.clear_chosen(tab_id);
@@ -9078,7 +9601,7 @@ impl App {
                 tab.last_load_start = Some(Instant::now());
                 // A load that is not the pending traversal's target
                 // pre-empts the intent (user clicked a link while a
-                // back/forward was in flight) — AUDIT 0.31
+                // back/forward was in flight) —
                 // (A6-F1): UNLESS the load's start URL is itself
                 // an entry in this tab's history. That is a
                 // coalesced traversal landing (the webview raced
@@ -9096,7 +9619,7 @@ impl App {
                 }
             }
             if real {
-                // AUDIT V26 (D7): the commit feeds the reducer —
+                // the commit feeds the reducer —
                 // it adopts the URL (a redirect chain's final hop
                 // wins) and re-arms note acceptance for the new
                 // document.
@@ -9106,6 +9629,11 @@ impl App {
             {
                 let tab = &mut self.tabs[idx];
                 tab.loading = false;
+                // Polish F21: a successful load clears the
+                // tab's process-failure signal.
+                if real {
+                    tab.proc_failed = false;
+                }
                 if real {
                     if tab.is_start {
                         tab.title = "Start".to_string();
@@ -9115,8 +9643,8 @@ impl App {
                 }
             }
             if real {
-                // The reducer records the history commit (AUDIT
-                // V26 D7) — one writer for URL + history. (A
+                // The reducer records the history commit
+                // — one writer for URL + history. (A
                 // swallowed download finish never reaches here;
                 // it returned at the top.)
                 self.apply_url_event(idx, UrlEvent::CommitFinish(url.clone()));
@@ -9124,11 +9652,11 @@ impl App {
         }
         if real {
             self.set_tab_root(idx, root_id);
-            // Shield page-state (AUDIT V21): the committed URL is
+            // Shield page-state : the committed URL is
             // the party/`domain=` context for this tab's requests.
             self.shield.set_page_url(tab_id, &url);
             if !self.shield.on.load(std::sync::atomic::Ordering::Relaxed) {
-                // Shield OFF (AUDIT V23): a view built while the
+                // Shield OFF : a view built while the
                 // Shield was on keeps its document-start script
                 // registered (WebView2 cannot unregister one), so
                 // every fresh document of such a view starts with
@@ -9139,7 +9667,7 @@ impl App {
                 // needed this (it reads the atomic flag per
                 // request). The residual window — document-start
                 // to load-start, before any page content runs —
-                // is documented in AUDIT v23.
+                // is documented in
                 if let Some(v) = self.tabs[idx].view() {
                     let _ = v.evaluate_script(
                         "window.__picoShieldOff=1;\
@@ -9148,7 +9676,7 @@ impl App {
                     );
                 }
             }
-            // AUDIT V26 (D6, interplay item d): the collapse
+            // the collapse
             // layer's arming flag is maintained with the same
             // discipline — 1 only when BOTH filters are off
             // (byte-identical passthrough), 0 whenever either is
@@ -9219,7 +9747,7 @@ impl App {
                 }
             }
         }
-        // AUDIT 0.33: a downloads tab's own load finish pushes
+        // a downloads tab's own load finish pushes
         // the page data (forced — the freshly loaded page must
         // render current data even when the signature gate
         // would call it unchanged). 0.34: the committed
@@ -9297,14 +9825,12 @@ fn ensure_watch(
 }
 
 /// Should a change under this relative path trigger a reload?
-/// Directories that never affect the rendered page are ignored
-/// (dependency trees and VCS internals are the watcher-flood sources).
+/// The rule itself lives in the testable core
+/// (`pico_core::core::server::is_relevant_change`): ignored
+/// directories (node_modules/.git) plus editor save artifacts
+/// (Area 06 F7).
 fn is_relevant_change(rel: &Path) -> bool {
-    const IGNORED: &[&str] = &["node_modules", ".git"];
-    !rel.components().any(|c| {
-        let name = c.as_os_str().to_string_lossy();
-        IGNORED.iter().any(|i| *i == name)
-    })
+    pico_core::core::server::is_relevant_change(rel)
 }
 
 // ---------------------------------------------------------------------------
@@ -9322,7 +9848,7 @@ fn spawn_detector(proxy: EventLoopProxy<UserEvent>) {
         let mut last_sig = String::new();
         loop {
             let listeners = enum_listeners();
-            // AUDIT L2: the PID->name cache forgot nothing in v12, so a
+            // the PID->name cache forgot nothing in v12, so a
             // recycled PID could wear a dead process's name forever.
             // Evict any PID that is not listening any more, and only
             // look up names for PIDs we have never seen.
@@ -9370,7 +9896,7 @@ fn spawn_detector(_proxy: EventLoopProxy<UserEvent>) {}
 
 /// Fetch the TCP listener table for one address family (4 or 6),
 /// retrying the allocate-and-call dance when the required size moves
-/// between the two calls (AUDIT L3 — v12 took one shot and a size
+/// between the two calls (
 /// race blanked the whole scan cycle).
 #[cfg(windows)]
 fn get_tcp_table(af: u32) -> Option<Vec<u8>> {
@@ -9432,7 +9958,7 @@ fn enum_listeners() -> Vec<Listener> {
     let mut out = Vec::new();
     // The tables are read as (u32 count, packed rows). The row
     // count is clamped to what the buffer can physically hold, so a
-    // lying header can never walk the parse off the end (AUDIT L3).
+    // lying header can never walk the parse off the end.
     if let Some(buf) = get_tcp_table(4) {
         let n = u32::from_ne_bytes(buf[0..4].try_into().unwrap_or([0; 4])) as usize;
         let max_rows = (buf.len().saturating_sub(4)) / std::mem::size_of::<MIB_TCPROW_OWNER_PID>();
@@ -9572,17 +10098,17 @@ fn show_native_dialog(title: &str, text: &str) {
 type WebContext = wry::WebContext;
 
 /// Build the chrome WebView — used at startup and by the watchdog's
-/// single recreation (AUDIT V14-3), so both paths construct the
+/// single recreation, so both paths construct the
 /// shell in exactly the same way.
 ///
 /// The navigation handler is the v14 fix for the v13 black shell
-/// (AUDIT V14-1): it allows *exactly* the chrome document (the
+/// : it allows *exactly* the chrome document (the
 /// initial `with_url` load and its protocol-internal rewrite) and
 /// denies everything else — v13's deny-all version also cancelled
 /// the initial load, because wry applies the handler to WebView2's
 /// `NavigationStarting` for every navigation including the first.
 ///
-/// Transparency (AUDIT V16-2): the controller background is
+/// Transparency : the controller background is
 /// transparent (wry's `with_transparent` maps to WebView2's
 /// `DefaultBackgroundColor` = transparent in the pinned wry 0.53.5)
 /// so the document's feather strip can blend the header into the
@@ -9605,11 +10131,11 @@ fn build_chrome(
     let proxy_dl = proxy.clone();
     let builder = WebViewBuilder::new_with_web_context(web_ctx)
         .with_url(CHROME_URL)
-        // Transparent controller background (AUDIT V16-2, above).
+        // Transparent controller background.
         .with_transparent(true)
         .with_custom_protocol("pico".to_string(), pico_protocol_handler(shared.clone()))
         .with_ipc_handler(move |request: Request<String>| {
-            // AUDIT V28 (A1-L5): drop oversize bodies HERE. The
+            // drop oversize bodies HERE. The
             // 64 KB command cap used to be enforced only in the
             // event loop, after the body had been cloned out of
             // the request and queued as an event — the cap
@@ -9629,11 +10155,11 @@ fn build_chrome(
             let url = normalize_pico_url(&url);
             url == CHROME_URL || url == "pico://chrome/"
         })
-        // AUDIT V15-4: the chrome has no window.open surface by
+        // the chrome has no window.open surface by
         // design; deny explicitly instead of relying on wry/WebView2
         // defaults, so a future chrome-page change can never turn a
         // popup into a shell escape. (Content views route popups to
-        // new tabs through their own handler — AUDIT V22-10.)
+        // new tabs through their own handler —
         .with_new_window_req_handler(|url, _features| {
             crate::log::info(&format!(
                 "chrome new-window request denied: {}",
@@ -9645,7 +10171,7 @@ fn build_chrome(
         .with_bounds(bounds)
         .with_visible(true);
     // The same pinned browser arguments as every content WebView
-    // (AUDIT V18-2): one user-data folder, one options set — see
+    // : one user-data folder, one options set — see
     // build_content_view. (No user agent and no media probe here:
     // the chrome serves only Pico's internal pages.)
     #[cfg(windows)]
@@ -9653,10 +10179,66 @@ fn build_chrome(
         use wry::WebViewBuilderExtWindows;
         builder.with_additional_browser_args(pico_core::core::media::PICO_BROWSER_ARGS)
     };
-    builder.build_as_child(&**window).map_err(|e| e.to_string())
+    let view = builder
+        .build_as_child(&**window)
+        .map_err(|e| e.to_string())?;
+    // Revamp2 (research 07 S4): the chrome's container has
+    // the same pre-commit erase exposure as a content
+    // container during watchdog recreation — same paint.
+    // (The chrome view itself is built visible and stays
+    // visible; only its container background is painted,
+    // never the view's own background colour — the feather
+    // law in the visibility tests is untouched.)
+    install_container_paint(&view);
+    Ok(view)
+}
+
+/// Startup phase timings (research 07 §5.4): millisecond
+/// marks recorded by `run_with_server` (state loaded, nav
+/// loaded, icons preloaded, window shown), read once at the
+/// chrome handshake to emit ONE summary line. Durations
+/// only — no URLs, no paths, nothing else ever rides this.
+static STARTUP_MARKS: Mutex<[u128; 4]> = Mutex::new([0; 4]);
+static STARTUP_T0: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+fn startup_mark(idx: usize, t0: std::time::Instant) {
+    let mut marks = STARTUP_MARKS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    marks[idx] = t0.elapsed().as_millis();
+}
+
+/// The one startup summary line (research 07 §5.4): total
+/// plus phase deltas, all durations in milliseconds.
+fn log_startup_summary() {
+    let (t0, marks) = {
+        let t = STARTUP_T0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let m = STARTUP_MARKS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (*t, *m)
+    };
+    let Some(t0) = t0 else { return };
+    log::info(&format!(
+        "startup summary: total={}ms state={}ms nav={}ms icons={}ms window={}ms (durations from server start)",
+        t0.elapsed().as_millis(),
+        marks[0],
+        marks[1],
+        marks[2],
+        marks[3]
+    ));
 }
 
 pub fn run() {
+    // AppUserModelID first (revamp 02 G3/R2): Microsoft's
+    // rule is that the explicit ID is set during initial
+    // startup BEFORE the application presents any UI —
+    // this line precedes the event loop, the window, and
+    // every WebView. The outcome is logged below, once
+    // the log is open (the dpi outcome's pattern).
+    let aumid_outcome = set_app_user_model_id();
     // Data relocation (0.41.0): ALL persistent state lives in
     // %LOCALAPPDATA%\Pico now — nothing beside the exe. The
     // legacy migration runs BEFORE the log opens, because
@@ -9674,7 +10256,7 @@ pub fn run() {
     let exe = pstore::exe_dir();
     let home_dir = pstore::pico_dir();
     let legacy_exe = pstore::legacy_exe_data_dir(&exe);
-    // AUDIT 0.41.1 (Front A F4): the source choice is a
+    // the source choice is a
     // fall-through, not an if/else on existence. Through
     // 0.41.0 a beside-exe `data\` folder that existed but
     // yielded NO migration (empty, or log-only) shadowed
@@ -9716,6 +10298,7 @@ pub fn run() {
         std::process::id()
     ));
     log::info(&format!("dpi awareness: {}", crate::dpi::outcome()));
+    log::info(&format!("app user model id: {aumid_outcome}"));
     // Say where everything lives (0.41.0): the AppData home,
     // and how it was resolved.
     {
@@ -9725,7 +10308,7 @@ pub fn run() {
             choice.reason,
             choice.dir.display()
         ));
-        // AUDIT 0.31 (A5-L11): say plainly when the home
+        // say plainly when the home
         // lives on a network path (a UNC-pointed profile) —
         // state and profile I/O then cross the network,
         // which explains slow or odd startup and must not
@@ -9742,7 +10325,7 @@ pub fn run() {
             .map(|p| p.display().to_string())
             .unwrap_or_default();
         let report = &migration.report;
-        // AUDIT 0.34.1 (field addition): the itemized
+        // the itemized
         // failures and pure skips log BEFORE the summary
         // line — relative paths only, never contents, so
         // the summary's counts are always preceded by the
@@ -9773,7 +10356,7 @@ pub fn run() {
         if migration.log_carried {
             log::info("data: migration carried the legacy pico.log into the new home");
         }
-        // AUDIT 0.41.1 (Front A F7): a legacy log that
+        // a legacy log that
         // could not be carried is said out loud — through
         // 0.41.0 the failure was silent even as the source
         // holding the only copy was removed.
@@ -9813,7 +10396,7 @@ pub fn run() {
             ));
         }
     }
-    // AUDIT 0.41.1 (Front A F4): a second legacy home
+    // a second legacy home
     // that lost the source choice is named, not silent.
     if let Some(shadowed) = &shadowed_source {
         log::info(&format!(
@@ -9821,7 +10404,7 @@ pub fn run() {
             shadowed.display()
         ));
     }
-    // AUDIT 0.41.1 (Front A F10): if the migration ran
+    // if the migration ran
     // and the new home could not even hold the log (an
     // unwritable home is exactly the case where every
     // outcome line above went nowhere), leave the outcome
@@ -9884,6 +10467,13 @@ pub fn run() {
 }
 
 fn run_with_server(server: FileServer) {
+    let startup_t0 = std::time::Instant::now();
+    {
+        let mut t0 = STARTUP_T0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *t0 = Some(startup_t0);
+    }
     log::info(&format!("file server on 127.0.0.1:{}", server.port()));
 
     let load_outcome = pstore::load_from_checked(&pstore::state_path());
@@ -9904,7 +10494,7 @@ fn run_with_server(server: FileServer) {
             PersistState::default()
         }
     };
-    // AUDIT V28 (A3-M3): the sanitizer replaced an unknown
+    // the sanitizer replaced an unknown
     // palette id — say so once, here, because the next save
     // makes the replacement permanent and this line is the
     // only trace of what the file used to say.
@@ -9912,27 +10502,58 @@ fn run_with_server(server: FileServer) {
         log::info("state: unknown palette id in state file; default palette applied");
         persist.theme_id_replaced = false;
     }
-    // Palette migration (AUDIT V27-A2): an empty theme_id is a
+    // Palette migration : an empty theme_id is a
     // pre-v27 state (the field did not exist). The user's order
     // was "use this as the new theme" (Forest, the first card
     // of his set), so a migrated install lands on Forest —
     // Violet remains one picker click away. A fresh install
     // already defaults to Forest in PersistState::default.
     if persist.theme_id.is_empty() {
+        // ROUND 3 ST-4: this migration save goes through
+        // the same merged+locked discipline as `save_state`
+        // (baseline = the snapshot as loaded, ours = the
+        // migrated snapshot), never a direct `pstore::save`.
+        let baseline = persist.clone();
         persist.theme_id = pico_core::core::themes::DEFAULT_PALETTE_ID.to_string();
         if state_was_loaded {
             log::info(
                 "theme: pre-v27 state migrated to the forest palette (violet is in the theme picker)",
             );
-            if let Err(e) = pstore::save(&persist) {
-                log_save_failure(&e);
-            }
+            persist = save_state_snapshot_merged(&pstore::state_path(), &baseline, &persist);
         }
     }
     log::info(&format!(
         "theme: palette={} mode={}",
         persist.theme_id, persist.theme
     ));
+    // Revamp2 (research 02 C2 + 07): two pre-environment
+    // theme seeds, both BEFORE any WebView2 environment
+    // exists in this process. (1) The container erase
+    // paint's colour, so the first container ever created
+    // already erases in theme colour. (2) The documented
+    // WEBVIEW2_DEFAULT_BACKGROUND_COLOR environment
+    // variable — the runtime's own default surface for a
+    // controller whose app has not set one yet; Pico ALSO
+    // sets the controller background explicitly at build
+    // (ControllerOptions3), so this is the belt to that
+    // suspender: it covers any surface the explicit set
+    // cannot reach. Format per Microsoft's doc: 8 hex
+    // digits, alpha first (AARRGGBB).
+    set_container_bg(&persist.theme_id, &persist.theme);
+    {
+        let (r, g, b, a) =
+            pico_core::core::themes::surface_rgba(&persist.theme_id, persist.theme == "dark");
+        // SAFETY: single-threaded process start — no
+        // environment or view exists yet, and nothing in
+        // the process reads env concurrently.
+        unsafe {
+            std::env::set_var(
+                "WEBVIEW2_DEFAULT_BACKGROUND_COLOR",
+                format!("{a:02X}{r:02X}{g:02X}{b:02X}"),
+            );
+        }
+    }
+    startup_mark(0, startup_t0);
 
     // The savings book (0.30): load the persisted lifetime,
     // then the one-time seed — a pre-0.30 file carries the
@@ -9943,7 +10564,7 @@ fn run_with_server(server: FileServer) {
     let stats_book = Arc::new(pico_core::core::stats::StatsBook::new());
     stats_book.load(persist.stats);
     if persist.stats.shield.blocked == 0 && persist.blocked_total > 0 {
-        // AUDIT 0.31 (A5-L4): the seed applies only into a
+        // the seed applies only into a
         // COMPLETELY empty book; the log must say what actually
         // happened — through 0.30 this line claimed "carried
         // over" even when the book's gate refused the seed.
@@ -9995,6 +10616,8 @@ fn run_with_server(server: FileServer) {
         }
     };
 
+    startup_mark(1, startup_t0);
+
     // The favicon cache (0.41.2): `<Pico home>/icons/`,
     // resolved here exactly like the nav file's home —
     // core never resolves the home itself. Preloaded for
@@ -10002,11 +10625,16 @@ fn run_with_server(server: FileServer) {
     // history renders already carry icons.
     let mut icons_cache = IconCache::new(pstore::pico_dir().join("icons"));
     {
+        // Scoped preload (research 07 §5.5): only what the
+        // start page paints — bookmarks + the recent tiles.
+        // History-only hosts load lazily when the history
+        // surface opens.
+        let recent = nav_store.recent(navcmd::RECENT_TILES);
         let urls: Vec<&str> = nav_store
             .bookmarks
             .iter()
             .map(|b| b.url.as_str())
-            .chain(nav_store.history.iter().map(|e| e.url.as_str()))
+            .chain(recent.iter().map(|e| e.url.as_str()))
             .collect();
         icons_cache.preload(urls);
     }
@@ -10016,6 +10644,7 @@ fn run_with_server(server: FileServer) {
         startup_icon_map.len(),
         icons_cache.dir().display()
     ));
+    startup_mark(2, startup_t0);
 
     let shared: Shared = Arc::new(Mutex::new(SharedData {
         services: Vec::new(),
@@ -10027,10 +10656,13 @@ fn run_with_server(server: FileServer) {
         stats: stats_book.view(),
         nav_bookmarks: nav_store.bookmarks.clone(),
         nav_recent: nav_store.recent(navcmd::RECENT_TILES).to_vec(),
-        history_init: serde_json::json!({
-            "entries": history_entries_json(&nav_store.history, &startup_icon_map),
-        })
-        .to_string(),
+        // Deferred (research 07 §5.5): an empty placeholder —
+        // the full payload builds on the first history serve
+        // (from the nav_history mirror) or the first history
+        // push, never at startup.
+        history_init: "{\"v\":2,\"entries\":[],\"icons\":{}}".to_string(),
+        history_init_ready: false,
+        nav_history: nav_store.history.clone(),
         icon_uris: startup_icon_map,
         // 0.34: the Downloads page's initial data — an
         // empty-but-valid snapshot JSON (the frozen
@@ -10065,7 +10697,7 @@ fn run_with_server(server: FileServer) {
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
 
-    // The runtime window icon (AUDIT V24-1): the Pico mark
+    // The runtime window icon : the Pico mark
     // resampled from the master artwork by scripts/gen_icon.py,
     // handed to tao as raw RGBA at window
     // creation. This is the icon route with ZERO resource risk —
@@ -10088,13 +10720,13 @@ fn run_with_server(server: FileServer) {
     let icon_set = window_icon.is_some();
 
     // Restore the previous window geometry when we have a valid one
-    // (AUDIT L7); tao clamps nothing itself, and WindowRect validation
+    //; tao clamps nothing itself, and WindowRect validation
     // at load keeps the values sane.
     let mut builder = WindowBuilder::new()
         .with_title("Pico")
         .with_window_icon(window_icon)
         .with_decorations(false)
-        // No-flash startup (AUDIT V14-4): the window stays hidden
+        // No-flash startup : the window stays hidden
         // until the chrome and the first tab exist and are laid out,
         // so the user's first frame is the finished shell — never an
         // empty (black) window mid-construction.
@@ -10119,15 +10751,15 @@ fn run_with_server(server: FileServer) {
     if icon_set {
         log::info("window icon: set (runtime)");
     }
-    // The window's own background is the theme surface too (AUDIT
-    // V14-2): any pixel no webview covers — during the first layout,
+    // The window's own background is the theme surface too:
+    // any pixel no webview covers — during the first layout,
     // a resize, a DPI change — shows the theme, not black.
     window.set_background_color(Some(theme_bg_rgba(&persist.theme_id, &persist.theme)));
     if restore_maximized {
         window.set_maximized(true);
     }
 
-    // Media environment diagnostics (AUDIT V18-3): the runtime
+    // Media environment diagnostics : the runtime
     // version, the effective content user agent, and the profile
     // folder are the three facts every media/cookie question
     // starts from — put them on the record before anything loads.
@@ -10142,7 +10774,7 @@ fn run_with_server(server: FileServer) {
         pico_core::core::media::UA_FORM,
         truncate_chars(&user_agent, 80)
     ));
-    // The profile folder (AUDIT V18-3): derived once in core,
+    // The profile folder : derived once in core,
     // the same on every launch, never deleted by anything in Pico.
     let data_dir = pstore::webview_data_dir();
     log::info(&format!("webview data dir: {}", data_dir.display()));
@@ -10152,7 +10784,7 @@ fn run_with_server(server: FileServer) {
             data_dir.display()
         ));
     }
-    // The remember-me witness (AUDIT V22-16): the profile above is
+    // The remember-me witness : the profile above is
     // the one pinned folder every launch reuses; whether a cookies
     // database already exists inside it is the ground truth for
     // "a previous session's sign-ins persisted". Existence only —
@@ -10174,7 +10806,7 @@ fn run_with_server(server: FileServer) {
 
     // The chrome is the app's only control surface; if it cannot be
     // created there is no app — per-tab resilience (M6) starts below
-    // this line, and the handshake watchdog (AUDIT V14-3) guards the
+    // this line, and the handshake watchdog guards the
     // softer failure where creation succeeds but the page never
     // comes up.
     let (chrome_phys, _) = {
@@ -10195,11 +10827,16 @@ fn run_with_server(server: FileServer) {
         ),
     };
     harden_webview_profile(&chrome, "chrome");
+    // Revamp 01 G1/R1: the chrome's process-failure
+    // observer (content views get theirs in
+    // build_content_view; chrome recreations get theirs
+    // in the recreation paths).
+    attach_process_failed(&chrome, None, proxy.clone());
     log::info("chrome webview created (generation 1); awaiting ready handshake");
 
     let (watch_tx, watch_rx) = std::sync::mpsc::sync_channel::<(u64, Vec<PathBuf>)>(256);
 
-    // The Shield (AUDIT V21): the runtime exists from the first
+    // The Shield : the runtime exists from the first
     // WebView (handlers consult it per request and fail open
     // while it is empty); the filter lists compile on a
     // background thread so window creation never waits on them.
@@ -10213,8 +10850,10 @@ fn run_with_server(server: FileServer) {
         "shield: {} (lists loading in background)",
         if persist.shield_on { "on" } else { "off" }
     ));
+    let shield_wake = Arc::new(ShieldWake::new());
     {
         let shield_bg = shield.clone();
+        let shield_wake_bg = shield_wake.clone();
         let proxy_bg = proxy.clone();
         std::thread::spawn(move || {
             let t0 = Instant::now();
@@ -10222,22 +10861,70 @@ fn run_with_server(server: FileServer) {
             // binary. The lists come from the data/lists cache
             // or a first-run download of the four canonical
             // sources (core::lists owns the policy; winhttp_get
-            // is the transport). One in-session retry after
-            // 60 s; after that the Shield stays idle until the
-            // next launch — the fail-open law throughout, so a
-            // listless Pico is a working Pico.
+            // is the transport). Acquisition retries in-session
+            // on a backoff (60 s, 2 m, 5 m, then every 10 m)
+            // until an engine installs — the fail-open law
+            // throughout, so a listless Pico is a working Pico.
+            //
+            // ROUND 3 SH-2: the retry respects the Shield
+            // toggle. No fetch attempt starts while Shield is
+            // off — the thread parks on the wake Condvar
+            // until it is toggled on. Backoff waits are
+            // interruptible the same way: toggling ON during
+            // a wait wakes the thread for an immediate
+            // attempt, toggling OFF returns it to
+            // waiting-for-on. An in-flight fetch may finish
+            // and install (harmless — the per-request
+            // decide() reads the toggle), but no NEW attempt
+            // starts while off.
             let cache_dir = pico_core::core::lists::lists_dir(&pstore::pico_dir());
-            let fetch =
-                |src: &pico_core::core::lists::ListSource| winhttp_get(src.url, src.max_bytes);
+            let fetch = |url: &str, max_bytes: usize| winhttp_get(url, max_bytes);
+            // ROUND 3 SH-4: before the first full acquire
+            // attempt, compile an engine from the standing
+            // cache only (no network) and install it at
+            // once, so protection is live during the refresh
+            // the full acquire may do. The full acquire's
+            // result replaces it when Ready.
+            if let Some(engine) = pico_core::core::lists::compile_from_cache(&cache_dir) {
+                let (script, _info) = engine.build_document_script(
+                    engine.derived_cosmetic_budget().max(COSMETIC_SCRIPT_BUDGET),
+                    engine
+                        .derived_scriptlet_budget()
+                        .max(SCRIPTLET_SCRIPT_BUDGET),
+                );
+                log::info("shield: engine installed from standing cache (refresh follows)");
+                shield_bg.install(engine, script);
+                let _ = proxy_bg.send_event(UserEvent::ShieldReady);
+            }
             let mut attempt = 0usize;
-            loop {
+            // Polish F7: a first-run offline launch must not
+            // stay unprotected all session — keep retrying
+            // list acquisition on a backoff (60s, 2m, 5m, then
+            // every 10m) until an engine installs.
+            let backoff_secs = [60u64, 120, 300, 600];
+            'acquire: loop {
+                // SH-2 (a): park until Shield is toggled on.
+                loop {
+                    if shield_bg.on.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                    let seen = shield_wake_bg.generation();
+                    if shield_bg.on.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                    shield_wake_bg.wait_change(seen, None);
+                }
                 attempt += 1;
                 match pico_core::core::lists::acquire_lists(&cache_dir, &fetch) {
                     pico_core::core::lists::AcquireOutcome::Ready(engine) => {
                         let engine = *engine;
                         let report = engine.report().clone();
-                        let (script, info) = engine
-                            .build_document_script(COSMETIC_SCRIPT_BUDGET, SCRIPTLET_SCRIPT_BUDGET);
+                        let (script, info) = engine.build_document_script(
+                            engine.derived_cosmetic_budget().max(COSMETIC_SCRIPT_BUDGET),
+                            engine
+                                .derived_scriptlet_budget()
+                                .max(SCRIPTLET_SCRIPT_BUDGET),
+                        );
                         log::info(&format!(
                             "shield: lists compiled — {} network, {} cosmetic ({} generic + {} specific on {} hosts), {} scriptlets ({} entries on {} hosts), {} skipped — in {}ms; document script {} bytes ({} cosmetic hosts, {} scriptlet hosts)",
                             report.network_rules + report.network_exceptions,
@@ -10255,19 +10942,40 @@ fn run_with_server(server: FileServer) {
                             info.scriptlet_hosts,
                         ));
                         shield_bg.install(engine, script);
-                        break;
+                        break 'acquire;
                     }
                     pico_core::core::lists::AcquireOutcome::Unavailable(why) => {
+                        let wait = backoff_secs[(attempt - 1).min(backoff_secs.len() - 1)];
                         log::error(&format!(
-                            "shield: lists unavailable ({why}); Shield idle until lists land"
+                            "shield: lists unavailable ({why}); retrying in {wait}s"
                         ));
-                        if attempt >= 2 {
-                            break;
+                        // SH-2 (b): interruptible backoff —
+                        // park on the wake Condvar until the
+                        // deadline, a toggle signal, or the
+                        // toggle going off. A signal with the
+                        // toggle ON retries immediately; the
+                        // toggle OFF falls back to the
+                        // waiting-for-on park at the loop head.
+                        let seen = shield_wake_bg.generation();
+                        let deadline = Instant::now() + Duration::from_secs(wait);
+                        loop {
+                            if !shield_bg.on.load(std::sync::atomic::Ordering::Relaxed) {
+                                break;
+                            }
+                            let remaining = deadline.saturating_duration_since(Instant::now());
+                            if remaining.is_zero() {
+                                break;
+                            }
+                            if shield_wake_bg.wait_change(seen, Some(remaining)) != seen {
+                                break;
+                            }
                         }
-                        std::thread::sleep(std::time::Duration::from_secs(60));
                     }
                 }
             }
+            // Polish F7: ShieldReady means an engine actually
+            // installed — it is sent only on the Ready path
+            // above (the loop breaks only there).
             let _ = proxy_bg.send_event(UserEvent::ShieldReady);
         });
     }
@@ -10305,10 +11013,13 @@ fn run_with_server(server: FileServer) {
         {
             let candidate_text = candidate.to_string_lossy().into_owned();
             if persist.legacy_downloads_dir.as_deref() != Some(candidate_text.as_str()) {
+                // ROUND 3 ST-4: merged+locked like every
+                // state save (baseline = the snapshot before
+                // this change, ours = with the legacy folder
+                // recorded), never a direct `pstore::save`.
+                let baseline = persist.clone();
                 persist.legacy_downloads_dir = Some(candidate_text);
-                if let Err(e) = pstore::save(&persist) {
-                    log_save_failure(&e);
-                }
+                persist = save_state_snapshot_merged(&pstore::state_path(), &baseline, &persist);
             }
         }
         if let Some(legacy) = &persist.legacy_downloads_dir {
@@ -10377,10 +11088,12 @@ fn run_with_server(server: FileServer) {
         window: window.clone(),
         web_ctx,
         chrome,
+        graveyard: Vec::new(),
         tabs: Vec::new(),
         active: 0,
         next_tab_id: 1,
         server,
+        persist_baseline: persist.clone(),
         persist,
         shared: shared.clone(),
         proxy: proxy.clone(),
@@ -10395,6 +11108,7 @@ fn run_with_server(server: FileServer) {
         last_dl_page_sig: 0,
         last_dl_card_sig: 0,
         last_snap_sig: 0,
+        themes_sent: false,
         chrome_gen: 1,
         chrome_ready: false,
         chrome_snapshot_logged: false,
@@ -10402,6 +11116,7 @@ fn run_with_server(server: FileServer) {
         user_agent,
         probe_budget: Arc::new(Mutex::new(MediaProbeBudget::new())),
         shield,
+        shield_wake,
         stats: stats_book,
         last_stats_sig: 0,
         lite,
@@ -10411,6 +11126,17 @@ fn run_with_server(server: FileServer) {
         palette_panel_open: false,
         context_menu: None,
         tab_menu: None,
+        shared_env: None,
+        shell_notice: None,
+        shell_notice_seq: 0,
+        shield_available: false,
+        closed_tabs: tabcmd::ClosedTabStack::new(),
+        suppress_closed_record: false,
+        reveal_watchdog_seq: 0,
+        pending_gate: None,
+        gate_epoch: 0,
+        spare_warming: false,
+        proc_recovery: HashMap::new(),
         pending_focus_addr: false,
         live_start_tabs: std::sync::Arc::new(Mutex::new(std::collections::HashSet::new())),
         live_downloads_tabs: std::sync::Arc::new(Mutex::new(std::collections::HashSet::new())),
@@ -10421,25 +11147,45 @@ fn run_with_server(server: FileServer) {
         last_nav_sig: 0,
         last_hist_page_sig: 0,
         nav_rev: 0,
+        nav_dirty: false,
+        nav_last_save_ms: 0,
+        nav_mirror_dirty: false,
+        dl_status_sig: 0,
+        dl_last_progress_push_ms: 0,
+        layout_witness_last_ms: 0,
+        layout_witness_pending: None,
+        layout_witness_seq: 0,
+        layout_witness_armed: false,
         icon_rev: 0,
         last_layout_sig: String::new(),
         expected_nav: std::sync::Arc::new(Mutex::new(std::collections::HashMap::new())),
         userinfo_adopt: std::sync::Arc::new(Mutex::new(std::collections::HashMap::new())),
     };
 
+    // Revamp 01 G2/R2: adopt the chrome's environment as
+    // the one shared environment BEFORE the first content
+    // view is built, so every content builder can share it
+    // (see the `shared_env` field). Also registers the
+    // environment's BrowserProcessExited log observer.
+    app.adopt_chrome_environment();
+
     // 0.34: seed the shared Downloads-page init data with the
     // coordinator's REAL snapshot (restored tasks included)
     // before any tab can render the page.
     app.push_downloads_page(true);
-    // 0.41.0: the same seeding for the History page's init
-    // data (the shared mirror was built from the loaded
-    // store; this settles the push signature).
-    app.push_history_page(true);
+    // History init data is NOT seeded here (research 07
+    // §5.5): the payload is deferred until the history
+    // surface is actually opened — `open_history_page`
+    // forces the push, and `render_history` builds from
+    // the mirror on a first serve that beats it.
 
     // Startup tabs: open every command-line argument that resolves —
-    // files, directories, URLs, bare ports (AUDIT L4: v12 opened
+    // files, directories, URLs, bare ports (v12 opened
     // argv[1] only and silently dropped the rest).
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
     let mut opened_any = false;
     for arg in &args {
         if arg.starts_with('-') {
@@ -10449,7 +11195,7 @@ fn run_with_server(server: FileServer) {
             app.open_target(target);
             opened_any = true;
         } else {
-            // AUDIT V28 (A5-L7): the raw argument went to the
+            // the raw argument went to the
             // log unredacted — a pasted URL's query (OAuth
             // codes, tokens) landed in pico.log verbatim.
             let shown = pico_core::core::redact::redact_url(arg);
@@ -10461,7 +11207,7 @@ fn run_with_server(server: FileServer) {
     }
     if !opened_any {
         app.add_tab(START_URL, true, true);
-        // AUDIT V26 (D4): startup lands on a fresh start tab —
+        // startup lands on a fresh start tab —
         // the address bar takes focus for immediate typing.
         app.pending_focus_addr = true;
         log::info("no openable startup arguments; start tab opened");
@@ -10469,9 +11215,10 @@ fn run_with_server(server: FileServer) {
     app.layout();
 
     // Shell complete: show the window and arm the chrome handshake
-    // watchdog (AUDIT V14-3/V14-4). Log order is deliberate — pico.log
+    // watchdog. Log order is deliberate — pico.log
     // can reconstruct the whole startup sequence from these lines.
     window.set_visible(true);
+    startup_mark(3, startup_t0);
     log::info("window shown (chrome + initial tab created and laid out)");
     // v16 layout witness: the merged compact header with the feather
     // overlap, straight from the single source of truth in
@@ -10486,8 +11233,8 @@ fn run_with_server(server: FileServer) {
     // File-watcher drain: coalesce bursts (editor saves fire dozens of
     // events), drop changes confined to ignored directories
     // (node_modules/.git), skip roots that already left the server
-    // (AUDIT M2), and fire the per-root SSE broadcast immediately
-    // (AUDIT M1); the UI thread then runs its fallback for tabs that
+    //, and fire the per-root SSE broadcast immediately
+    //; the UI thread then runs its fallback for tabs that
     // missed it.
     {
         let proxy = proxy.clone();
@@ -10498,11 +11245,11 @@ fn run_with_server(server: FileServer) {
                 Ok(m) => m,
                 Err(_) => return,
             };
-            std::thread::sleep(Duration::from_millis(120));
-            let mut pending: Vec<(u64, Vec<PathBuf>)> = vec![first];
-            while let Ok(m) = watch_rx.try_recv() {
-                pending.push(m);
-            }
+            // Area 06 F6: sliding quiet period (~200 ms of
+            // silence, ~1 s cap) instead of the fixed 120 ms
+            // delay — a write still in progress keeps the
+            // batch open, so the reload never fires mid-write.
+            let pending = pico_core::core::server::collect_watch_batch(&watch_rx, first);
             // Group paths by root.
             let mut by_root: HashMap<u64, Vec<PathBuf>> = HashMap::new();
             for (root_id, paths) in pending {
@@ -10551,7 +11298,7 @@ fn run_with_server(server: FileServer) {
                     let _ = tab;
                     // No state of our own changes — the history
                     // machine is fed by the URL reducer and by
-                    // our own traversal calls (AUDIT V26 D7); the
+                    // our own traversal calls; the
                     // snapshot recomputes the nav buttons from it
                     // and the signature gate suppresses a no-op
                     // push.
@@ -10576,9 +11323,22 @@ fn run_with_server(server: FileServer) {
                     app.push_state(false);
                 }
                 UserEvent::PageLoad { tab, finished, url } => app.on_page_load(tab, finished, url),
-                UserEvent::RetireViews { except } => app.retire_views(except),
+                UserEvent::PaintAck { tab, epoch } => app.on_paint_ack(tab, epoch),
+                UserEvent::GateTimer { epoch } => app.on_gate_timer(epoch),
+                UserEvent::RealHide { tab, seq } => app.on_real_hide(tab, seq),
+                UserEvent::WarmSpare => app.warm_spare(),
+                UserEvent::DestroyDying { id } => {
+                    // The wake-up is the whole payload: the
+                    // drain re-judges every entry against
+                    // the pure verdict (this entry's
+                    // handover was settled at park time;
+                    // anything else due goes with it).
+                    if app.graveyard.iter().any(|d| d.tab.id == id) {
+                        app.drain_graveyard();
+                    }
+                }
                 UserEvent::NewWindow { tab, url: raw_url } => {
-                    // AUDIT V28 A6-13: the event is keyed by its
+                    // the event is keyed by its
                     // source tab like every other URL event — a
                     // popup queued by a tab that has since closed
                     // is dropped, not opened.
@@ -10589,7 +11349,7 @@ fn run_with_server(server: FileServer) {
                         ));
                     } else {
                         // The routing decision is core's pure function
-                        // (AUDIT V22-10/15): allowlisted http/https
+                        // : allowlisted http/https
                         // opens a new tab (add_tab enforces the 30-tab
                         // cap and logs its own refusal); internal
                         // action URLs and every other scheme are denied
@@ -10599,7 +11359,23 @@ fn run_with_server(server: FileServer) {
                         match route_new_window(&raw_url) {
                             NewWindowRoute::OpenTab(url) => {
                                 let is_start = url == START_URL;
-                                let new_id = app.add_tab(&url, is_start, true);
+                                // Polish F1 (UX): Ctrl+click /
+                                // middle-click on a page link
+                                // opens a BACKGROUND tab — poll
+                                // the modifier state here, in the
+                                // NewWindow path, and thread it
+                                // through the funnel.
+                                let background = new_window_background_requested();
+                                // Revamp2: popups ride the spare
+                                // funnel too — an adopted spare
+                                // converts onto the popup URL,
+                                // a miss is the create path below
+                                // it always was.
+                                let new_id = if is_start {
+                                    app.open_new_tab_mode(None, background)
+                                } else {
+                                    app.open_new_tab_mode(Some(&url), background)
+                                };
                                 if new_id > 0 {
                                     // 0.32.4: a tab a PAGE opened
                                     // is adopted, not the user's
@@ -10634,7 +11410,7 @@ fn run_with_server(server: FileServer) {
                 }
                 UserEvent::StartAction { tab, source } => {
                     // The ONLY place start-page actions are decided
-                    // (AUDIT V17-1): both transports land here and
+                    // : both transports land here and
                     // go through core::action::dispatch.
                     app.on_start_action(tab, source);
                 }
@@ -10663,6 +11439,16 @@ fn run_with_server(server: FileServer) {
                     log::info("downloads page opened (ctrl+j)");
                     app.open_downloads_page();
                 }
+                UserEvent::AltNavShortcut { dir } => {
+                    if dir < 0 {
+                        app.go(false);
+                    } else {
+                        app.go(true);
+                    }
+                }
+                UserEvent::AltHomeShortcut => {
+                    app.go_home();
+                }
                 UserEvent::HistoryPageShortcut => {
                     // Ctrl+H from content focus, or a
                     // managed-page link naming the History
@@ -10676,7 +11462,7 @@ fn run_with_server(server: FileServer) {
                     app.toggle_active_bookmark();
                 }
                 UserEvent::NavCandidate { tab, nav_id, url } => {
-                    // AUDIT 0.41.3 (A-F2): a navigation's
+                    // a navigation's
                     // committed document started loading —
                     // queue its (nav_id, url) candidate in
                     // the tab's PendingVisit. A candidate
@@ -10687,10 +11473,17 @@ fn run_with_server(server: FileServer) {
                     // to queue and is dropped silently — the
                     // tab's close flush already ran.
                     if let Some(idx) = app.tab_index(tab) {
-                        if let Some(evicted) =
-                            app.tabs[idx].pending_visit.note_candidate(nav_id, &url)
+                        // Revamp 03 (R2): the tab's typed
+                        // flag (set by `navigate_active`)
+                        // is consumed by the FIRST
+                        // candidate that follows it and
+                        // stashed on that candidate.
+                        let typed = std::mem::take(&mut app.tabs[idx].typed_next);
+                        if let Some(evicted) = app.tabs[idx]
+                            .pending_visit
+                            .note_candidate(nav_id, &url, typed)
                         {
-                            app.record_visit_and_title(idx, &evicted);
+                            app.record_visit_and_title(idx, &evicted.url, evicted.typed, None);
                         }
                     }
                 }
@@ -10700,7 +11493,7 @@ fn run_with_server(server: FileServer) {
                     success,
                     http_status,
                 } => {
-                    // AUDIT 0.41.3 (A-F2): the verdict
+                    // the verdict
                     // decides the pending history candidate
                     // carrying ITS OWN nav_id — candidates
                     // are queued by the ContentLoading
@@ -10730,7 +11523,17 @@ fn run_with_server(server: FileServer) {
                             .pending_visit
                             .note_verdict(nav_id, success, http_status)
                         {
-                            VerdictOutcome::Record(url) => app.record_visit_and_title(idx, &url),
+                            VerdictOutcome::Record {
+                                url,
+                                typed,
+                                success,
+                                http_status,
+                            } => app.record_visit_and_title(
+                                idx,
+                                &url,
+                                typed,
+                                Some((success, http_status)),
+                            ),
                             VerdictOutcome::Drop(url) => log::info(&format!(
                                 "nav record skipped (failed navigation): {}",
                                 redact_url(&url)
@@ -10809,6 +11612,9 @@ fn run_with_server(server: FileServer) {
                 UserEvent::DownloadCookiesTimeout { tab, token } => {
                     app.on_download_cookies_timeout(tab, token);
                 }
+                UserEvent::LayoutWitnessFlush { seq } => {
+                    app.on_layout_witness_flush(seq);
+                }
                 UserEvent::DownloadsChanged => {
                     // The manager's state moved (0.34): the
                     // coordinator diffs task statuses into
@@ -10816,7 +11622,54 @@ fn run_with_server(server: FileServer) {
                     // re-push the surfaces through the
                     // signature gates.
                     let effects = app.dl.backend_changed();
-                    app.exec_dl_effects(effects);
+                    // Perf (Lane D, F5): progress-only ticks
+                    // coalesce to ~1 Hz when neither the
+                    // downloads popover nor a downloads page
+                    // is the visible surface. A tick is
+                    // progress-only when the status signature
+                    // (task ids + statuses + retry flags, the
+                    // unseen-failed count, the notice) is
+                    // unchanged — started / finished / failed
+                    // / paused transitions all move it and
+                    // push immediately, as does any tick
+                    // while a downloads surface is visible.
+                    // A dropped tick's effects are only the
+                    // two snapshot pushes, and the next
+                    // executed tick pushes the then-current
+                    // snapshot, so nothing goes stale; the
+                    // chrome badge rides those pushes and
+                    // stays fresh at the 1 Hz cadence.
+                    {
+                        use std::hash::{Hash, Hasher};
+                        let snap = app.dl.snapshot();
+                        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                        for t in &snap.tasks {
+                            t.id.hash(&mut hasher);
+                            t.status.label().hash(&mut hasher);
+                            t.retry_pending.hash(&mut hasher);
+                        }
+                        snap.failed_unseen.hash(&mut hasher);
+                        snap.notice
+                            .as_ref()
+                            .map(|n| (n.seq, n.open))
+                            .hash(&mut hasher);
+                        let status_sig = hasher.finish();
+                        let transition = status_sig != app.dl_status_sig;
+                        app.dl_status_sig = status_sig;
+                        let surface_visible = app.downloads_panel_open
+                            || app
+                                .tabs
+                                .iter()
+                                .any(|t| t.id == app.active && t.is_downloads);
+                        let now = wall_now_ms();
+                        if transition
+                            || surface_visible
+                            || now.saturating_sub(app.dl_last_progress_push_ms) >= 1000
+                        {
+                            app.dl_last_progress_push_ms = now;
+                            app.exec_dl_effects(effects);
+                        }
+                    }
                 }
                 UserEvent::DownloadsAction { tab, body } => {
                     // The ONLY place Downloads-page actions are
@@ -10860,6 +11713,70 @@ fn run_with_server(server: FileServer) {
                 UserEvent::ChromeWatchdog(gen) => {
                     app.on_chrome_watchdog(gen);
                 }
+                UserEvent::ProcessFailed {
+                    tab,
+                    kind,
+                    reason,
+                    exit_code,
+                    description,
+                } => {
+                    // Revamp 01 G1/R1: the recovery runs
+                    // HERE, in the event loop — never
+                    // inside the ProcessFailed handler,
+                    // which only forwarded the facts.
+                    app.on_process_failed(tab, kind, reason, exit_code, description);
+                }
+                UserEvent::BrowserProcessExited { kind, process_id } => {
+                    // Revamp 01 G1/R1: the environment's
+                    // witness that the browser process went
+                    // down (kind 0 = normal exit, 1 =
+                    // failed). Log-only: the per-view
+                    // ProcessFailed events drive recovery.
+                    log::error(&format!(
+                        "webview browser process exited: kind={kind} pid={process_id}"
+                    ));
+                }
+                UserEvent::RevealWatchdog { tab, seq } => {
+                    app.on_reveal_watchdog(tab, seq);
+                }
+                UserEvent::ReopenClosedTab => {
+                    // Ctrl+Shift+T from content focus
+                    // (revamp 02 R1).
+                    app.reopen_closed_tab();
+                }
+                UserEvent::NewTabShortcut => {
+                    // Ctrl+T from content focus: the same
+                    // path the chrome's Ctrl+T command takes
+                    // (spare funnel, address-focus hint, one
+                    // forced push, focus stays on the chrome).
+                    let id = app.open_new_tab(None);
+                    if id > 0 {
+                        app.pending_focus_addr = true;
+                        app.push_state(true);
+                        let _ = app.chrome.focus();
+                    }
+                }
+                UserEvent::CloseTabShortcut => {
+                    // Ctrl+W from content focus: closes the
+                    // ACTIVE tab, like the chrome's own
+                    // Ctrl+W command naming the active tab.
+                    let active = app.active;
+                    app.close_tab(active);
+                }
+                UserEvent::CycleTabShortcut { dir } => {
+                    // Ctrl+Tab / Ctrl+Shift+Tab from content
+                    // focus: the chrome command's own cycle.
+                    app.cycle_tab(dir);
+                }
+                UserEvent::FocusAddressShortcut => {
+                    // Ctrl+L from content focus: raise the
+                    // one-shot address-focus hint and move
+                    // focus to the chrome, so the snapshot
+                    // focuses and selects the address input.
+                    app.pending_focus_addr = true;
+                    app.push_state(true);
+                    let _ = app.chrome.focus();
+                }
                 UserEvent::ShieldReady => {
                     app.on_shield_ready();
                 }
@@ -10879,6 +11796,9 @@ fn run_with_server(server: FileServer) {
                 }
                 UserEvent::LiteChosen { tab } => {
                     app.on_lite_chosen(tab);
+                }
+                UserEvent::LiteUnchosen { tab } => {
+                    app.on_lite_unchosen(tab);
                 }
                 UserEvent::FilesChanged {
                     roots,
@@ -10904,6 +11824,13 @@ fn run_with_server(server: FileServer) {
                 }
             },
             Event::WindowEvent { event, .. } => match event {
+                WindowEvent::Moved(_) => {
+                    // Revamp 01 G5/R5: wry's move
+                    // forwarding never attaches to child
+                    // views, so the shell forwards window
+                    // moves to every controller itself.
+                    app.notify_parent_moved();
+                }
                 WindowEvent::Resized(_) => {
                     app.layout();
                     app.capture_geometry();
@@ -10920,15 +11847,17 @@ fn run_with_server(server: FileServer) {
                     app.capture_geometry();
                     // 0.41.2: pending visits record before
                     // the final save, as in the WinClose arm.
-                    // AUDIT 0.41.3: the whole id-keyed
+                    // the whole id-keyed
                     // candidate queue, titles included (A-F4).
                     for idx in 0..app.tabs.len() {
-                        for url in app.tabs[idx].pending_visit.flush_all() {
-                            app.record_visit_and_title(idx, &url);
+                        for rec in app.tabs[idx].pending_visit.flush_all() {
+                            app.record_visit_and_title(idx, &rec.url, rec.typed, None);
                         }
                     }
                     app.save_state();
-                    app.save_nav();
+                    // Revamp 03 (R4): app close flushes
+                    // any coalesced nav save.
+                    app.flush_nav_save();
                     *control_flow = ControlFlow::Exit;
                 }
                 WindowEvent::Focused(false) => {

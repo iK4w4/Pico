@@ -45,6 +45,7 @@ var DlRows = (function () {
   var ICON_PAUSE = '<svg viewBox="0 0 24 24" class="ic"><path d="M8 5v14M16 5v14"/></svg>';
   var ICON_PLAY = '<svg viewBox="0 0 24 24" class="ic"><path d="M8 5l11 7-11 7z"/></svg>';
   var ICON_FOLDER = '<svg viewBox="0 0 24 24" class="ic"><path d="M3 8a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>';
+  var ICON_X = '<svg viewBox="0 0 24 24" class="ic"><path d="M5 5l14 14M19 5L5 19"/></svg>';
   var ICON_OPEN = '<svg viewBox="0 0 24 24" class="ic"><path d="M6 3h7l5 5v13H6z"/><path d="M13 3v5h5"/></svg>';
 
   function escapeHtml(v) {
@@ -318,7 +319,7 @@ var DlRows = (function () {
        fill — an unknown percent is the indeterminate
          wash on BOTH surfaces (the honest rendering of
          "we don't know yet"); a done row with no percent
-         is a finished file: full bar (AUDIT 0.34.2 G3).
+         is a finished file: full bar.
        prog — always progressText; a pending retry never
          REPLACES the progress line.
        retry — the retry countdown rides its OWN line
@@ -360,9 +361,9 @@ var DlRows = (function () {
      (.dl-bar, 4px); line 3 (.dl-prog, 22px) = the
      progressText span + the per-task conn select. The
      host leaves the popover row (the page keeps it in
-     meta). Row pricing: padding 16 + 24 + gap 5 + 4 +
-     gap 5 + 22 = 76 (DL_ROW_H on the Rust side); the
-     error line below adds its net +15 as before. */
+     meta). Row pricing: padding 16 + 24 + gap 6 + 4 +
+     gap 6 + 22 = 78 (DL_ROW_H on the Rust side); the
+     error line below adds its net +21 as before. */
   function renderPopoverRow(task, tasks) {
     var st = task.status;
     var resume = st === "paused" || st === "failed";
@@ -373,7 +374,11 @@ var DlRows = (function () {
       ? '<div class="dl-fill indet" style="width:100%"></div>'
       : '<div class="dl-fill" style="width:' + story.fillWidth + '%"></div>';
     var buttons = "";
-    if (st === "done") {
+    if (task.foreign) {
+      /* Owned by another live Pico process: read-only
+         here — no verb buttons at all. */
+      buttons = "";
+    } else if (st === "done") {
       buttons += '<button class="dl-icon-btn dl-open-file" data-dl-action="open-file" data-dl-id="' + task.id +
         '" aria-label="Open file" title="Open file">' + ICON_OPEN + "</button>";
       buttons += '<button class="dl-icon-btn dl-folder" data-dl-action="open-folder" data-dl-id="' + task.id +
@@ -385,8 +390,10 @@ var DlRows = (function () {
     }
     var cancelVerb = st === "done" ? "remove" : "cancel";
     var cancelTitle = st === "done" ? "Remove from list" : "Cancel";
-    buttons += '<button class="dl-icon-btn dl-cancel" data-dl-action="' + cancelVerb + '" data-dl-id="' + task.id +
-      '" aria-label="' + cancelTitle + '" title="' + cancelTitle + '">×</button>';
+    if (!task.foreign) {
+      buttons += '<button class="dl-icon-btn dl-cancel" data-dl-action="' + cancelVerb + '" data-dl-id="' + task.id +
+        '" aria-label="' + cancelTitle + '" title="' + cancelTitle + '">' + ICON_X + "</button>";
+    }
     /* Progress line, error line, retry line — in the
        page's order, from the shared story (0.41.3 D-4):
        the countdown no longer replaces the progress. */
@@ -399,11 +406,11 @@ var DlRows = (function () {
       : "";
     return '<div class="dl-row" data-dl-id="' + task.id + '" data-status="' + escapeHtml(st) + '">' +
       '<div class="dl-name-line"><span class="dl-name">' + escapeHtml(task.name) +
-      '</span><span class="dl-status">' + escapeHtml(st) + "</span>" + buttons + "</div>" +
+      '</span><span class="dl-status">' + escapeHtml(st) + (task.foreign ? " · another window" : "") + "</span>" + buttons + "</div>" +
       '<div class="dl-bar">' + fill + "</div>" +
       '<div class="dl-prog"><span class="dl-prog-text">' + escapeHtml(prog) + "</span>" +
       '<select class="dl-conn" data-dl-action="set-connections" data-dl-id="' + task.id +
-      '" aria-label="Connections for this download"' + (st === "done" ? " disabled" : "") + ">" +
+      '" aria-label="Connections for this download"' + (st === "done" || task.foreign ? " disabled" : "") + ">" +
       connOptionsHtml(task) + "</select>" +
       "</div>" + err + retry + "</div>";
   }
@@ -432,7 +439,7 @@ var DlRows = (function () {
     if (task.added_ms) {
       /* A stamp outside the JS Date range (crafted state)
          must never print the literal "Invalid Date"
-         (AUDIT 0.34.2 G5 — the producer also clamps it). */
+         (the producer also clamps it). */
       var addedDate = new Date(task.added_ms);
       if (isFinite(addedDate.getTime())) {
         metaParts.push(escapeHtml(addedDate.toLocaleString()));
@@ -455,7 +462,7 @@ var DlRows = (function () {
       out += '<div class="dlp-detail">' + escapeHtml(task.detail_text) + "</div>";
     }
     /* The error line follows the ERROR, whatever the
-       status (0.41.3 D-4, widening AUDIT 0.34.2 G2): the
+       status (0.41.3 D-4): the
        popover prints it for any status, so the page does
        too — neither surface hides information the other
        shows. The hint stays failure-only (it is recovery
@@ -476,7 +483,12 @@ var DlRows = (function () {
         escapeHtml(task.sha256) + "</span></div>";
     }
     var actions = "";
-    if (st === "downloading") {
+    if (task.foreign) {
+      /* Another live Pico process owns this task: it is
+         shown read-only — no verb buttons, only the
+         client-side Copy link below. */
+      actions += '<span class="dl-foreign">In another Pico window</span>';
+    } else if (st === "downloading") {
       actions += pageBtn("Pause", "pause", task.id);
     } else if (st === "queued") {
       actions += pageBtn("Pause", "pause", task.id);
@@ -538,6 +550,117 @@ var DlRows = (function () {
     return snap.tasks.map(function (t) {
       return surface === "page" ? renderPageRow(t, context) : renderPopoverRow(t, context);
     }).join("");
+  }
+
+  /* syncTaskList(listEl, snapshot, surface, allTasks?) —
+     keyed reconciliation for the two downloads surfaces
+     (research 08 G1/R1), mirroring the chrome tab strip's
+     pattern: rows are indexed by data-dl-id, a row whose
+     rendered HTML is unchanged keeps its exact DOM node
+     (focus, caret and select state survive a push), a
+     changed row is replaced with a freshly parsed node,
+     departed rows are removed, and nodes are moved only
+     when their position actually changed. A replaced row
+     that held focus hands focus (plus the conn select's
+     in-flight value / the refresh input's caret) to the
+     same control in its new node — the semantics the
+     surfaces' old save/restore scaffolds provided, now
+     in the one reconciler. Row HTML comes from the same
+     renderers as renderTaskList, so markup and escaping
+     are identical. */
+  function syncTaskList(listEl, snapshot, surface, allTasks) {
+    var snap = normalizeSnapshot(snapshot);
+    tasksById = {};
+    snap.tasks.forEach(function (t) { tasksById[t.id] = t; });
+    var context = snap.tasks;
+    if (allTasks !== undefined && allTasks !== null) {
+      var ctxSnap = normalizeSnapshot(allTasks);
+      if (ctxSnap.tasks.length || !snap.tasks.length) context = ctxSnap.tasks;
+    }
+    var existing = {};
+    Array.prototype.slice.call(listEl.children).forEach(function (el) {
+      var id = el.getAttribute && el.getAttribute("data-dl-id");
+      if (id !== null && id !== undefined && !existing[id]) existing[id] = el;
+    });
+    /* Focus discipline (the retired scaffolds' semantics,
+       kept): if the focused control's row is replaced, the
+       SAME control in the new row regains focus — a conn
+       select keeps its in-flight value, the refresh input
+       keeps its caret. Unchanged rows keep their nodes, so
+       their controls are never touched at all. */
+    var doc = listEl.ownerDocument;
+    var ae = doc ? doc.activeElement : null;
+    var focusInfo = null;
+    if (ae && listEl.contains(ae) && ae.classList) {
+      var rowEl = ae.closest ? ae.closest("[data-dl-id]") : null;
+      if (rowEl) {
+        focusInfo = {
+          id: rowEl.getAttribute("data-dl-id"),
+          conn: ae.classList.contains("dl-conn"),
+          refresh: ae.classList.contains("dl-refresh-input"),
+          value: ae.value,
+          start: ae.selectionStart,
+          end: ae.selectionEnd
+        };
+      }
+    }
+    var used = {};
+    var keep = {};
+    var ordered = [];
+    snap.tasks.forEach(function (t) {
+      var html = surface === "page" ? renderPageRow(t, context) : renderPopoverRow(t, context);
+      var key = String(t.id);
+      var el = existing[key];
+      if (el && used[key]) el = null; /* duplicate id: a second node */
+      if (el && el._dlHtml === html) {
+        /* Unchanged: keep the node as-is. */
+      } else {
+        var tmp = doc.createElement("div");
+        tmp.innerHTML = html;
+        var fresh = tmp.firstElementChild;
+        if (!fresh) return;
+        fresh._dlHtml = html;
+        if (el) listEl.replaceChild(fresh, el);
+        el = fresh;
+      }
+      used[key] = true;
+      keep[key] = true;
+      ordered.push(el);
+    });
+    /* Removal is by node identity, not by id: a snapshot
+       carrying a duplicate id renders one node per task,
+       and only the ordered set survives. */
+    var orderedSet = new Set(ordered);
+    Array.prototype.slice.call(listEl.children).forEach(function (el) {
+      if (!orderedSet.has(el)) listEl.removeChild(el);
+    });
+    ordered.forEach(function (el, i) {
+      var ref = listEl.children[i] || null;
+      if (ref !== el) listEl.insertBefore(el, ref);
+    });
+    if (focusInfo && ae && !listEl.contains(ae)) {
+      var row = null;
+      Array.prototype.slice.call(listEl.children).forEach(function (el) {
+        if (el.getAttribute && el.getAttribute("data-dl-id") === focusInfo.id) row = el;
+      });
+      var ctl = row && row.querySelector(
+        focusInfo.conn ? "select.dl-conn" : ".dl-refresh-input");
+      if (ctl) {
+        if (focusInfo.conn) {
+          ctl.value = focusInfo.value;
+          /* The restored value now differs from the row's
+             rendered HTML: mark the row dirty so the next
+             push rebuilds it and the select syncs again
+             once focus leaves. */
+          row._dlHtml = "";
+        }
+        try { ctl.focus(); } catch (e) {}
+        if (focusInfo.refresh && ctl.setSelectionRange &&
+            focusInfo.start !== null && focusInfo.start !== undefined) {
+          try { ctl.setSelectionRange(focusInfo.start, focusInfo.end); } catch (e) {}
+        }
+      }
+    }
   }
 
   /* Clipboard with the fallback shape both surfaces used in
@@ -721,6 +844,7 @@ var DlRows = (function () {
     fmtEta: fmtEta,
     progressText: progressText,
     renderTaskList: renderTaskList,
+    syncTaskList: syncTaskList,
     bindCommands: bindCommands,
     copyText: copyText,
     _ui: ui,

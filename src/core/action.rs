@@ -1,5 +1,5 @@
 //! Start-page action dispatch — the SINGLE decision point for
-//! every start-page gesture (AUDIT V17-1, carried into v22
+//! every start-page gesture (carried into v22
 //! unchanged in semantics).
 //!
 //! The start page offers four privileged gestures: open a recent
@@ -30,13 +30,13 @@
 //! classification, and classifications belong with the dispatch.
 //!
 //! v24 adds the recents-management gestures through the SAME
-//! dispatch (AUDIT V24-2): `recent-remove` (per-row ×),
+//! dispatch: `recent-remove` (per-row ×),
 //! `recents-clear`, and `recents-visibility` (hide/show the
 //! section). Same gate, same transports, same one-log-line law —
 //! new action kinds, no new gate.
 //!
 //! 0.30 adds `stats-reset` (the savings band's Reset control)
-//! the same way (AUDIT 0.30): zeroing the user's own statistics
+//! the same way: zeroing the user's own statistics
 //! is a privileged gesture exactly like clearing recents, so
 //! it rides this dispatch and no other path exists.
 
@@ -46,6 +46,7 @@ use serde::Deserialize;
 
 use crate::core::addr::{normalize_pico_url, web_origin, START_URL};
 use crate::core::ipc::SocialSite;
+use crate::core::navcmd::HISTORY_URL;
 
 /// Hard cap on an action IPC body. The largest legitimate body is
 /// a service-open carrying one localhost URL.
@@ -70,6 +71,14 @@ pub enum ActionSource {
 pub struct Requester {
     /// True when the requesting webview is the start tab.
     pub is_start_tab: bool,
+    /// ROUND 3 (history background-open): true when the
+    /// requesting webview is one of Pico's own internal-page
+    /// tabs (the start tab or the history tab, by the app's
+    /// own tab flags — never from page-supplied data). Such
+    /// a requester may post `service` actions ONLY (see
+    /// [`dispatch`]); every other action kind still requires
+    /// the full start-tab + start-page gate.
+    pub is_internal_tab: bool,
     /// The requesting tab's current URL as tracked by the app
     /// (normalized `pico://` form).
     pub current_url: String,
@@ -233,10 +242,55 @@ pub fn looks_like_action(body: &str) -> bool {
     v.get("kind").and_then(|k| k.as_str()) == Some("action")
 }
 
+/// Polish F1 (UX): how a start-page open should land —
+/// derived from the click's modifiers, forwarded by
+/// `postAction` as the IPC body's `open` field. The legacy
+/// URL transport carries no modifiers, so it is always
+/// [`OpenMode::SameTab`] (the anchor's own navigation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenMode {
+    /// Plain click on a start-page element that today
+    /// navigates/opens in the foreground path the app
+    /// already uses for it (service/social: a foreground new
+    /// tab; recent: the open_path path).
+    Foreground,
+    /// Ctrl+click / middle-click: open a NEW tab and do NOT
+    /// activate it.
+    Background,
+    /// No open disposition requested (management gestures,
+    /// legacy URL transport).
+    SameTab,
+}
+
+/// The open disposition for one action source (polish F1).
+/// Pure string discipline like the rest of this module: an
+/// `open` field outside the vocabulary is ignored here and
+/// refused in `parse_ipc`.
+pub fn open_mode(source: &ActionSource) -> OpenMode {
+    match source {
+        ActionSource::Url(_) => OpenMode::SameTab,
+        ActionSource::Ipc(body) => {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(body) else {
+                return OpenMode::SameTab;
+            };
+            match v.get("open").and_then(|o| o.as_str()) {
+                Some("background") => OpenMode::Background,
+                Some("foreground") => OpenMode::Foreground,
+                _ => OpenMode::SameTab,
+            }
+        }
+    }
+}
+
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct IpcAction {
     kind: String,
     action: String,
+    /// Polish F1: the click's open disposition
+    /// ("foreground" | "background"), when the page sent one.
+    #[serde(default)]
+    open: Option<String>,
     #[serde(default)]
     index: Option<serde_json::Value>,
     #[serde(default)]
@@ -266,9 +320,24 @@ fn parse_ipc(body: &str) -> Result<RawAction, DenyReason> {
     if body.len() > MAX_ACTION_BODY_BYTES {
         return Err(DenyReason::Malformed);
     }
+    // Family strictness parity (research 10 §3.3): duplicate
+    // top-level keys are rejected before serde can collapse
+    // them last-wins, exactly as `parse_command` does, and
+    // `IpcAction` denies unknown fields like its sibling
+    // parsers (dlcmd/tabcmd/navcmd).
+    if crate::core::ipc::json_object_has_duplicate_keys(body) {
+        return Err(DenyReason::Malformed);
+    }
     let raw: IpcAction = serde_json::from_str(body).map_err(|_| DenyReason::Malformed)?;
     if raw.kind != "action" {
         return Err(DenyReason::Malformed);
+    }
+    // Polish F1: an `open` disposition outside the vocabulary
+    // is malformed, never silently a foreground open.
+    if let Some(open) = raw.open.as_deref() {
+        if !matches!(open, "foreground" | "background") {
+            return Err(DenyReason::Malformed);
+        }
     }
     match raw.action.as_str() {
         "pick-file" => Ok(RawAction::PickFile),
@@ -356,12 +425,31 @@ pub fn dispatch(source: &ActionSource, requester: &Requester, recents: &[String]
     // start page. Transport parsing of a denied request never
     // runs, so a hostile page cannot probe the parser through
     // this path.
-    if !requester.is_start_tab {
-        return Decision::Deny(DenyReason::NotStartTab);
-    }
+    //
+    // ROUND 3 (history background-open): ONE widening. The
+    // history page posts the same `service` action (with
+    // open:"background" for Ctrl/middle-click) as the start
+    // page, so a requester tab showing one of Pico's own
+    // internal pages (start or history — the `pico://` page
+    // set this dispatcher recognises, by the app's own tab
+    // flags) may post `service` actions, under exactly the
+    // same URL screening the start path applies below. The
+    // widening is service-only: parsing runs for an internal
+    // requester (Pico's own trusted pages, never web
+    // content), and any non-service action from a non-start
+    // requester is denied exactly as before. Web-content
+    // requesters stay denied before parsing, unchanged.
     let current = normalize_pico_url(&requester.current_url);
     let current_base = current.split(['?', '#']).next().unwrap_or_default();
-    if current_base.trim_end_matches('/') != START_URL {
+    let current_base = current_base.trim_end_matches('/');
+    let on_start_page = current_base == START_URL;
+    let on_internal_page = on_start_page || current_base == HISTORY_URL;
+    let full_gate = requester.is_start_tab && on_start_page;
+    let service_gate = requester.is_internal_tab && on_internal_page;
+    if !full_gate && !service_gate {
+        if !requester.is_start_tab && !requester.is_internal_tab {
+            return Decision::Deny(DenyReason::NotStartTab);
+        }
         return Decision::Deny(DenyReason::NotOnStartPage);
     }
     let raw = match source {
@@ -372,6 +460,24 @@ pub fn dispatch(source: &ActionSource, requester: &Requester, recents: &[String]
         Ok(r) => r,
         Err(reason) => return Decision::Deny(reason),
     };
+    if !full_gate {
+        // Internal-page requester outside the full gate:
+        // `service` only, screened exactly as the start
+        // path's Service arm below screens it.
+        return match raw {
+            RawAction::Service(url) => {
+                if url.len() <= MAX_SERVICE_URL_BYTES
+                    && web_origin(&url).is_some()
+                    && !crate::core::ipc::url_has_userinfo(&url)
+                {
+                    Decision::OpenService(url)
+                } else {
+                    Decision::Deny(DenyReason::BadServiceUrl)
+                }
+            }
+            _ => Decision::Deny(DenyReason::NotStartTab),
+        };
+    }
     match raw {
         RawAction::PickFile => Decision::OpenPicker,
         RawAction::Recent(seg) => {
@@ -401,7 +507,7 @@ pub fn dispatch(source: &ActionSource, requester: &Requester, recents: &[String]
             None => Decision::Deny(DenyReason::UnknownSocialSite),
         },
         RawAction::Service(url) => {
-            // AUDIT 0.41.3 (E-S-B hardening): a credentialed
+            // a credentialed
             // URL is refused too. There is no legitimate
             // credentialed service URL — `detect` builds
             // service URLs from localhost origins only —

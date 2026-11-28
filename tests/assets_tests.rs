@@ -6,9 +6,11 @@
 //! the build instead of failing silently on the user's screen.
 
 use pico_core::core::assets::{
-    assemble_chrome_html, assemble_start_html, extract_inline_scripts, CHROME_TEMPLATE, CSS_TOKEN,
-    INIT_TOKEN, REQUIRED_CHROME_IDS, SHARED_CSS,
+    assemble_chrome_html, assemble_downloads_html, assemble_history_html, assemble_start_html,
+    extract_inline_scripts, CHROME_TEMPLATE, CSS_TOKEN, DOWNLOADS_TEMPLATE, HISTORY_TEMPLATE,
+    INIT_TOKEN, REQUIRED_CHROME_IDS, SHARED_CSS, START_TEMPLATE, VERSION_TOKEN,
 };
+use pico_core::core::DISPLAY_VERSION;
 
 #[test]
 fn chrome_final_html_is_complete() {
@@ -41,8 +43,8 @@ fn chrome_final_html_is_complete() {
     // Static skeleton: the version badge is correct BEFORE any Rust
     // message arrives.
     assert!(
-        html.contains(">0.41.5<"),
-        "static version badge must say 0.41.5"
+        html.contains(&format!(">{DISPLAY_VERSION}<")),
+        "static version badge must say {DISPLAY_VERSION}"
     );
 }
 
@@ -61,7 +63,10 @@ fn start_final_html_is_complete() {
         );
     }
     assert!(html.contains("\"marker\":true"), "init JSON not embedded");
-    assert!(html.contains(">0.41.5<"), "start page must say 0.41.5");
+    assert!(
+        html.contains(&format!(">{DISPLAY_VERSION}<")),
+        "start page must say {DISPLAY_VERSION}"
+    );
     // Script-breakout neutralization is part of assembly: a hostile
     // title inside the init JSON cannot close the script element.
     let hostile = assemble_start_html("{\"t\":\"x</script><script>alert(1)</script>\"}");
@@ -74,6 +79,50 @@ fn start_final_html_is_complete() {
         1,
         "only the page's own closing script tag may appear literally"
     );
+}
+
+/// REMASTER (03-F6): the display version is single-sourced.
+/// Every assembled page carries the current DISPLAY_VERSION
+/// (in at least the two spots each page paints it), no
+/// version token survives assembly, and NO raw template
+/// carries the version as a hand-maintained literal — the
+/// templates hold only the token, so a version bump cannot
+/// leave a stale literal painted on any page.
+#[test]
+fn assembled_pages_carry_the_display_version_and_no_stale_literal() {
+    let pages = [
+        ("chrome", assemble_chrome_html()),
+        ("start", assemble_start_html("{}")),
+        ("downloads", assemble_downloads_html("{}")),
+        ("history", assemble_history_html("{}")),
+    ];
+    for (name, html) in &pages {
+        assert!(
+            html.matches(DISPLAY_VERSION).count() >= 2,
+            "{name} must paint DISPLAY_VERSION ({DISPLAY_VERSION}) in at least two spots, found {}",
+            html.matches(DISPLAY_VERSION).count()
+        );
+        assert!(
+            !html.contains(VERSION_TOKEN),
+            "{name}: the version token survived assembly"
+        );
+    }
+    for (name, template) in [
+        ("chrome", CHROME_TEMPLATE),
+        ("start", START_TEMPLATE),
+        ("downloads", DOWNLOADS_TEMPLATE),
+        ("history", HISTORY_TEMPLATE),
+    ] {
+        assert!(
+            template.contains(VERSION_TOKEN),
+            "{name} template must carry the version token"
+        );
+        assert!(
+            !template.contains(DISPLAY_VERSION),
+            "{name} template carries DISPLAY_VERSION ({DISPLAY_VERSION}) as a literal — \
+             it must hold only the token (03-F6)"
+        );
+    }
 }
 
 /// 0.41.2 favicon contract, assembled-page half: the
@@ -194,11 +243,11 @@ fn branding_is_present_and_enum_wired() {
 
     let start = assemble_start_html("{}");
     // Hero heading + byline row + footer line.
-    assert!(start.contains("Pico <span class=\"v\">0.41.5</span>"));
+    assert!(start.contains(&format!("Pico <span class=\"v\">{DISPLAY_VERSION}</span>")));
     assert!(start.contains("by @iK4w4"), "start byline text missing");
     assert!(
-        start.contains("Pico 0.41.5 · by @iK4w4"),
-        "start footer must read 'Pico 0.41.5 · by @iK4w4'"
+        start.contains(&format!("Pico {DISPLAY_VERSION} · by @iK4w4")),
+        "start footer must read 'Pico {DISPLAY_VERSION} · by @iK4w4'"
     );
     // Chips: action-URL hrefs carrying ONLY the enum name, plus the
     // data-social attributes the DOM test drives.
@@ -461,12 +510,11 @@ fn px_literals(value: &str) -> Vec<f64> {
 /// {0, 2, 4, 6, 8, 12, 16}. The single documented exception —
 /// #navbar's geometry-derived vertical padding — is pinned
 /// exactly, neutralized, and the scan proceeds without it.
-/// 0.32.2: the downloads popover carries its OWN geometry
-/// contract (the DL_* constants in core::layout, shared with
-/// the CSS), whose 10px card padding, 8px/10px row padding,
-/// 5px row gap and the error line's -5px gap absorption are
-/// pinned exactly below and neutralized the same way — the
-/// exception covers the popover only.
+/// The downloads popover used to carry four more exemptions
+/// (10px card padding, 8px/10px row padding, 5px row gap,
+/// -5px error-line absorption); those were folded back onto
+/// the scale, so the scan below needs no popover
+/// neutralizations at all.
 #[test]
 fn chrome_spacing_stays_on_the_scale() {
     const SCALE: [f64; 7] = [0.0, 2.0, 4.0, 6.0, 8.0, 12.0, 16.0];
@@ -476,18 +524,6 @@ fn chrome_spacing_stays_on_the_scale() {
         "the #navbar geometry padding changed shape (AUDIT D9 pins it)"
     );
     css = css.replace("padding: 1px 12px 13px;", "padding: 12px;");
-    for (decl, neutral) in [
-        ("padding: 10px;", "padding: 12px;"),
-        ("padding: 8px 10px;", "padding: 8px 12px;"),
-        ("gap: 5px;", "gap: 6px;"),
-        ("margin-top: -5px;", "margin-top: 0;"),
-    ] {
-        assert!(
-            css.contains(decl),
-            "the downloads popover's geometry declaration '{decl}' changed shape (0.32.2 pins it)"
-        );
-        css = css.replace(decl, neutral);
-    }
     let props = [
         "margin",
         "margin-top",
@@ -1210,6 +1246,11 @@ fn glow_lives_only_at_the_approved_sites() {
     for sel in [
         "#addr-wrap:focus-within",
         ".nbtn:hover",
+        "#newtab:hover",
+        "#dl-add-url:focus-visible",
+        "#tpanel .tp-url:focus-visible",
+        "#dl-add-btn:hover",
+        "#dl-toast:hover",
         "#shield[aria-pressed=\"true\"]",
         "#lite[aria-pressed=\"true\"]",
         "#teleport[aria-expanded=\"true\"]",
@@ -1236,20 +1277,21 @@ fn glow_lives_only_at_the_approved_sites() {
         rule_body(&start, ".card:hover").contains("var(--glow)"),
         "start cards must glow on hover"
     );
-    // 0.30: the savings tiles hover like the service cards —
-    // a twelfth approved site, added deliberately with the
-    // band (AUDIT 0.30).
+    // Round 3 (fresh-eyes F9): the savings tiles are NOT an
+    // approved glow site any more — they have no click action,
+    // so their hover must not borrow the clickable cards' lift
+    // and glow; a purely tonal shift is all they get.
     assert!(
-        rule_body(&start, ".stat-tile:hover").contains("var(--glow)"),
-        "savings tiles must glow on hover"
+        !rule_body(&start, ".stat-tile:hover").contains("var(--glow)"),
+        "savings tiles must not glow on hover (they are not clickable)"
     );
     // Total census across both pages' local styles: the sites
     // above and nothing else. (The generated theme blocks
     // DEFINE --glow; they never reference var(--glow).)
     let total = style.matches("var(--glow").count() + start.matches("var(--glow").count();
     assert_eq!(
-        total, 13,
-        "glow reference count drifted from the approved set (11 chrome + 2 start)"
+        total, 17,
+        "glow reference count drifted from the approved set (16 chrome + 1 start)"
     );
 }
 
@@ -1301,5 +1343,93 @@ fn navbar_clusters_stand_in_v27_order() {
     assert!(
         style.contains("@media (max-width: 820px)"),
         "the brand byline yields at min width"
+    );
+}
+
+/// Lane C polish pins: the shared sheet carries the [hidden]
+/// guard (02 F1), the palette-dot ring token (01 F13) and the
+/// scrollbar tokens (02 F9); the chrome's three panels share
+/// the extracted .panel base (01 structural) hung at the one
+/// 80px anchor (01 F3).
+#[test]
+fn lane_c_polish_pins() {
+    assert!(
+        SHARED_CSS.contains("[hidden] { display: none !important; }"),
+        "the shared sheet must carry the [hidden] guard"
+    );
+    assert!(
+        SHARED_CSS.contains("--neu-pdot-ring: inset 0 0 0 1px rgba(128,128,128,.45);"),
+        "the palette-dot ring token must live in the shared sheet's :root"
+    );
+    assert!(
+        SHARED_CSS.contains("::-webkit-scrollbar-thumb { background: var(--inset-line);"),
+        "the shared sheet must carry the scrollbar token styling"
+    );
+    let style = chrome_style_block();
+    assert!(
+        !style.contains("--neu-pdot-ring:"),
+        "the ring token definition must not stay in the chrome page"
+    );
+    for sel in [".panel {", ".panel-head {", ".panel-title {", ".panel-x {"] {
+        assert!(style.contains(sel), "shared panel base lost {sel}");
+    }
+    let html = assemble_chrome_html();
+    for id in ["ppanel", "dpanel", "tpanel"] {
+        assert!(
+            html.contains(&format!("class=\"panel\" id=\"{id}\"")),
+            "#{id} must carry the shared panel class"
+        );
+    }
+    // One anchor top for every top-hung overlay (layout.rs agrees).
+    assert!(style.contains("#suggest {\n  position: fixed; top: 80px;"));
+    assert!(rule_body(&style, "#dpanel").contains("top: 80px"));
+    assert!(rule_body(&style, "#dl-toast").contains("top: 80px"));
+}
+
+/// Round-3 strip remake (Shape B) + fresh-eyes chrome pins: the
+/// strip is shrink-to-fit with a definite tab basis and the
+/// window controls absorb the free space; edge fillets get
+/// their full 12px; badge pills are height-pinned; the strip
+/// translates vertical wheel input; the Home tooltip carries
+/// its shortcut.
+#[test]
+fn round3_strip_and_chrome_pins() {
+    let style = chrome_style_block();
+    assert!(
+        rule_body(&style, "#tabstrip").contains("flex: 0 1 auto"),
+        "#tabstrip must be shrink-to-fit (flex: 0 1 auto)"
+    );
+    assert!(
+        rule_body(&style, ".tab {").contains("flex: 0 1 200px"),
+        ".tab must prefer its 200px basis (flex: 0 1 200px)"
+    );
+    assert!(
+        rule_body(&style, ".win-controls").contains("margin-left: auto"),
+        ".win-controls must carry margin-left: auto so the cluster stays flush right"
+    );
+    assert!(
+        rule_body(&style, "#tabstrip").contains("padding: 0 12px"),
+        "#tabstrip horizontal padding must be 0 12px so edge fillets are not clipped"
+    );
+    assert!(
+        rule_body(&style, "\n.badge {").contains("line-height: 13px"),
+        ".badge must pin line-height: 13px"
+    );
+    assert!(
+        rule_body(&style, ".dl-fail-badge {").contains("line-height: 13px"),
+        ".dl-fail-badge must pin line-height: 13px"
+    );
+    let html = assemble_chrome_html();
+    assert!(
+        html.contains("tabstrip.addEventListener(\"wheel\""),
+        "the tab strip must carry a wheel handler"
+    );
+    assert!(
+        html.contains("ev.deltaX !== 0") && html.contains("tabstrip.scrollLeft += ev.deltaY"),
+        "the wheel handler must translate vertical wheel deltas into strip scrolling"
+    );
+    assert!(
+        html.contains("title=\"Start page (Alt+Home)\""),
+        "the Home button tooltip must advertise Alt+Home"
     );
 }

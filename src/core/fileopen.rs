@@ -1,7 +1,7 @@
 //! Resolving a local path into a servable (folder, name) pair —
 //! the shared core of EVERY file-open entry point: recent files,
 //! the file picker, drag-and-drop, argv, and address-bar paths
-//! all land here through the app's `open_path` (AUDIT V17-2).
+//! all land here through the app's `open_path`.
 //!
 //! This logic lived in the GUI layer until v17, where no host
 //! test could reach it — which is how the v13-era defect survived
@@ -69,7 +69,7 @@ pub fn resolve_open_target(path: &Path) -> Result<ResolvedOpen, OpenResolveError
     } else {
         return Err(OpenResolveError::NoParent);
     };
-    // AUDIT V17-2: the target is FOLDER.join(rel). Joining onto
+    // the target is FOLDER.join(rel). Joining onto
     // `canonical` instead (the v13–v16 code) appends the name to
     // the file itself for the file case and fails every file open.
     let file = folder.join(&rel);

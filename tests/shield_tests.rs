@@ -217,7 +217,6 @@ fn unsupported_options_skip_the_rule_never_misapply() {
     for opt in [
         "csp=script-src 'self'",
         "redirect=noopjs",
-        "removeparam=utm_source",
         "rewrite=abp-resource:blank-css",
         "popup",
         "webrtc",
@@ -236,6 +235,22 @@ fn unsupported_options_skip_the_rule_never_misapply() {
         );
         assert_eq!(e.report().skipped_unsupported_option, 1, "option {opt}");
     }
+    // Revamp 05 (G3): plain-name $removeparam left this list —
+    // it compiles into the rewrite table now (still never a
+    // block). Its /regex/ value form stays skipped, above the
+    // line with the rest of the regex posture.
+    let e = engine("||ads.example^$removeparam=utm_source");
+    assert_eq!(e.report().skipped_unsupported_option, 0);
+    assert_eq!(e.report().removeparam_rules, 1);
+    assert!(!blocks(
+        &e,
+        "https://ads.example/x.js?utm_source=1",
+        "https://site.example/",
+        ResourceType::Script
+    ));
+    let e = engine("||ads.example^$removeparam=/^utm_/");
+    assert_eq!(e.report().skipped_unsupported_option, 1);
+    assert_eq!(e.report().removeparam_rules, 0);
 }
 
 #[test]
@@ -719,6 +734,7 @@ fn compile_report_accounts_for_every_line() {
     let accounted = r.comments
         + r.network_rules
         + r.network_exceptions
+        + r.removeparam_rules
         + r.duplicates_removed
         + r.badfilter_neutralized
         + r.badfilter_rules
@@ -1200,8 +1216,10 @@ fn scriptlet_exceptions_subtract_matching_entries() {
     // An argument-less exception removes every entry of the name.
     let e = engine("x.example##+js(set, a.b, undefined)\nx.example#@#+js(set)");
     assert!(entries_for(&e, "x.example").is_empty());
-    // Unsupported names are skipped, never compiled.
-    let e = engine("x.example##+js(nostif, 0)");
+    // Unsupported names are skipped, never compiled. (Through
+    // revamp 04 this example was `nostif`; G5 implements it, so
+    // the pin now uses nano-sib, which stays unimplemented.)
+    let e = engine("x.example##+js(nano-sib, 0)");
     assert!(entries_for(&e, "x.example").is_empty());
     assert_eq!(e.report().skipped_scriptlet, 1);
 }
@@ -1535,8 +1553,10 @@ fn v26_cosmetic_payload_covers_every_compiled_host() {
     // corpus is small by design, and the invariant (payload
     // hosts == compiled hosts) is what is pinned.
     let e = full_engine();
-    let (_script, hosts, _generic) =
-        e.build_cosmetic_script(pico_core::core::shield::COSMETIC_SCRIPT_BUDGET);
+    // Revamp 05 (G12): the budget the app ships is the DERIVED
+    // one (measured payload + headroom, floored at the
+    // constant); the every-host invariant is pinned under it.
+    let (_script, hosts, _generic) = e.build_cosmetic_script(e.derived_cosmetic_budget());
     assert_eq!(
         hosts,
         e.report().cosmetic_specific_hosts,
@@ -1669,9 +1689,23 @@ fn v28_badfilter_and_dedupe_respect_the_exception_bit() {
 
 #[test]
 fn v28_important_exception_beats_important_block() {
-    // A2-L14: precedence when BOTH sides carry $important —
-    // previously unpinned. The exception wins (uBO semantics).
+    // A2-L14 pinned this the other way; revamp 05 (G7)
+    // deliberately REVERSES that pin to align with the
+    // reference semantics: uBO's wiki says `$important` means
+    // "ignore all exception filters", and adblock-rust never
+    // consults exceptions after an important match. An
+    // important block now beats even an important exception.
+    // (Zero shipped-list impact: the corpus carries no
+    // `@@…$important` lines.)
     let e = engine("||ads.example^$important\n@@||ads.example^$important");
+    assert!(blocks(
+        &e,
+        "https://ads.example/x.js",
+        "https://site.example/",
+        ResourceType::Script
+    ));
+    // An important exception still beats a PLAIN block.
+    let e = engine("||ads.example^\n@@||ads.example^$important");
     assert!(!blocks(
         &e,
         "https://ads.example/x.js",
@@ -1769,4 +1803,328 @@ fn generic_scan_reads_only_the_capped_prefix() {
         blocks(&e, &anchored, page, ResourceType::Script),
         "host-anchored matching still sees the full URL"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Revamp 05 (Shield area) — G1 includes, G4 conditionals, G3
+// $removeparam, G5 scriptlets, G7 $important, G9 suffixes,
+// G12 derived cosmetic budget
+// ---------------------------------------------------------------------------
+
+#[test]
+fn revamp05_if_conditionals_follow_the_pico_profile() {
+    // env_chromium=true and ext_ublock=true branches compile;
+    // env_mobile / env_firefox / cap_html_filtering branches
+    // do not, and their `!#else` twins do. Directives nest.
+    let list = "\
+!#if env_mobile
+||mobile.example^
+!#else
+||desktop.example^
+!#endif
+!#if env_chromium
+||chromium.example^
+!#endif
+!#if !ext_ubol
+||notlite.example^
+!#endif
+!#if cap_html_filtering
+||htmlfilter.example^
+!#else
+||fallback.example^
+!#endif
+!#if env_firefox
+!#if env_chromium
+||nested-dead.example^
+!#endif
+!#endif
+||plain.example^";
+    let e = engine(list);
+    let page = "https://site.example/";
+    for host in [
+        "desktop.example",
+        "chromium.example",
+        "notlite.example",
+        "fallback.example",
+        "plain.example",
+    ] {
+        assert!(
+            blocks(
+                &e,
+                &format!("https://{host}/x.js"),
+                page,
+                ResourceType::Script
+            ),
+            "{host} must compile under the Pico profile"
+        );
+    }
+    for host in [
+        "mobile.example",
+        "htmlfilter.example",
+        "nested-dead.example",
+    ] {
+        assert!(
+            !blocks(
+                &e,
+                &format!("https://{host}/x.js"),
+                page,
+                ResourceType::Script
+            ),
+            "{host} must NOT compile under the Pico profile"
+        );
+    }
+    // Accounting: directive lines count as comments, the 3
+    // dead-branch lines are skipped_conditional, 5 rules
+    // compiled.
+    let r = e.report();
+    assert_eq!(r.skipped_conditional, 3, "{r:?}");
+    assert_eq!(r.network_rules, 5, "{r:?}");
+    // A commented-out directive is just a comment.
+    let e = engine("! !#if env_mobile\n||alive.example^");
+    assert!(blocks(
+        &e,
+        "https://alive.example/x.js",
+        page,
+        ResourceType::Script
+    ));
+    assert_eq!(e.report().skipped_conditional, 0);
+}
+
+#[test]
+fn revamp05_include_expansion_inlines_with_guards() {
+    use pico_core::core::shield::expand_includes;
+    let resolve = |name: &str| -> Option<String> {
+        match name {
+            "sub.txt" => Some("||sub.example^\n!#include sub.txt\n".to_string()),
+            "deep.txt" => Some("||deep.example^\n".to_string()),
+            _ => None,
+        }
+    };
+    // Basic inline + the self-include inside sub.txt is a
+    // cycle and is dropped by the guard, not recursed forever.
+    let out = expand_includes("||main.example^\n!#include sub.txt\n", &resolve)
+        .expect("expansion succeeds");
+    assert_eq!(out.resolved, 1);
+    assert_eq!(out.dropped, 1, "the cyclic re-include is dropped");
+    assert!(out.text.contains("||sub.example^"));
+    let e = engine(&out.text);
+    assert!(blocks(
+        &e,
+        "https://sub.example/x.js",
+        "https://site.example/",
+        ResourceType::Script
+    ));
+    // A resolver failure fails the whole expansion (the
+    // acquisition layer then fails the parent list).
+    assert!(expand_includes("!#include missing.txt\n", &resolve).is_none());
+    // A path-shaped name never reaches the resolver.
+    let out = expand_includes("!#include ../evil.txt\n||main.example^\n", &resolve)
+        .expect("guard drops are not failures");
+    assert_eq!(out.dropped, 1);
+    assert_eq!(out.resolved, 0);
+    // An unresolved include that still reaches the compiler is
+    // counted apart, never compiled as a rule.
+    let e = engine("!#include whatever.txt\n||main.example^");
+    assert_eq!(e.report().includes_dropped, 1);
+    assert_eq!(e.report().network_rules, 1);
+}
+
+#[test]
+fn revamp05_removeparam_strips_named_params_only() {
+    let e = engine(
+        "||tracker.example^$removeparam=utm_source\n\
+         ||tracker.example^$removeparam=fbclid\n\
+         *$removeparam=~sessionid,domain=shop.example\n\
+         ||regex.example^$removeparam=/^utm_/\n\
+         ||bare.example^$removeparam",
+    );
+    let page = "https://news.example/";
+    // Both named params go, the rest of the query survives,
+    // and the fragment is preserved.
+    assert_eq!(
+        e.rewritten_url(
+            "https://tracker.example/p?utm_source=x&id=7&fbclid=y#frag",
+            page,
+            ResourceType::Document,
+            Some("GET"),
+        )
+        .as_deref(),
+        Some("https://tracker.example/p?id=7#frag")
+    );
+    // Nothing to strip -> no rewrite.
+    assert_eq!(
+        e.rewritten_url(
+            "https://tracker.example/p?id=7",
+            page,
+            ResourceType::Document,
+            Some("GET"),
+        ),
+        None
+    );
+    // A removeparam rule never BLOCKS, even on its own host.
+    assert!(!blocks(
+        &e,
+        "https://tracker.example/p?utm_source=x",
+        page,
+        ResourceType::Script
+    ));
+    // The inverse form keeps ONLY the named param, and only on
+    // its domain= scope.
+    assert_eq!(
+        e.rewritten_url(
+            "https://cdn.example/x?sessionid=s&utm_medium=m",
+            "https://shop.example/",
+            ResourceType::Script,
+            Some("GET"),
+        )
+        .as_deref(),
+        Some("https://cdn.example/x?sessionid=s")
+    );
+    assert_eq!(
+        e.rewritten_url(
+            "https://cdn.example/x?sessionid=s&utm_medium=m",
+            page,
+            ResourceType::Script,
+            Some("GET"),
+        ),
+        None
+    );
+    // Regex-valued and bare removeparam stay skipped.
+    let r = e.report();
+    assert_eq!(r.removeparam_rules, 3, "{r:?}");
+    assert_eq!(r.skipped_unsupported_option, 2, "{r:?}");
+    // Loopback is never rewritten (law 2).
+    let e = engine("*$removeparam=utm_source");
+    assert_eq!(
+        e.rewritten_url(
+            "http://127.0.0.1:8080/p?utm_source=x",
+            page,
+            ResourceType::Document,
+            Some("GET"),
+        ),
+        None
+    );
+}
+
+#[test]
+fn revamp05_removeparam_exception_cancels_the_spec() {
+    let e = engine("||tracker.example^$removeparam=ref\n@@||tracker.example/keep$removeparam=ref");
+    let page = "https://news.example/";
+    assert_eq!(
+        e.rewritten_url(
+            "https://tracker.example/keep?ref=home",
+            page,
+            ResourceType::Document,
+            Some("GET"),
+        ),
+        None,
+        "the @@ twin cancels the strip on its own pattern"
+    );
+    assert_eq!(
+        e.rewritten_url(
+            "https://tracker.example/other?ref=home",
+            page,
+            ResourceType::Document,
+            Some("GET"),
+        )
+        .as_deref(),
+        Some("https://tracker.example/other")
+    );
+}
+
+#[test]
+fn revamp05_scriptlet_second_wave_compiles() {
+    let e = engine(
+        "host.example##+js(nostif, /banner/, 500)\n\
+         host.example##+js(aeld, click, track)\n\
+         host.example##+js(cookie-remover, sess)\n\
+         host.example##+js(nowebrtc)\n\
+         host.example##+js(nano-sib, 0.1, https://example.com)\n\
+         other.example##+js(set-local-storage-item, seen, 1)",
+    );
+    let r = e.report();
+    assert_eq!(r.scriptlet_rules, 5, "{r:?}");
+    assert_eq!(r.skipped_scriptlet, 1, "nano-sib stays skipped: {r:?}");
+    let host_entries = e
+        .specific_scriptlets()
+        .get("host.example")
+        .expect("host entries");
+    let names: Vec<&str> = host_entries.iter().map(|e| e.name.as_str()).collect();
+    assert!(names.contains(&"nostif"), "{names:?}");
+    assert!(names.contains(&"aeld"), "{names:?}");
+    // The alias canonicalizes to the dispatch name.
+    assert!(names.contains(&"remove-cookie"), "{names:?}");
+    assert!(names.contains(&"nowebrtc"), "{names:?}");
+    // The runtime carries the new dispatch cases as data
+    // handlers (spellings pinned like the filterpipe laws).
+    let (script, _, _) = e.build_scriptlet_script(220_000);
+    for case in [
+        "case \"nostif\"",
+        "case \"aeld\"",
+        "case \"nowoif\"",
+        "case \"remove-cookie\"",
+        "case \"set-local-storage-item\"",
+        "case \"href-sanitizer\"",
+        "case \"nowebrtc\"",
+    ] {
+        assert!(script.contains(case), "runtime must dispatch {case}");
+    }
+    // The `>>` trusted-source marker files under the bare host.
+    let e = engine("buff.example>>##+js(nowoif, popup)");
+    assert!(
+        e.specific_scriptlets().contains_key("buff.example"),
+        ">> must not poison the host key: {:?}",
+        e.specific_scriptlets().keys().collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn revamp05_private_suffixes_split_parties() {
+    // blogspot / azurewebsites are private suffixes: two
+    // subdomains are DIFFERENT parties (revamp 05, G9 partial).
+    assert_eq!(
+        registrable_domain("alice.blogspot.com"),
+        "alice.blogspot.com"
+    );
+    assert_eq!(registrable_domain("bob.blogspot.com"), "bob.blogspot.com");
+    assert_eq!(
+        registrable_domain("app1.azurewebsites.net"),
+        "app1.azurewebsites.net"
+    );
+    // A $third-party rule now sees two blogspot blogs as
+    // third-party to each other.
+    let e = engine("||ads.example^$third-party");
+    assert!(blocks(
+        &e,
+        "https://ads.example/x.js",
+        "https://alice.blogspot.com/",
+        ResourceType::Script
+    ));
+}
+
+#[test]
+fn revamp05_derived_cosmetic_budget_covers_and_floors() {
+    let e = full_engine();
+    let derived = e.derived_cosmetic_budget();
+    assert!(
+        derived >= pico_core::core::shield::COSMETIC_SCRIPT_BUDGET,
+        "the shipped constant is the floor"
+    );
+    let (_s, hosts, _g) = e.build_cosmetic_script(derived);
+    assert_eq!(hosts, e.report().cosmetic_specific_hosts);
+    // A synthetic engine bigger than the floor: the derived
+    // budget grows past the constant and still covers.
+    let mut lines = String::new();
+    for i in 0..9_000 {
+        lines.push_str(&format!(
+            "host{i}.example##.ad-{i}-selector-padding-padding\n"
+        ));
+    }
+    let big = engine(&lines);
+    assert!(
+        big.derived_cosmetic_budget() > pico_core::core::shield::COSMETIC_SCRIPT_BUDGET,
+        "payload past the floor must grow the budget"
+    );
+    let (_s, hosts, _) = big.build_cosmetic_script(big.derived_cosmetic_budget());
+    assert_eq!(hosts, 9_000);
 }

@@ -4,7 +4,8 @@
 //! here.
 
 use pico_core::core::server::{
-    is_served_url, parse_range, parse_request_head, validate_host_header, FileServer, RangeOutcome,
+    collect_watch_batch, is_relevant_change, is_sensitive_path, is_served_url, mime_for,
+    parse_range, parse_request_head, validate_host_header, FileServer, RangeOutcome,
 };
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -104,7 +105,17 @@ fn serves_file_with_security_headers_and_no_cors() {
     assert_eq!(status_of(&resp), 200);
     assert_eq!(body_of(&resp), "console.log(1);");
     assert_eq!(header_of(&resp, "X-Content-Type-Options"), Some("nosniff"));
-    assert_eq!(header_of(&resp, "Cache-Control"), Some("no-store"));
+    // Area 06 F2: file responses are `no-cache` + validators
+    // (revalidate, don't re-download), not `no-store`.
+    assert_eq!(header_of(&resp, "Cache-Control"), Some("no-cache"));
+    assert!(
+        header_of(&resp, "ETag").is_some(),
+        "file responses carry an ETag"
+    );
+    assert!(
+        header_of(&resp, "Last-Modified").is_some(),
+        "file responses carry Last-Modified"
+    );
     assert_eq!(header_of(&resp, "Referrer-Policy"), Some("no-referrer"));
     assert!(
         header_of(&resp, "Access-Control-Allow-Origin").is_none(),
@@ -121,11 +132,18 @@ fn html_gets_live_reload_script_for_its_own_root() {
     let fx = fixture("inject");
     let resp = get(&fx, &format!("/r/{}/index.html", fx.root));
     assert_eq!(status_of(&resp), 200);
-    let expected = format!("/__pico/events/{}", fx.root);
+    // Area 06 F3: the client arrives as a served file via
+    // <script src>, not inline code (a page CSP with
+    // script-src 'self' blocks inline scripts, not ours).
+    let expected = format!("<script src=\"/__pico/reload.js/{}\"></script>", fx.root);
     assert!(
         body_of(&resp).contains(&expected),
-        "injected script must subscribe to this root's stream, got: {}",
+        "injected tag must reference this root's reload client, got: {}",
         body_of(&resp)
+    );
+    assert!(
+        !body_of(&resp).contains("EventSource"),
+        "no inline reload code may remain in the page"
     );
     // Non-HTML is never rewritten.
     let resp = get(&fx, &format!("/r/{}/app.js", fx.root));
@@ -447,8 +465,11 @@ fn range_parser_matrix() {
     assert_eq!(parse_range("bytes=-2000", 1000), Slice(0, 999));
     assert_eq!(parse_range("bytes=999-999", 1000), Slice(999, 999));
     assert_eq!(parse_range("bytes=1000-", 1000), Unsatisfiable);
-    assert_eq!(parse_range("bytes=5-3", 1000), Unsatisfiable);
-    assert_eq!(parse_range("bytes=-0", 1000), Unsatisfiable);
+    // Area 06 F9 (RFC 9110 §14): invalid range-sets are
+    // IGNORED (serve 200), never 416 — 416 is only for valid
+    // range-sets with no overlap.
+    assert_eq!(parse_range("bytes=5-3", 1000), Ignore);
+    assert_eq!(parse_range("bytes=-0", 1000), Ignore);
     assert_eq!(parse_range("bytes=0-0", 0), Unsatisfiable);
     assert_eq!(parse_range("bytes=0-1,5-6", 1000), Ignore);
     assert_eq!(parse_range("items=0-1", 1000), Ignore);
@@ -495,7 +516,7 @@ fn range_is_suppressed_for_injectable_html() {
         ),
     );
     assert_eq!(status_of(&resp), 200, "partial HTML must not be served");
-    assert!(body_of(&resp).contains("__pico/events"));
+    assert!(body_of(&resp).contains("__pico/reload.js"));
 }
 
 // ---------------------------------------------------------------------------
@@ -983,4 +1004,376 @@ fn v31_reload_hub_drop_is_atomic_against_subscribe() {
     // Broadcast to a dropped root is a harmless no-op.
     hub.broadcast(888);
     hub.broadcast(777);
+}
+
+// ---------------------------------------------------------------------------
+// Area 06: F1 deny list, F2 validators, F3 served reload
+// client, F6/F7 watcher, F8 MIME, F9 Range-ignore.
+// ---------------------------------------------------------------------------
+
+fn site_file(fx: &Fixture, rel: &str, contents: &str) {
+    let p = fx.dir.join("site").join(rel);
+    if let Some(parent) = p.parent() {
+        std::fs::create_dir_all(parent).expect("mkdir for site file");
+    }
+    std::fs::write(p, contents).expect("write site file");
+}
+
+#[test]
+fn sensitive_files_inside_a_root_are_404() {
+    // Area 06 F1: Vite's default deny set, adapted. A served
+    // page is same-origin with its whole root, so these must
+    // be refused as if absent.
+    let fx = fixture("deny");
+    for rel in [
+        ".env",
+        ".env.local",
+        ".env.production",
+        "cert.pem",
+        "key.key",
+        "cert.crt",
+        "bundle.p12",
+        "bundle.pfx",
+        "cert.cer",
+        "cert.der",
+        ".npmrc",
+        ".yarnrc.yml",
+        ".git/config",
+        ".git/HEAD",
+        "sub/.env",
+        "UPPER.PEM",
+    ] {
+        site_file(&fx, rel, "SECRET");
+        let resp = get(&fx, &format!("/r/{}/{}", fx.root, rel));
+        assert_eq!(status_of(&resp), 404, "denied file must 404: {rel}");
+        assert!(!body_of(&resp).contains("SECRET"), "no leak for {rel}");
+    }
+    // Legitimate lookalikes still serve: the deny list is
+    // name-exact, not substring.
+    for rel in ["notes.txt", "env.txt", "my.pem.txt", "git-guide.html"] {
+        site_file(&fx, rel, "fine");
+        let resp = get(&fx, &format!("/r/{}/{}", fx.root, rel));
+        assert_eq!(status_of(&resp), 200, "legit file must serve: {rel}");
+    }
+    // The pure predicate agrees on the boundary cases.
+    let segs = |s: &str| s.split('/').map(str::to_string).collect::<Vec<_>>();
+    assert!(is_sensitive_path(&segs(".git/config")));
+    assert!(is_sensitive_path(&segs("a/.env")));
+    assert!(!is_sensitive_path(&segs("a/env.js")));
+    assert!(!is_sensitive_path(&segs("index.html")));
+}
+
+#[test]
+fn conditional_requests_revalidate_to_304() {
+    // Area 06 F2: ETag / If-Modified-Since round-trips.
+    let fx = fixture("validators");
+    let port = fx.server.port();
+    let path = format!("/r/{}/app.js", fx.root);
+    let resp = get(&fx, &path);
+    assert_eq!(status_of(&resp), 200);
+    let etag = header_of(&resp, "ETag").expect("etag").to_string();
+    let lastmod = header_of(&resp, "Last-Modified")
+        .expect("lastmod")
+        .to_string();
+
+    let req = |extra: &str| {
+        request(
+            &fx,
+            &format!(
+                "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{extra}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+    };
+    // Matching If-None-Match → 304, no body, validators echoed.
+    let resp = req(&format!("If-None-Match: {etag}"));
+    assert_eq!(status_of(&resp), 304);
+    assert_eq!(body_of(&resp), "");
+    assert_eq!(header_of(&resp, "ETag"), Some(etag.as_str()));
+    // Weak comparison: the same tag without W/ still matches,
+    // and `*` matches any current representation.
+    let bare = etag.trim_start_matches("W/");
+    assert_eq!(status_of(&req(&format!("If-None-Match: {bare}"))), 304);
+    assert_eq!(status_of(&req("If-None-Match: *")), 304);
+    // Non-matching tag → full 200.
+    let resp = req("If-None-Match: \"someone-else\"");
+    assert_eq!(status_of(&resp), 200);
+    assert_eq!(body_of(&resp), "console.log(1);");
+    // If-Modified-Since at the file's own second → 304; an
+    // old date → 200. If-None-Match takes precedence over a
+    // stale If-Modified-Since.
+    assert_eq!(
+        status_of(&req(&format!("If-Modified-Since: {lastmod}"))),
+        304
+    );
+    assert_eq!(
+        status_of(&req("If-Modified-Since: Wed, 01 Jan 2020 00:00:00 GMT")),
+        200
+    );
+    assert_eq!(
+        status_of(&req(&format!(
+            "If-None-Match: {etag}\r\nIf-Modified-Since: Wed, 01 Jan 2020 00:00:00 GMT"
+        ))),
+        304,
+        "If-None-Match wins over If-Modified-Since"
+    );
+    // An edit changes the ETag: the old one no longer matches.
+    site_file(&fx, "app.js", "console.log(2); // longer");
+    let resp = req(&format!("If-None-Match: {etag}"));
+    assert_eq!(status_of(&resp), 200, "edited file must not 304");
+}
+
+#[test]
+fn injected_html_validator_covers_the_injected_bytes() {
+    // Area 06 F2: the page's ETag is a hash of the exact
+    // injected bytes — a same-length edit still changes it.
+    let fx = fixture("htmlvalidators");
+    let port = fx.server.port();
+    let path = format!("/r/{}/index.html", fx.root);
+    let resp = get(&fx, &path);
+    let etag = header_of(&resp, "ETag").expect("etag").to_string();
+    assert!(
+        etag.starts_with('"'),
+        "injected HTML gets a strong ETag: {etag}"
+    );
+    let resp = request(
+        &fx,
+        &format!(
+            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nIf-None-Match: {etag}\r\nConnection: close\r\n\r\n"
+        ),
+    );
+    assert_eq!(status_of(&resp), 304);
+    // Same-length content change ("Fixture" → "Changed", both
+    // 7 letters inside the same markup) must NOT revalidate.
+    site_file(
+        &fx,
+        "index.html",
+        "<!DOCTYPE html><title>Changed</title><p>hello</p>",
+    );
+    let resp = request(
+        &fx,
+        &format!(
+            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nIf-None-Match: {etag}\r\nConnection: close\r\n\r\n"
+        ),
+    );
+    assert_eq!(status_of(&resp), 200, "edited page must not 304");
+}
+
+/// Raw-bytes request (media.bin is not valid UTF-8, so the
+/// string helper above cannot carry it).
+fn raw_request(fx: &Fixture, raw: &str) -> Response {
+    let mut s = TcpStream::connect(("127.0.0.1", fx.server.port())).expect("connect");
+    s.set_read_timeout(Some(Duration::from_secs(5))).ok();
+    s.write_all(raw.as_bytes()).expect("write request");
+    read_response(&mut s)
+}
+
+fn resp_header<'a>(r: &'a Response, name: &str) -> Option<&'a str> {
+    r.headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
+#[test]
+fn if_range_only_resumes_against_a_matching_validator() {
+    // Area 06 F2 (RFC 9110 §13.1.5): a stale If-Range drops
+    // the range and re-sends the whole (new) representation.
+    let fx = fixture("ifrange");
+    let port = fx.server.port();
+    let path = format!("/r/{}/media.bin", fx.root);
+    let resp = raw_request(
+        &fx,
+        &format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
+    );
+    assert_eq!(resp.status, 200);
+    let etag = resp_header(&resp, "etag").expect("etag").to_string();
+    let lastmod = resp_header(&resp, "last-modified")
+        .expect("lastmod")
+        .to_string();
+    let req = |extra: &str| {
+        raw_request(
+            &fx,
+            &format!(
+                "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nRange: bytes=10-19\r\n{extra}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+    };
+    // Our streamed ETag is weak: strong comparison fails, so
+    // even the CURRENT etag in If-Range yields a full 200.
+    let resp = req(&format!("If-Range: {etag}"));
+    assert_eq!(resp.status, 200, "weak etag never If-Range-matches");
+    assert_eq!(resp.body.len(), 1000);
+    // A date If-Range equal to Last-Modified matches → 206.
+    let resp = req(&format!("If-Range: {lastmod}"));
+    assert_eq!(resp.status, 206);
+    assert_eq!(
+        resp_header(&resp, "content-range"),
+        Some("bytes 10-19/1000")
+    );
+    assert_eq!(resp.body.len(), 10);
+    // A stale date → full 200.
+    let resp = req("If-Range: Wed, 01 Jan 2020 00:00:00 GMT");
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.body.len(), 1000);
+}
+
+#[test]
+fn invalid_range_sets_are_ignored_not_416() {
+    // Area 06 F9 over the wire: bytes=500-200 and bytes=-0
+    // serve the full body with 200.
+    let fx = fixture("rangeignore");
+    let port = fx.server.port();
+    let path = format!("/r/{}/media.bin", fx.root);
+    for range in ["bytes=500-200", "bytes=-0"] {
+        let resp = raw_request(
+            &fx,
+            &format!(
+                "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nRange: {range}\r\nConnection: close\r\n\r\n"
+            ),
+        );
+        assert_eq!(resp.status, 200, "{range} must be ignored");
+        assert_eq!(resp.body.len(), 1000);
+    }
+}
+
+#[test]
+fn reload_client_is_served_as_a_file() {
+    // Area 06 F3: /__pico/reload.js/<root> serves the client;
+    // unknown roots 404; the events endpoint path is inside
+    // the served JS, not inline in pages.
+    let fx = fixture("reloadjs");
+    let resp = get(&fx, &format!("/__pico/reload.js/{}", fx.root));
+    assert_eq!(status_of(&resp), 200);
+    assert_eq!(
+        header_of(&resp, "Content-Type"),
+        Some("text/javascript; charset=utf-8")
+    );
+    assert!(body_of(&resp).contains("EventSource"));
+    assert!(body_of(&resp).contains(&format!("/__pico/events/{}", fx.root)));
+    let resp = get(&fx, "/__pico/reload.js/424242");
+    assert_eq!(status_of(&resp), 404, "unknown root must not get a client");
+    let resp = get(&fx, "/__pico/reload.js/abc");
+    assert_eq!(status_of(&resp), 404);
+}
+
+#[test]
+fn mime_table_covers_media_and_data_formats() {
+    // Area 06 F8: under nosniff these types decide whether
+    // captions / HLS / DASH / audio previews work at all.
+    let cases: &[(&str, &str)] = &[
+        ("caps.vtt", "text/vtt"),
+        ("list.m3u8", "application/vnd.apple.mpegurl"),
+        ("dash.mpd", "application/dash+xml"),
+        ("song.opus", "audio/ogg"),
+        ("song.oga", "audio/ogg"),
+        ("song.flac", "audio/flac"),
+        ("song.m4a", "audio/mp4"),
+        ("song.aac", "audio/aac"),
+        ("clip.mov", "video/quicktime"),
+        ("data.yaml", "application/yaml"),
+        ("data.yml", "application/yaml"),
+        ("data.csv", "text/csv; charset=utf-8"),
+        ("data.toml", "application/toml"),
+        ("app.webmanifest", "application/manifest+json"),
+        ("img.bmp", "image/bmp"),
+        ("page.xhtml", "application/xhtml+xml"),
+    ];
+    for (name, expected) in cases {
+        assert_eq!(
+            mime_for(std::path::Path::new(name)),
+            *expected,
+            "mime_for {name}"
+        );
+    }
+    // Over the wire too (one representative of the vtt/HLS
+    // family, the finding's highest tier).
+    let fx = fixture("mimewire");
+    site_file(&fx, "caps.vtt", "WEBVTT\n\n00:00.000 --> 00:01.000\nHi");
+    let resp = get(&fx, &format!("/r/{}/caps.vtt", fx.root));
+    assert_eq!(status_of(&resp), 200);
+    assert_eq!(header_of(&resp, "Content-Type"), Some("text/vtt"));
+}
+
+#[test]
+fn watcher_relevance_filters_editor_temp_files() {
+    // Area 06 F7 (+ the pre-existing directory ignores).
+    use std::path::Path;
+    for rel in [
+        "index.html",
+        "css/site.css",
+        "sub/page.html",
+        "assets/logo.png",
+    ] {
+        assert!(is_relevant_change(Path::new(rel)), "relevant: {rel}");
+    }
+    for rel in [
+        "node_modules/pkg/index.js",
+        ".git/HEAD",
+        ".index.html.swp",
+        "style.css.swx",
+        "index.html~",
+        "draft.txt.tmp",
+        ".subl123.tmp",
+        "#notes.txt#",
+        "sub/.main.rs.swp",
+    ] {
+        assert!(!is_relevant_change(Path::new(rel)), "ignored: {rel}");
+    }
+}
+
+#[test]
+fn watch_batch_waits_for_a_quiet_period() {
+    // Area 06 F6: an event arriving 100 ms after the first
+    // (inside the old fixed 120 ms window's spirit, but the
+    // point is the SLIDING window) joins the same batch, and
+    // the batch closes only after ~200 ms of silence.
+    let (tx, rx) = std::sync::mpsc::channel::<(u64, Vec<PathBuf>)>();
+    let sender = tx.clone();
+    let t = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        let _ = sender.send((7, vec![PathBuf::from("b.css")]));
+    });
+    let started = std::time::Instant::now();
+    let batch = collect_watch_batch(&rx, (7, vec![PathBuf::from("a.css")]));
+    let elapsed = started.elapsed();
+    let _ = t.join();
+    assert_eq!(batch.len(), 2, "the trailing event joins the batch");
+    assert!(
+        elapsed >= Duration::from_millis(250),
+        "batch must wait out the quiet period, took {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "and not much more: {elapsed:?}"
+    );
+}
+
+#[test]
+fn watch_batch_caps_a_continuous_stream() {
+    // Area 06 F6: events every 50 ms forever must still close
+    // the batch at the ~1 s hard cap.
+    let (tx, rx) = std::sync::mpsc::channel::<(u64, Vec<PathBuf>)>();
+    let sender = tx.clone();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop2 = stop.clone();
+    let t = std::thread::spawn(move || {
+        while !stop2.load(std::sync::atomic::Ordering::SeqCst) {
+            let _ = sender.send((7, vec![PathBuf::from("x.css")]));
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    });
+    let started = std::time::Instant::now();
+    let batch = collect_watch_batch(&rx, (7, vec![PathBuf::from("first.css")]));
+    let elapsed = started.elapsed();
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let _ = t.join();
+    assert!(
+        batch.len() >= 10,
+        "stream events collected: {}",
+        batch.len()
+    );
+    assert!(
+        elapsed >= Duration::from_millis(900) && elapsed < Duration::from_secs(3),
+        "cap is ~1 s, took {elapsed:?}"
+    );
 }

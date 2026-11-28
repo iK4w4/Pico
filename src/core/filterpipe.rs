@@ -1,4 +1,4 @@
-//! The unified request-filter pipeline (AUDIT V26, defect D6).
+//! The unified request-filter pipeline (defect D6).
 //!
 //! v25 composed its two filters as an afterthought in the COM
 //! handler: the Shield decided inside its runtime, then the
@@ -32,7 +32,7 @@
 //! What changed is composition, classification and counting —
 //! the layering — per the D6 order.
 //!
-//! AUDIT V29 (Lite semantics v2) extends the composition with
+//! (Lite semantics v2) extends the composition with
 //! two facts per request — whether the page is watch-shaped
 //! and whether the tab has designated a chosen video. On a
 //! watch-shaped page, or in a chosen tab, Media-class and
@@ -78,7 +78,7 @@ pub fn classify_origin(url: &str) -> OriginClass {
 }
 
 /// The toggle states, snapshotted once per request by the
-/// handler (AUDIT V26 D6-f: a decision must describe one real
+/// handler (a decision must describe one real
 /// instant of the two flags, never a blend of two reads).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FilterState {
@@ -92,7 +92,7 @@ pub struct FilterState {
 /// *after* the main-frame reclassification (Document →
 /// Subdocument for iframes), and the HTTP method for
 /// `$method=` rules. The last two facts are Lite v2's
-/// (AUDIT V29): `page_watch_shaped` derives from the page URL
+/// `page_watch_shaped` derives from the page URL
 /// via [`crate::core::lite::is_watch_shaped_url`], and
 /// `tab_chosen` is the tab's chosen-video designation in the
 /// shared Lite runtime.
@@ -110,11 +110,16 @@ pub struct RequestFacts {
 /// resource type so the handler can build the neutered response
 /// and the log line; attribution travels with the verdict, so
 /// exactly one counter can move.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
     Allow,
     ShieldBlock(ResourceType),
     LiteBlock(ResourceType),
+    /// The Shield's `$removeparam` pass rewrote the request
+    /// URL (revamp 05, G3): the handler applies the carried URL
+    /// through the request object's `SetUri` and lets the
+    /// request proceed. Not a block — no counter moves.
+    Rewrite(String),
 }
 
 /// Decide one request.
@@ -124,55 +129,55 @@ pub enum Verdict {
 ///    The local-sacred law, one classifier, both layers.
 /// 2. Shield on + engine says block → ShieldBlock. The
 ///    Shield's verdict is final: Lite never sees the request.
-/// 3. Lite on (semantics v2, AUDIT V29) → LiteBlock, where:
+/// 3. Lite on (semantics v2) → LiteBlock, where:
 ///    image/font classes are blocked always; the media class
 ///    and XHR/other media-stream shapes are blocked ONLY when
 ///    the page is not watch-shaped AND the tab has no chosen
 ///    video — on a watch page or in a chosen tab they are the
 ///    chosen video's own bytes and pass.
-/// 4. Allow.
+/// 4. Shield on + a `$removeparam` rule applies → Rewrite
+///    (revamp 05, G3): the request proceeds with tracking
+///    parameters stripped; never a block, never a rescue.
+/// 5. Allow.
 pub fn decide(facts: &RequestFacts, state: FilterState, engine: Option<&ShieldEngine>) -> Verdict {
     if classify_origin(&facts.page_url) != OriginClass::Public
         || classify_origin(&facts.url) != OriginClass::Public
     {
         return Verdict::Allow;
     }
-    if state.shield_on {
-        // Only GET and HEAD requests are ever Shield-blocked
-        // (v22 law; the pipeline owns it): neutering a non-GET
-        // response can break form posts and API writes, so the
-        // Shield step is skipped entirely for them. HEAD carries
-        // no body to corrupt, so it stands with GET (AUDIT V28,
-        // A2-M2 — it was silently exempt through v27). An
-        // unnamed method proceeds. AUDIT V28 also removed the
-        // v25-era `ShieldRuntime::should_block` seam: it had no
-        // production callers left, yet its tests asserted POST
-        // blocking the real browser never performed; the
-        // pipeline's matrix tests now pin the law where it
-        // actually runs.
-        let method_allows = facts
-            .method
-            .as_deref()
-            .map(|m| m.eq_ignore_ascii_case("GET") || m.eq_ignore_ascii_case("HEAD"))
-            .unwrap_or(true);
-        if method_allows {
-            if let Some(engine) = engine {
-                if engine
-                    .decide_with_method(
-                        &facts.url,
-                        &facts.page_url,
-                        facts.rtype,
-                        facts.method.as_deref(),
-                    )
-                    .is_block()
-                {
-                    return Verdict::ShieldBlock(facts.rtype);
-                }
+    // Only GET and HEAD requests are ever Shield-touched
+    // (v22 law; the pipeline owns it): neutering a non-GET
+    // response can break form posts and API writes, so the
+    // Shield steps are skipped entirely for them. HEAD carries
+    // no body to corrupt, so it stands with GET (it was silently exempt through v27). An
+    // unnamed method proceeds. Also removed was the
+    // v25-era `ShieldRuntime::should_block` seam: it had no
+    // production callers left, yet its tests asserted POST
+    // blocking the real browser never performed; the
+    // pipeline's matrix tests now pin the law where it
+    // actually runs.
+    let method_allows = facts
+        .method
+        .as_deref()
+        .map(|m| m.eq_ignore_ascii_case("GET") || m.eq_ignore_ascii_case("HEAD"))
+        .unwrap_or(true);
+    if state.shield_on && method_allows {
+        if let Some(engine) = engine {
+            if engine
+                .decide_with_method(
+                    &facts.url,
+                    &facts.page_url,
+                    facts.rtype,
+                    facts.method.as_deref(),
+                )
+                .is_block()
+            {
+                return Verdict::ShieldBlock(facts.rtype);
             }
         }
     }
     if state.lite_on {
-        // The chosen video's exemption (AUDIT V29): the page
+        // The chosen video's exemption: the page
         // being watch-shaped, or the tab having designated a
         // chosen video, means Media-class bytes and stream
         // shapes are presumed to be the video the user picked
@@ -183,12 +188,17 @@ pub fn decide(facts: &RequestFacts, state: FilterState, engine: Option<&ShieldEn
         // exemption: thumbnails and posters stay dead even on
         // watch pages (and a poster is not needed to play).
         let chosen_context = facts.page_watch_shaped || facts.tab_chosen;
-        if crate::core::lite::is_lite_class(facts.rtype) {
-            if facts.rtype == ResourceType::Media && chosen_context {
-                return Verdict::Allow;
-            }
+        if crate::core::lite::is_lite_class(facts.rtype)
+            && !(facts.rtype == ResourceType::Media && chosen_context)
+        {
             return Verdict::LiteBlock(facts.rtype);
         }
+        // A Media request in a chosen context is allowed
+        // by Lite, but it is not decided yet: it falls
+        // through to the step-4 `$removeparam` pass below,
+        // exactly like a stream shape in a chosen context,
+        // so tracking parameters on the chosen video's own
+        // media URLs are still stripped.
         // Lite stream backstop (v28, narrowed v29): MSE
         // streaming fetches its segments through fetch/XHR,
         // whose context classifies as Xhr — never a Lite class
@@ -212,11 +222,28 @@ pub fn decide(facts: &RequestFacts, state: FilterState, engine: Option<&ShieldEn
             return Verdict::LiteBlock(facts.rtype);
         }
     }
+    // The `$removeparam` pass (revamp 05, G3) runs last: only
+    // a request both layers allowed can be rewritten, under
+    // the same GET/HEAD gate as the Shield block step. A
+    // rewrite never rescues a blocked request and never blocks
+    // an allowed one.
+    if state.shield_on && method_allows {
+        if let Some(engine) = engine {
+            if let Some(new_url) = engine.rewritten_url(
+                &facts.url,
+                &facts.page_url,
+                facts.rtype,
+                facts.method.as_deref(),
+            ) {
+                return Verdict::Rewrite(new_url);
+            }
+        }
+    }
     Verdict::Allow
 }
 
 // ---------------------------------------------------------------------------
-// The ghost-box collapse layer (AUDIT V26, defect D6-a)
+// The ghost-box collapse layer (defect D6-a)
 // ---------------------------------------------------------------------------
 
 /// Document-layer companion to the network pipeline: when a
@@ -236,16 +263,16 @@ pub fn decide(facts: &RequestFacts, state: FilterState, engine: Option<&ShieldEn
 /// Laws, mirroring the other runtimes:
 /// - No-op on non-http(s) and loopback pages (the classifier's
 ///   definition, spelled for JS: localhost, *.localhost, ::1,
-///   0.0.0.0, 127.0.0.0/8 as a numeric literal — AUDIT V28
+///   0.0.0.0, 127.0.0.0/8 as a numeric literal —
 ///   A2-L2 aligned the spelling with the Rust classifier).
 /// - Dynamically disarmed by `window.__picoCollapseOff`, which
 ///   the app maintains on every load AND on every toggle from
-///   the live flags (AUDIT V28 A2-M7: through v27 only loads
+///   the live flags (through v27 only loads
 ///   maintained it, so a mid-session toggle left the layer in
 ///   the previous state's posture until the next navigation).
 /// - Never throws into the page; every step is guarded.
 ///
-/// AUDIT V28 (A2-H2) narrowed WHAT it collapses. Through v27
+/// narrowed WHAT it collapses. Through v27
 /// any image error — and any `<source>` error — collapsed the
 /// element immediately, which broke two legitimate patterns:
 /// a `<picture>` whose first candidate 404s (the source error
@@ -640,9 +667,28 @@ pub const LITE_GATE_RUNTIME: &str = r#"(function () {
         return Promise.reject(err);
       }
     }
+    function releaseStaleChosen() {
+      // Polish F6: the chosen element was removed/replaced by
+      // the page (quality switch, ad-to-content swap). A
+      // detached chosen must not refuse every later play()
+      // forever: release the designation page-side and tell
+      // the host (same report channel as lite_chosen) so the
+      // tab's network exemption drops with it.
+      chosen = null;
+      reported = false;
+      try {
+        if (window.ipc && typeof window.ipc.postMessage === "function") {
+          window.ipc.postMessage(JSON.stringify({ kind: "lite_unchosen" }));
+        }
+      } catch (e) {}
+    }
+    function chosenStale() {
+      return !!(chosen && !chosen.isConnected);
+    }
     function gatedPlay() {
       try {
         if (window.__picoLiteGateOff === 1) return original.apply(this, arguments);
+        if (chosenStale()) releaseStaleChosen();
         if (this === chosen) return original.apply(this, arguments);
         if (!chosen && canChoose(this)) {
           designate(this);
@@ -659,6 +705,7 @@ pub const LITE_GATE_RUNTIME: &str = r#"(function () {
         if (window.__picoLiteGateOff === 1) return;
         var el = ev && ev.target;
         if (!el || !(el instanceof window.HTMLMediaElement)) return;
+        if (chosenStale()) releaseStaleChosen();
         if (el === chosen) return;
         if (!chosen && canChoose(el)) { designate(el); return; }
         try { el.pause(); } catch (e) {}
@@ -670,6 +717,7 @@ pub const LITE_GATE_RUNTIME: &str = r#"(function () {
         for (var i = 0; i < ms.length; i++) {
           var el = ms[i];
           try {
+            if (chosenStale()) releaseStaleChosen();
             if (el.paused || el === chosen) continue;
             if (!chosen && canChoose(el)) { designate(el); continue; }
             el.pause();
@@ -928,7 +976,12 @@ mod tests {
         // The chosen model, spelled: the report, the route
         // hooks, the corpus, the LARGE test.
         assert!(LITE_GATE_RUNTIME.contains("lite_chosen"));
-        // AUDIT 0.31 (A2-F2/F3): gesture-based route intent
+        // A detached chosen element is re-validated and
+        // released, page-side and host-side.
+        assert!(LITE_GATE_RUNTIME.contains("isConnected"));
+        assert!(LITE_GATE_RUNTIME.contains("lite_unchosen"));
+        assert!(LITE_GATE_RUNTIME.contains("releaseStaleChosen"));
+        // gesture-based route intent
         // (pointer + keyboard), the popstate intent window,
         // and the JS watch-identity port that lets same-video
         // churn keep its designation.
@@ -936,11 +989,11 @@ mod tests {
         assert!(LITE_GATE_RUNTIME.contains("watchIdentityOf"));
         assert!(LITE_GATE_RUNTIME.contains("prevId === newId"));
         assert!(LITE_GATE_RUNTIME.contains("viaPopstate"));
-        // AUDIT 0.31 (A2-F13): multi-media containers mark
+        // multi-media containers mark
         // only the media containing the event target.
         assert!(LITE_GATE_RUNTIME.contains("m.contains(target)"));
         assert!(LITE_GATE_RUNTIME.contains("found.length === 1"));
-        // AUDIT 0.31 (A2-F4+F5): trailing-dot host
+        // trailing-dot host
         // normalization at acquisition, in both filterpipe
         // runtimes.
         assert!(LITE_GATE_RUNTIME.contains("replace(/\\.+$/, \"\")"));
@@ -1220,5 +1273,108 @@ mod tests {
         );
         f.method = Some("POST".to_string());
         assert_eq!(decide(&f, ON_ON, Some(&e)), Verdict::LiteBlock(Image));
+    }
+
+    #[test]
+    fn revamp05_removeparam_rewrite_is_the_last_step() {
+        // G3 composition: a $removeparam hit rewrites only a
+        // request both layers allowed, under the same GET/HEAD
+        // gate as Shield blocking; a Shield block still wins
+        // over a rewrite, and Lite's classes are untouched.
+        let e = ShieldEngine::compile(&[
+            "||tracker.example^$removeparam=utm_source",
+            "||ads.example.com^",
+        ]);
+        let page = "https://news.example/";
+        let f = facts(
+            "https://tracker.example/p?utm_source=x&id=7",
+            page,
+            ResourceType::Document,
+        );
+        assert_eq!(
+            decide(&f, ON_ON, Some(&e)),
+            Verdict::Rewrite("https://tracker.example/p?id=7".to_string())
+        );
+        // Shield off: no rewrite (the engine is never consulted
+        // for it), and Lite does not block a document.
+        assert_eq!(
+            decide(
+                &f,
+                FilterState {
+                    shield_on: false,
+                    lite_on: true
+                },
+                Some(&e)
+            ),
+            Verdict::Allow
+        );
+        // POST: outside the Shield method gate — no rewrite.
+        let mut post = facts(
+            "https://tracker.example/p?utm_source=x&id=7",
+            page,
+            ResourceType::Document,
+        );
+        post.method = Some("POST".to_string());
+        assert_eq!(decide(&post, ON_ON, Some(&e)), Verdict::Allow);
+        // A blocked URL is blocked, never rewritten first.
+        let f = facts(
+            "https://ads.example.com/banner.png?utm_source=x",
+            page,
+            Image,
+        );
+        assert_eq!(decide(&f, ON_ON, Some(&e)), Verdict::ShieldBlock(Image));
+    }
+
+    #[test]
+    fn chosen_context_media_still_reaches_the_removeparam_pass() {
+        // A Media request in a chosen context is allowed by
+        // Lite, but the allowance is not the end of the
+        // pipeline: the step-4 `$removeparam` pass must still
+        // rewrite its URL, exactly as it does for a stream
+        // shape in a chosen context.
+        let e = ShieldEngine::compile(&["||media.example^$removeparam=utm_source"]);
+        let mut f = facts(
+            "https://media.example/movie.mp4?utm_source=x&id=7",
+            "https://news.example/story",
+            Media,
+        );
+        f.tab_chosen = true;
+        assert_eq!(
+            decide(&f, ON_ON, Some(&e)),
+            Verdict::Rewrite("https://media.example/movie.mp4?id=7".to_string()),
+            "chosen tab: the rewrite applies"
+        );
+        // Same on a watch-shaped page with no tab designation.
+        let f = facts(
+            "https://media.example/movie.mp4?utm_source=x&id=7",
+            "https://www.youtube.com/watch?v=fixture1",
+            Media,
+        );
+        assert_eq!(
+            decide(&f, ON_ON, Some(&e)),
+            Verdict::Rewrite("https://media.example/movie.mp4?id=7".to_string()),
+            "watch page: the rewrite applies"
+        );
+        // Without a matching rule the chosen media request is
+        // a plain Allow, and without a chosen context the same
+        // request is still Lite-blocked (the exemption did not
+        // widen).
+        let mut plain = facts(
+            "https://media.example/movie.mp4?id=7",
+            "https://news.example/story",
+            Media,
+        );
+        plain.tab_chosen = true;
+        assert_eq!(decide(&plain, ON_ON, Some(&e)), Verdict::Allow);
+        let unchosen = facts(
+            "https://media.example/movie.mp4?utm_source=x&id=7",
+            "https://news.example/story",
+            Media,
+        );
+        assert_eq!(
+            decide(&unchosen, ON_ON, Some(&e)),
+            Verdict::LiteBlock(Media),
+            "no chosen context: Lite still blocks, rewrite never rescues"
+        );
     }
 }

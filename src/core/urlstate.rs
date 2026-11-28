@@ -1,5 +1,4 @@
-//! Per-tab URL state — the single source of truth (AUDIT V26,
-//! defect D7).
+//! Per-tab URL state — the single source of truth (defect D7).
 //!
 //! v25 kept a tab's URL in a plain field written by exactly two
 //! paths: wry page-load events (full navigation commits only)
@@ -68,7 +67,7 @@ pub enum HistEffect {
     /// A Source change matched the pending traversal target —
     /// the traversal the app initiated has landed. The history
     /// machine's index has NOT moved yet (an intent only records
-    /// `pending`; AUDIT V28 A6-1 caught the v26 doc here claiming
+    /// `pending`; caught the v26 doc here claiming
     /// otherwise): the app must call `record_traversal`, which
     /// moves the index and consumes the intent.
     Traversal,
@@ -113,7 +112,7 @@ pub struct UrlState {
     /// A Source event has been seen for the current document.
     /// From then on, observer notes about this document are
     /// hints about a past the platform has already superseded.
-    /// (AUDIT V29, A6-L7: the v26 `doc_open` field was written
+    /// (the v26 `doc_open` field was written
     /// by three arms and read nowhere since A6-2 — deleted.)
     source_seen_in_doc: bool,
 }
@@ -163,7 +162,7 @@ impl UrlState {
     }
 
     /// [`Self::apply`], plus the one fact the Source arm needs
-    /// from the history machine (AUDIT V29, A6-H1):
+    /// from the history machine
     /// `adopted_in_history` — the event's URL already exists
     /// in the tab's history at a non-current entry. The app
     /// computes it for Source events; it is ignored for every
@@ -181,7 +180,7 @@ impl UrlState {
                 }
                 // A new document begins: the observer is a live
                 // source again until Source speaks for this doc.
-                // AUDIT V28 A6-9: a Source event for THIS document
+                // a Source event for THIS document
                 // can arrive before its CommitStart (the two
                 // travel different channels); it has already
                 // adopted this very URL, so the flag is preserved
@@ -201,7 +200,7 @@ impl UrlState {
                 if !usable(&u) {
                     return UrlOutcome::none();
                 }
-                // AUDIT V28 A6-9: a finish whose start was never
+                // a finish whose start was never
                 // delivered still opens a NEW document — reset
                 // the Source flag (same preservation rule as
                 // CommitStart: a Source that already adopted this
@@ -225,7 +224,7 @@ impl UrlState {
                     return UrlOutcome::none();
                 }
                 // Classification of a same-document Source
-                // change (AUDIT V29, A6-H1 — this arm's v28
+                // change (this arm's v28
                 // form is DISPROVEN as a general rule):
                 //
                 // 1. A pending intent exists: this landing IS
@@ -249,7 +248,7 @@ impl UrlState {
                 // 3. Otherwise: a genuine same-document push.
                 //
                 // The ambiguity in branch 2 is real and
-                // unresolved (AUDIT 0.31, A6-F3 — the earlier
+                // unresolved (the earlier
                 // claim here that this case is "rare and
                 // self-heals on its next landing" was FALSE
                 // and is withdrawn): the reducer's signals
@@ -273,7 +272,7 @@ impl UrlState {
                 // signal on hand can tell the two cases
                 // apart. The two traces are pinned as tests
                 // below, documenting current behavior.
-                // AUDIT V28 A6-8's caveat stands for
+                // A6-8's caveat stands for
                 // replaceState in branch 3 (recorded as a
                 // push; Back can land on the pre-replace URL).
                 let hist = if pending_target.is_some() {
@@ -307,7 +306,7 @@ impl UrlState {
                     // kept for exactly the span where the
                     // observer is the only signal. A page cannot
                     // spoof another origin's URL into the bar.
-                    // AUDIT V28 A6-2: the gate no longer requires
+                    // the gate no longer requires
                     // doc state — a freshly seeded tab (created
                     // for a URL, no commit processed yet) was an
                     // ungated spoof window on every new tab and
@@ -477,7 +476,7 @@ mod tests {
 
     #[test]
     fn seed_window_notes_are_origin_gated() {
-        // AUDIT V28 A6-2: a tab seeded for a URL but with no
+        // a tab seeded for a URL but with no
         // commit processed yet must not adopt a cross-origin
         // observer note — the seed URL is the gate's origin.
         let mut s = UrlState::with_url("https://bank.example/home");
@@ -503,7 +502,7 @@ mod tests {
 
     #[test]
     fn composed_source_first_traversal_repairs_history() {
-        // AUDIT V28 A6-1, the seam test that did not exist: the
+        // the seam test that did not exist: the
         // reducer's outcomes feed a real TabHistory in the app's
         // order. Source beats the observer note to the landing.
         use crate::core::history::TabHistory;
@@ -545,7 +544,7 @@ mod tests {
 
     #[test]
     fn pushstate_to_visited_url_is_classified_pop_accepted_ambiguity() {
-        // AUDIT 0.31 (A6-F3), Trace A — documents CURRENT
+        // Trace A — documents CURRENT
         // behavior, not desired behavior: a pushState to a
         // previously-visited URL arrives as a Source event
         // whose URL lives in history, so branch 2 classifies
@@ -587,7 +586,7 @@ mod tests {
 
     #[test]
     fn replacestate_to_visited_url_yields_forward_entry_accepted_ambiguity() {
-        // AUDIT 0.31 (A6-F3), Trace B — documents CURRENT
+        // Trace B — documents CURRENT
         // behavior: a replaceState to a previously-visited
         // URL also arrives as a Source event, is classified
         // Pop for the same reason as Trace A, and produces
@@ -629,7 +628,7 @@ mod tests {
 
     #[test]
     fn source_before_commit_start_keeps_the_note_window_closed() {
-        // AUDIT V28 A6-9: the new document's Source arrived
+        // the new document's Source arrived
         // before its CommitStart; the start must not re-open
         // note acceptance for that document.
         let mut s = committed("https://example.com/old");
@@ -651,7 +650,7 @@ mod tests {
 
     #[test]
     fn commit_finish_without_start_reopens_the_note_window() {
-        // AUDIT V28 A6-9 (converse): a document whose CommitStart
+        // a document whose CommitStart
         // was never delivered must not inherit the previous
         // document's Source flag at its CommitFinish.
         let mut s = committed("https://example.com/a");

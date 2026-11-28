@@ -1,4 +1,4 @@
-//! The theme system (AUDIT V27, Workstream A; extended
+//! The theme system (Workstream A; extended
 //! 0.31): sixteen user-supplied palettes, ONE role mapping,
 //! ONE derivation.
 //!
@@ -41,7 +41,7 @@
 //! to the standing semantic hue class (a red stepped in-family
 //! for AA, the pre-v27 exception rule). `--ok` / `--warn` are
 //! the same standing-hue class in every theme.
-//! (AUDIT V28, A3-M2: slot 6 and slot 3 used to also be emitted
+//! (slot 6 and slot 3 used to also be emitted
 //! as the `--accent2` / `--accent-strong` tokens. Nothing in
 //! any stylesheet consumed either — and accent-strong was
 //! unstepped, an AA trap documented as "fills". Both tokens
@@ -111,7 +111,7 @@
 //!   mode carries a reduced alpha — glow on a pale material
 //!   reads as haze, not neon.
 //!
-//! RAISED PAIRINGS (AUDIT 0.31, A3-F3): text-class tokens are
+//! RAISED PAIRINGS: text-class tokens are
 //! stepped for AA on the SURFACE, not on `--raised`. The one
 //! rendered pairing against `--raised` — `--text` on
 //! `--raised` — does hold AA in all 32 derivations and is
@@ -133,7 +133,7 @@ impl Rgb {
     pub fn from_hex(s: &str) -> Rgb {
         // The palette table's literals are pinned by tests, so
         // a malformed literal is a bug the suite catches, never
-        // a runtime case. AUDIT V28 (A3-LOW-4): the function is
+        // a runtime case. the function is
         // total anyway — a short string used to panic on the
         // byte indexing; it yields black instead.
         if s.len() < 7 {
@@ -178,7 +178,13 @@ impl Rgb {
     pub fn luminance(&self) -> f64 {
         let f = |c: u8| -> f64 {
             let s = c as f64 / 255.0;
-            if s <= 0.03928 {
+            // WCAG 2.2 threshold (research 08 G4): 0.04045,
+            // aligned from the pre-2021 0.03928. For 8-bit
+            // channels the two are indistinguishable — no
+            // k/255 falls between them (k=10 is below both,
+            // k=11 above both) — so no derived token moves;
+            // the pinned-ratio tests prove it.
+            if s <= 0.04045 {
                 s / 12.92
             } else {
                 ((s + 0.055) / 1.055).powf(2.4)
@@ -484,9 +490,9 @@ pub const PALETTES: &[Palette] = &[
 /// The default palette for a fresh install (the user's "use
 /// this as the new theme": the first card of his set). Existing
 /// installs are migrated TO it on the v27 first run as well —
-/// see `core::state` and AUDIT V27-A2 for the resolved rule.
+/// see `core::state` and for the resolved rule.
 pub const DEFAULT_PALETTE_ID: &str = "forest";
-// AUDIT V28 (A3-LOW-4): a LEGACY_PALETTE_ID constant ("violet")
+// a LEGACY_PALETTE_ID constant ("violet")
 // used to sit here; nothing referenced it — the pre-v27 palette
 // is simply the "violet" entry of PALETTES, one click away in
 // the picker like any other.
@@ -523,6 +529,7 @@ pub const TOKEN_NAMES: &[&str] = &[
     "--warn",
     "--danger",
     "--on-danger",
+    "--on-warn",
     "--shadow-dark",
     "--shadow-light",
     "--inset-line",
@@ -547,6 +554,23 @@ fn best_on(bg: Rgb, candidates: &[Rgb]) -> Rgb {
         }
     }
     best
+}
+
+/// Polish A1: the smallest alpha at or above the historic
+/// base (0.55 dark / 0.50 light), in 0.05 steps up to fully
+/// opaque, whose accent-over-surface composite holds 3:1
+/// against the surface. The accent itself is stepped to
+/// >=4.5:1 as a solid, so a qualifying alpha always exists.
+fn focus_outline_alpha(accent: Rgb, surface: Rgb, dark: bool) -> f64 {
+    let base = if dark { 0.55 } else { 0.50 };
+    let mut a = base;
+    loop {
+        let composite = accent.mix(surface, 1.0 - a);
+        if composite.contrast(surface) >= 3.0 || a >= 1.0 {
+            return (a * 100.0).round() / 100.0;
+        }
+        a = ((a + 0.05) * 100.0).round() / 100.0;
+    }
 }
 
 /// Derive the full token set for one palette + mode. Pure and
@@ -613,7 +637,7 @@ pub fn derive(p: &Palette, dark: bool) -> Vec<(&'static str, String)> {
         backdrop = rgba(s2, 0.38);
         glow_alpha = 0.22;
     }
-    // AUDIT 0.31 (A3-F5): like --on-danger below, the best
+    // like --on-danger below, the best
     // candidate is stepped in its own direction until it
     // holds AA on the accent. Today every candidate already
     // passes (empirical minimum 4.82:1), so this is a no-op
@@ -628,7 +652,7 @@ pub fn derive(p: &Palette, dark: bool) -> Vec<(&'static str, String)> {
         aa,
         accent_text_cand.luminance() > accent.luminance(),
     );
-    // AUDIT V28 (A3-M1): the foreground for content sitting ON
+    // the foreground for content sitting ON
     // the danger color (the close button's hover paints the
     // glyph on --danger). Chrome used a hard-coded white,
     // which fails contrast on the light danger steps (Indigo
@@ -642,12 +666,27 @@ pub fn derive(p: &Palette, dark: bool) -> Vec<(&'static str, String)> {
         aa,
         on_danger_cand.luminance() > danger.luminance(),
     );
+    // REMASTER (03-F2): the foreground for content sitting ON
+    // the warn color (the failed-downloads badge). The badge
+    // used to hard-code white, which fails AA on warn in
+    // every dark theme (warn is stepped for AA against the
+    // surface, not for white text on itself). Derived like
+    // on-danger: whichever of black / white contrasts better
+    // on this theme's warn, stepped in its own direction
+    // until it holds AA on warn.
+    let on_warn_cand = best_on(warn, &[BLACK, WHITE]);
+    let on_warn = ensure_contrast(
+        on_warn_cand,
+        warn,
+        aa,
+        on_warn_cand.luminance() > warn.luminance(),
+    );
     let feather = if dark {
         rgba(BLACK.mix(s1, 0.30), 0.30)
     } else {
         rgba(s1, 0.14)
     };
-    // AUDIT 0.32.3: the text-selection tint for the shell's
+    // the text-selection tint for the shell's
     // inputs (the address bar above all — through 0.32.2 a
     // selected URL painted the OS default: a solid blue
     // block with white text, foreign to every palette). The
@@ -683,13 +722,21 @@ pub fn derive(p: &Palette, dark: bool) -> Vec<(&'static str, String)> {
         ("--warn", warn.to_hex()),
         ("--danger", danger.to_hex()),
         ("--on-danger", on_danger.to_hex()),
+        ("--on-warn", on_warn.to_hex()),
         ("--shadow-dark", shadow_dark),
         ("--shadow-light", shadow_light),
         ("--inset-line", inset_line),
         ("--focus-glow", rgba(accent, if dark { 0.18 } else { 0.16 })),
         (
             "--focus-outline",
-            rgba(accent, if dark { 0.55 } else { 0.50 }),
+            // Polish A1: the focus ring is the accent at an
+            // alpha stepped UP from the old 0.55/0.50 until the
+            // ring composited over the surface holds the 3:1
+            // focus-indicator floor (WCAG 1.4.11) — the old
+            // fixed alphas measured 2.01-2.95:1 in 27 of 32
+            // combos. Same derive() discipline as the text
+            // tokens: step within the family until it passes.
+            rgba(accent, focus_outline_alpha(accent, surface, dark)),
         ),
         ("--selection", rgba(accent, selection_alpha)),
         ("--feather-shade", feather),
@@ -710,8 +757,7 @@ pub fn token<'a>(tokens: &'a [(&'static str, String)], name: &str) -> Option<&'a
 }
 
 /// The derived surface color as RGBA bytes — the tao window /
-/// WebView background the app paints behind the pages (AUDIT
-/// V14-2's "no black frame" rule, now palette-aware).
+/// WebView background the app paints behind the pages (the "no black frame" rule, now palette-aware).
 pub fn surface_rgba(palette_id: &str, dark: bool) -> (u8, u8, u8, u8) {
     let p = palette_by_id(palette_id).unwrap_or(&PALETTES[0]);
     let tokens = derive(p, dark);
@@ -747,6 +793,40 @@ pub fn themes_css() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn focus_outline_ring_holds_3_to_1_in_all_32_combos() {
+        // Polish A1: parse the emitted rgba() token, composite
+        // it over the combo's surface, and require the 3:1
+        // focus-indicator floor in every palette x mode.
+        for p in PALETTES {
+            for dark in [true, false] {
+                let tokens = derive(p, dark);
+                let surface = Rgb::from_hex(token(&tokens, "--surface").unwrap());
+                let raw = token(&tokens, "--focus-outline").unwrap();
+                let inner = raw
+                    .strip_prefix("rgba(")
+                    .unwrap()
+                    .strip_suffix(')')
+                    .unwrap();
+                let parts: Vec<&str> = inner.split(',').map(|x| x.trim()).collect();
+                let accent = Rgb {
+                    r: parts[0].parse().unwrap(),
+                    g: parts[1].parse().unwrap(),
+                    b: parts[2].parse().unwrap(),
+                };
+                let alpha: f64 = parts[3].parse().unwrap();
+                let composite = accent.mix(surface, 1.0 - alpha);
+                assert!(
+                    composite.contrast(surface) >= 3.0,
+                    "{} dark={dark}: focus ring {} over surface = {:.2}:1",
+                    p.id,
+                    raw,
+                    composite.contrast(surface)
+                );
+            }
+        }
+    }
 
     #[test]
     fn sixteen_palettes_in_user_order() {
@@ -900,7 +980,7 @@ mod tests {
         let l = derive(v, false);
         // Light text is slot 1 by the v27 role mapping (v26's
         // hand-written block used slot 2, #2A1E4D — one in-family
-        // step lighter; the uniform mapping wins, AUDIT V27-A1).
+        // step lighter; the uniform mapping wins).
         assert_eq!(token(&l, "--text"), Some("#0E0B1D"));
         assert_eq!(token(&l, "--accent"), Some("#5A3B8C"));
     }
@@ -996,7 +1076,7 @@ mod tests {
             let d = derive(p, true);
             match p.slot6 {
                 Slot6::Accent2 => {
-                    // AUDIT V28 (A3-M2): --accent2 is no longer
+                    // --accent2 is no longer
                     // a token; slot 6's visible role is the
                     // --glow-soft tint (and the danger step).
                     let soft = token(&d, "--glow-soft").unwrap();
@@ -1022,7 +1102,7 @@ mod tests {
 
     #[test]
     fn v28_contrast_ratios_match_independent_recomputation() {
-        // AUDIT V28 (A3-M4): the suite's contrast tests compare
+        // the suite's contrast tests compare
         // Rgb::contrast against itself — circular. These
         // constants were recomputed INDEPENDENTLY from the
         // shipped palette hexes (WCAG formula, by the v28
@@ -1091,6 +1171,30 @@ mod tests {
     }
 
     #[test]
+    fn on_warn_holds_aa_on_warn_for_all_32() {
+        // REMASTER (03-F2): the RENDERED pairing of the
+        // failed-downloads badge — --on-warn text on the
+        // --warn pill — holds AA in every derivation. The
+        // pre-fix badge hard-coded white, which measured
+        // 1.96:1–3.86:1 on warn across the 16 dark themes.
+        for p in PALETTES {
+            for dark in [true, false] {
+                let t = derive(p, dark);
+                let warn = Rgb::from_hex(token(&t, "--warn").unwrap());
+                let on = Rgb::from_hex(token(&t, "--on-warn").unwrap());
+                assert!(
+                    on.contrast(warn) >= 4.5,
+                    "{} dark={dark} --on-warn {} on --warn {} is {:.2}:1 (< 4.5)",
+                    p.id,
+                    on.to_hex(),
+                    warn.to_hex(),
+                    on.contrast(warn)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn themes_css_covers_all_32_blocks() {
         let css = themes_css();
         for p in PALETTES {
@@ -1139,7 +1243,7 @@ mod tests {
 
     #[test]
     fn accent_text_pins_all_32() {
-        // AUDIT 0.31 (A3-F5): the --accent-text values dumped
+        // the --accent-text values dumped
         // from the derivation BEFORE accent_text was routed
         // through ensure_contrast. Routing it through the
         // stepper must be a no-op today (empirical minimum
@@ -1193,7 +1297,7 @@ mod tests {
 
     #[test]
     fn selection_keeps_text_aa_for_all_32() {
-        // AUDIT 0.32.3: the RENDERED selection pairing —
+        // the RENDERED selection pairing —
         // --text over the --selection tint composited on the
         // theme's surface — holds AA in every derivation,
         // and the tint is a real translucent accent (never
@@ -1239,7 +1343,7 @@ mod tests {
 
     #[test]
     fn text_on_raised_holds_aa_for_all_32() {
-        // AUDIT 0.31 (A3-F3): the RENDERED pairing of --text
+        // the RENDERED pairing of --text
         // on --raised holds AA in every derivation (observed
         // minimum ~5.22:1, Mist Slate dark). This pins only
         // that rendered pairing — arbitrary token-on---raised

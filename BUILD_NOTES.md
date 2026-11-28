@@ -927,6 +927,17 @@ to a new Pico window from a right-click menu.
   second Pico opens on the page and the original tab
   closes here; right-click the start tab → "Open in
   New Pico" opens a fresh Pico and nothing closes.
+  STATE LOSS, stated plainly (revamp 02 G1/R7): a
+  "move" transfers the tab's URL string only — the new
+  process re-navigates from scratch. Scroll position,
+  form input, JS/SPA state, media playback position,
+  and any page that exists only as a POST result do
+  NOT survive; a POST-result page reopens as whatever
+  its URL GETs. WebView2 exposes no cross-process
+  controller migration, so a stateful move is not
+  available inside Pico's one-process-one-window
+  architecture; the undo-close stack (revamp 02 R1)
+  has the same URL-only honesty for reopens.
 - The tab menu card's position at the window's
   right/bottom edges (ctx_menu_pos clamping is
   unit-tested; the live HWND paint is not).

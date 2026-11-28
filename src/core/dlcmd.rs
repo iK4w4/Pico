@@ -50,8 +50,7 @@
 //! Both transports additionally enforce the per-verb surface
 //! table below: after parsing, the app checks
 //! [`DlCommandSpec::allows`] for the transport's surface and
-//! denies a verb that surface never emits (AUDIT 0.40.1 —
-//! through 0.35.1 the table was documentation only and both
+//! denies a verb that surface never emits (through 0.35.1 the table was documentation only and both
 //! transports accepted every verb).
 //!
 //! One verb is client-only: `copy-link` copies the task's
@@ -224,7 +223,7 @@ pub const DL_COMMANDS: &[DlCommandSpec] = &[
     DlCommandSpec {
         name: "remove",
         args: DlArgSchema::Id,
-        // AUDIT 0.40.1: the popover's × on a finished row is
+        // the popover's × on a finished row is
         // "Remove from list" and emits `remove` too — the
         // table now matches the shipped renderers.
         surfaces: &[Chrome, Page],
@@ -622,7 +621,7 @@ mod tests {
 
     #[test]
     fn surface_matrix_matches_the_shipped_renderers() {
-        // AUDIT 0.40.1: both app transports now ENFORCE this
+        // both app transports now ENFORCE this
         // table (denying a verb on a surface that never emits
         // it), so the table must match the shipped emitters
         // exactly — assets/dlrows.js (renderPopoverRow for the

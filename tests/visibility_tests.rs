@@ -1,4 +1,5 @@
-//! Tab visibility sequencing (0.41.3) — the black-frame fix.
+//! Tab visibility sequencing (0.41.3; presentation gate
+//! revamp2) — the black-frame fix.
 //!
 //! The pure plan lives in `core::visibility` (unit-tested
 //! there); this suite pins the SHELL wiring in `src/app.rs`
@@ -6,14 +7,40 @@
 //! pattern), because the shell only compiles for Windows:
 //! the sequencing shapes that caused the flash must not be
 //! able to creep back in without a test going red.
+//!
+//! Revamp2 note: two pins below were REWRITTEN, not
+//! relaxed — `pin_set_visible_has_exactly_three_call_sites`
+//! and `pin_retire_and_reveal_wiring_exists` pinned the
+//! 0.41.3 mechanism itself (wry's coupled set_visible; the
+//! one-turn deferred retire), which the revamp2 research
+//! proved to be the flash's cause. Their replacements pin
+//! the new law at equal or greater strictness: the two
+//! visibility halves may only be touched inside the named
+//! primitives, and the retire may only run through the
+//! presentation gate's release.
 
 use pico_core::core::visibility::{
     activation_plan, reveal_plan, successor_after_close, PaintState, TabViewFact, VisStep,
 };
 
 fn app_src() -> String {
-    std::fs::read_to_string(format!("{}/src/app.rs", env!("CARGO_MANIFEST_DIR")))
-        .expect("read app.rs")
+    // The app module as one text: app.rs plus its split
+    // child modules (attach / dlevents / visglue).
+    let root = env!("CARGO_MANIFEST_DIR");
+    let mut out = String::new();
+    for rel in [
+        "src/app.rs",
+        "src/app/attach.rs",
+        "src/app/dlevents.rs",
+        "src/app/visglue.rs",
+    ] {
+        out.push_str(&std::fs::read_to_string(format!("{root}/{rel}")).expect("read app module"));
+        out.push('\n');
+    }
+    // The split child modules declare moved items
+    // pub(super); the pins scan plain `fn` shapes.
+    out = out.replace("pub(super) fn ", "fn ");
+    out
 }
 
 /// The slice of app.rs between two markers (first occurrence
@@ -36,7 +63,7 @@ fn fact(id: u64, paint: PaintState) -> TabViewFact {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn public_plan_switch_both_directions_show_first_and_defer_the_hide() {
+fn public_plan_switch_both_directions_show_first_and_gate_the_hide() {
     let facts: Vec<TabViewFact> = [1, 2, 3]
         .iter()
         .map(|&id| fact(id, PaintState::Painted))
@@ -44,8 +71,8 @@ fn public_plan_switch_both_directions_show_first_and_defer_the_hide() {
     for target in [1, 3] {
         assert_eq!(
             activation_plan(&facts, target),
-            vec![VisStep::ShowNow(target), VisStep::RetireOthersDeferred],
-            "switching to {target} must show first and defer the hide"
+            vec![VisStep::ShowNow(target), VisStep::RetireOthersGated],
+            "switching to {target} must show first and gate the hide"
         );
     }
 }
@@ -69,7 +96,7 @@ fn public_plan_fresh_failed_and_reveal_shapes() {
     );
     assert_eq!(
         reveal_plan(&facts, 2, true),
-        vec![VisStep::ShowNow(2), VisStep::RetireOthersDeferred]
+        vec![VisStep::ShowNow(2), VisStep::RetireOthersGated]
     );
     assert!(reveal_plan(&facts, 2, false).is_empty());
     assert_eq!(successor_after_close(&[1, 2, 3], 2), Some(3));
@@ -113,22 +140,37 @@ fn pin_no_single_pass_visibility_loop_remains_in_activate() {
     );
 }
 
+/// Revamp2 replacement for the 0.41.3 three-call-sites pin
+/// (see the module doc): the law now is that the two
+/// visibility halves are touched ONLY inside the named
+/// primitives — `hwnd_set_visible` owns every ShowWindow
+/// and every wry set_visible fallback, `controller_set_visible`
+/// owns the one raw SetIsVisible call — and wry's coupled
+/// `set_visible` never touches a content view directly
+/// (its only remaining uses are the helper's own fallback
+/// and the startup WINDOW show, which is not a view).
 #[test]
-fn pin_set_visible_has_exactly_three_call_sites() {
+fn pin_visibility_halves_stay_in_their_primitives() {
     let src = app_src();
-    // One hide (the shared hide_views_except loop), one show
-    // (the plan executor's ShowNow arm), one window show at
-    // startup. Any new direct set_visible on a content view
-    // bypasses the plan and can reintroduce the flash.
     assert_eq!(
-        src.matches("set_visible(false)").count(),
+        src.matches("ShowWindow(hwnd").count(),
         1,
-        "exactly one content-view hide site (hide_views_except)"
+        "exactly one ShowWindow site: the hwnd_set_visible primitive"
     );
     assert_eq!(
-        src.matches("set_visible(true)").count(),
-        2,
-        "exactly two show sites: the ShowNow arm and the startup window show"
+        src.matches("controller.SetIsVisible(visible)").count(),
+        1,
+        "exactly one raw SetIsVisible site: the controller_set_visible primitive"
+    );
+    assert_eq!(
+        src.matches(".set_visible(").count(),
+        3,
+        "wry's coupled set_visible survives only as the helper's two \
+         cfg fallbacks and the startup window show"
+    );
+    assert!(
+        !src.contains("set_visible(false)"),
+        "nothing hides a view through the coupled call anymore"
     );
     assert!(
         src.contains("fn hide_views_except(&mut self, except: u64)"),
@@ -137,6 +179,22 @@ fn pin_set_visible_has_exactly_three_call_sites() {
     assert!(
         src.contains("fn exec_vis_plan(&mut self, plan: &[VisStep], target: u64)"),
         "the plan executor exists"
+    );
+    // The switch path itself goes through the primitives:
+    // the executor's ShowNow arm and the hide helper name
+    // them, never the raw halves.
+    let exec = slice_between(
+        &src,
+        "    fn exec_vis_plan(&mut self",
+        "    /// Install the presentation gate",
+    );
+    assert!(
+        exec.contains("VisStep::RetireOthersGated =>"),
+        "the executor installs the gate for a gated retire"
+    );
+    assert!(
+        exec.contains("self.begin_gate(target)"),
+        "the gated retire goes through begin_gate"
     );
 }
 
@@ -213,26 +271,44 @@ fn pin_content_builder_keeps_the_themed_background_and_starts_hidden() {
     );
 }
 
+/// Revamp2 replacement for the 0.41.3 retire pin (see the
+/// module doc): the one-turn deferred retire is GONE —
+/// the only road from a show to a hide is the
+/// presentation gate's release, judged by core's pure
+/// verdicts, and the stale-epoch safety the old pin
+/// guarded (a superseded activation's retire must do
+/// nothing) is now structural: a release consumes the
+/// CURRENT pending gate, and a superseded gate is cleared
+/// without releasing.
 #[test]
-fn pin_retire_and_reveal_wiring_exists() {
+fn pin_gate_and_reveal_wiring_exists() {
     let src = app_src();
     assert!(
-        src.contains("RetireViews {")
-            && src.contains("UserEvent::RetireViews { except } => app.retire_views(except),"),
-        "the deferred retire event and its arm both exist"
+        !src.contains("RetireViews"),
+        "the one-turn deferred retire must not exist anywhere in the shell"
     );
     assert!(
-        src.contains("fn retire_views(&mut self, except: u64)"),
-        "the retire arm exists"
+        src.contains("UserEvent::PaintAck { tab, epoch } => app.on_paint_ack(tab, epoch),")
+            && src.contains("UserEvent::GateTimer { epoch } => app.on_gate_timer(epoch),"),
+        "the gate's ack and timer events and their arms both exist"
     );
-    let retire = slice_between(
+    assert!(
+        src.contains("visibility::gate_ack_verdict")
+            && src.contains("visibility::gate_timer_verdict"),
+        "the gate verdicts are core's pure decisions"
+    );
+    let release = slice_between(
         &src,
-        "    fn retire_views(&mut self",
-        "    /// Reveal a reveal-pending tab",
+        "    fn release_gate(&mut self",
+        "    /// Destroy every graveyard entry",
     );
     assert!(
-        retire.contains("if self.active != except"),
-        "the retire arm must refuse a superseded activation's retire"
+        release.contains("self.pending_gate.take()"),
+        "a release consumes the current pending gate — a superseded gate releases nothing"
+    );
+    assert!(
+        release.contains("self.hide_views_except(target)"),
+        "the release is what hides the other views"
     );
     assert!(
         src.contains("fn reveal_pending_tab(&mut self, id: u64)"),
@@ -266,5 +342,66 @@ fn pin_retire_and_reveal_wiring_exists() {
     assert!(
         src.contains("tab.reveal_pending = true;"),
         "retry_tab_view marks a rebuilt view fresh"
+    );
+}
+
+/// Source pin (revamp 01/02): the process-failure,
+/// shared-environment, memory-level, parent-move and
+/// reveal-watchdog wiring exists in the shell and routes
+/// through the pure core decisions.
+#[test]
+fn pin_revamp_recovery_and_watchdog_wiring_exists() {
+    let src = app_src();
+    // G1/R1: handlers registered, recovery decided by core.
+    assert!(
+        src.contains("fn attach_process_failed("),
+        "ProcessFailed attach exists"
+    );
+    assert!(
+        src.contains("fn attach_browser_process_exited("),
+        "BrowserProcessExited attach exists"
+    );
+    assert!(
+        src.contains("procfail::recovery(kind, is_chrome, attempts)"),
+        "recovery is core's pure decision"
+    );
+    // G2/R2: content builders share the chrome's environment.
+    assert!(
+        src.contains("builder.with_environment(env.clone())"),
+        "content views are built on the shared environment"
+    );
+    assert!(
+        src.contains("fn adopt_chrome_environment(&mut self)"),
+        "the environment adoption point exists"
+    );
+    // G7/R6: Low on hide, Normal on show — through the one
+    // helper, at the plan's own choke points.
+    assert!(
+        src.contains("fn set_view_memory_level(view: &WebView, low: bool)"),
+        "the memory-level helper exists"
+    );
+    // G5/R5: the Moved arm forwards to every controller.
+    assert!(
+        src.contains("WindowEvent::Moved(_)"),
+        "the tao Moved arm exists"
+    );
+    assert!(
+        src.contains("controller.NotifyParentWindowPositionChanged()"),
+        "the controller notification is called"
+    );
+    // 02 G4/R4: the watchdog is armed from activation and
+    // decided by core's pure predicate.
+    assert!(
+        src.contains("fn arm_reveal_watchdog(&mut self, tab: u64)"),
+        "the reveal watchdog arm exists"
+    );
+    assert!(
+        src.contains("visibility::reveal_watchdog_fires("),
+        "the watchdog verdict is core's pure decision"
+    );
+    // 02 G3/R2: the AppUserModelID is set at startup.
+    assert!(
+        src.contains("SetCurrentProcessExplicitAppUserModelID"),
+        "the explicit AppUserModelID is set"
     );
 }
