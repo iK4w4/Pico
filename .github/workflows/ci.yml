@@ -10,9 +10,37 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt, clippy
+      - name: Format check
+        run: cargo fmt --check
+      - name: Clippy (GUI-free library)
+        run: cargo clippy --locked --no-default-features
       - name: Core tests (GUI-free library)
         run: cargo test --locked --no-default-features
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Install jsdom (for the DOM suite)
+        run: |
+          mkdir -p /tmp/picodom
+          cd /tmp/picodom
+          npm install jsdom
+      - name: DOM suite (shipped pages in jsdom)
+        run: |
+          cargo run --locked --no-default-features --example dump_pages -- target/battery-pages
+          JSDOM_DIR=/tmp/picodom node scripts/dom_test.mjs target/battery-pages
       - name: Install cargo-audit
         uses: taiki-e/install-action@cargo-audit
       - name: Rust audit
         run: cargo audit
+
+  windows-check:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          targets: x86_64-pc-windows-msvc
+      - name: Check the GUI layer (default features, Windows target)
+        run: cargo check --locked --target x86_64-pc-windows-msvc
