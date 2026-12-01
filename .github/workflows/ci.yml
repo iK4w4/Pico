@@ -18,7 +18,7 @@ jobs:
         run: cargo clippy --locked --no-default-features
       - name: Core tests (GUI-free library)
         run: cargo test --locked --no-default-features
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 20
       - name: Install jsdom (for the DOM suite)
