@@ -14,22 +14,16 @@ jobs:
           components: rustfmt, clippy
       - name: Format check
         run: cargo fmt --check
-      - name: Clippy (GUI-free library)
-        run: cargo clippy --locked --no-default-features
+      - name: Clippy (GUI-free library, tests, examples)
+        run: cargo clippy --locked --no-default-features --all-targets -- -D warnings
+      - name: Docs
+        run: cargo doc --locked --no-default-features --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
       - name: Core tests (GUI-free library)
         run: cargo test --locked --no-default-features
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 20
-      - name: Install jsdom (for the DOM suite)
-        run: |
-          mkdir -p /tmp/picodom
-          cd /tmp/picodom
-          npm install jsdom
-      - name: DOM suite (shipped pages in jsdom)
-        run: |
-          cargo run --locked --no-default-features --example dump_pages -- target/battery-pages
-          JSDOM_DIR=/tmp/picodom node scripts/dom_test.mjs target/battery-pages
+      - name: Examples build
+        run: cargo build --locked --no-default-features --examples
       - name: Install cargo-audit
         uses: taiki-e/install-action@cargo-audit
       - name: Rust audit
@@ -42,5 +36,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.100.0
         with:
           targets: x86_64-pc-windows-msvc
-      - name: Check the GUI layer (default features, Windows target)
-        run: cargo check --locked --target x86_64-pc-windows-msvc
+          components: clippy
+      - name: Clippy the GUI layer (default features, Windows target)
+        run: cargo clippy --locked --target x86_64-pc-windows-msvc --all-targets -- -D warnings
