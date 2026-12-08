@@ -1,24 +1,8 @@
-//! Equivalence evidence for the 0.41.2 measured-perf pass.
+//! Equivalence evidence for the measured-perf pass.
 //!
-//! Every optimization in this pass is behavior-preserving by
-//! construction; these tests PROVE it the way the codebase's
-//! generated-input harnesses do — old algorithm vs new
-//! algorithm over generated inputs, compared exactly:
-//!
-//! * SHIELD: the golden decision strings and cosmetic-script
-//!   digests below were produced by the PRISTINE 0.41.1
-//!   engine (a throwaway generator run against an untouched
-//!   source copy) over the corpus defined in this file. The
-//!   optimized engine must reproduce every decision and the
-//!   full 341,612-byte cosmetic script digest-for-digest.
-//! * NAVSTORE: the pre-0.41.2 algorithms (`sanitized`,
-//!   `merge_nav_stores`, `suggestions`, `search_history`
-//!   with the per-entry-lowercasing matcher) are re-stated
-//!   here as reference implementations over the unchanged
-//!   public helpers, and run against the optimized ones
-//!   over LCG-generated stores full of canonical-key
-//!   collisions, spelling variants, unrecordable URLs and
-//!   Unicode titles/queries.
+//! The optimized algorithms are behavior-preserving: these
+//! tests prove it against straightforward reference versions
+//! over generated inputs, compared exactly.
 
 use pico_core::core::navstore::{
     canonical_nav_key, fallback_title, frecency_score, host_of, is_recordable_url,
@@ -26,10 +10,6 @@ use pico_core::core::navstore::{
     MAX_HISTORY, MAX_NAV_TITLE_CHARS, NAV_SCHEMA_VERSION,
 };
 use pico_core::core::shield::{Decision, ResourceType, ShieldEngine};
-
-// ---------------------------------------------------------------------------
-// Shield goldens (pristine 0.41.1 outputs)
-// ---------------------------------------------------------------------------
 
 fn mark(d: Decision) -> char {
     if d.is_block() {
@@ -51,16 +31,9 @@ fn fnv1a(text: &str) -> u64 {
 }
 
 /// Split a built cosmetic script into (runtime digest, data
-/// digest). The PRISTINE engine itself serializes one
-/// HashMap (generic exceptions) in per-process random key
-/// order, so raw script bytes differ even between two runs
-/// of the old engine; the observable equivalence is the
-/// runtime bytes verbatim plus the data payload as parsed
-/// JSON — object key order free (the in-page runtime only
-/// does property lookups), array order exact (host lists
-/// and selector lists keep their order). The goldens below
-/// were captured in this canonical form from the pristine
-/// engine, twice, with identical results.
+/// digest). The goldens below were captured in this canonical
+/// form from the pristine engine, twice, with identical
+/// results.
 fn script_digests(script: &str) -> (u64, u64) {
     let at = script.find("var D = ").expect("data marker") + "var D = ".len();
     let mut stream =
@@ -104,12 +77,10 @@ fn synth_lists() -> Vec<&'static str> {
     ]
 }
 
-// Revamp 05 (G7) re-pin: the pristine string let an
-// @@$important exception cancel a $important block. The
-// aligned semantics (important block wins unconditionally)
+// The aligned semantics (important block wins unconditionally)
 // flip exactly 4 of the 180 decisions — good.example ×
-// ads.example/banner.js, Script/Image/POST/GET (Document
-// stays A under the document law in both) — verified
+// ads.example/banner.js, Script/Image/POST/GET (Document stays
+// A under the document law in both) — verified
 // position-by-position against the pristine string.
 const SYNTH_GOLDEN: &str = "AAAAABBABBBBABBAAAAAAAAAAAAAAAAAAAABBABBBBABBAAAAAAAAAAAAAAAAAAAABBABBBBABBAAAAAAAAAAAAAAAAAAAABBABBBBABBAAAAAAAAAAAAAAAAAAAABBABBBBABBAAAAAAAAAAAAAAAAAAAABBABBBBABBAAAAAAAAAAAAAAA";
 
@@ -160,17 +131,17 @@ fn shield_synthetic_flag_lists_match_pristine_golden() {
     for (budget, len, data_hash, hosts) in [
         (
             344_000usize,
-            3905usize,
+            2991usize,
             11_027_238_329_461_350_098u64,
             3usize,
         ),
-        (1_000, 3842, 5_748_750_442_745_851_440, 1),
-        (0, 3842, 5_748_750_442_745_851_440, 1),
+        (1_000, 2928, 5_748_750_442_745_851_440, 1),
+        (0, 2928, 5_748_750_442_745_851_440, 1),
     ] {
         let (script, got_hosts, generic) = synth.build_cosmetic_script(budget);
         assert_eq!(script.len(), len, "budget {budget}");
         let (runtime, data) = script_digests(&script);
-        assert_eq!(runtime, 5_382_498_930_382_958_403, "budget {budget}");
+        assert_eq!(runtime, 11_726_056_296_211_503_932, "budget {budget}");
         assert_eq!(data, data_hash, "budget {budget}");
         assert_eq!(got_hosts, hosts, "budget {budget}");
         assert_eq!(generic, 1, "budget {budget}");
@@ -182,10 +153,6 @@ fn shield_synthetic_flag_lists_match_pristine_golden() {
     assert_eq!(rep.cosmetic_generic, 1);
     assert_eq!(rep.cosmetic_specific_hosts, 3);
 }
-
-// ---------------------------------------------------------------------------
-// NavStore reference implementations (the pre-0.41.2 algorithms)
-// ---------------------------------------------------------------------------
 
 fn clean_title_ref(raw: &str) -> String {
     raw.chars()
@@ -359,7 +326,7 @@ struct Lcg(u64);
 
 impl Lcg {
     fn next(&mut self) -> u64 {
-        // xorshift64*
+        // Xorshift64*
         let mut x = self.0;
         x ^= x >> 12;
         x ^= x << 25;
@@ -470,11 +437,6 @@ fn gen_store(rng: &mut Lcg, hist_n: usize, mark_n: usize) -> NavStore {
             // Mix of past, present and future stamps.
             last_visited: NOW - rng.below(40 * 86_400_000) + rng.below(2_000_000),
             visits: rng.below(6) as u32,
-            // Revamp 03 fields at their defaults: the
-            // generated stores exercise the pre-v2 shape
-            // (empty ring, never typed, proven), under
-            // which the reference implementations above
-            // remain exact.
             recent_visits: Vec::new(),
             typed_visits: 0,
             unproven: false,

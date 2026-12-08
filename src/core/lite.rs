@@ -1,11 +1,11 @@
-//! Lite Mode (v25): block the heavy resource classes — images,
+//! Lite Mode: block the heavy resource classes — images,
 //! fonts, media — on public pages to save data on slow links.
 //!
 //! Design laws (test-pinned):
 //! 1. Lite is a *class* filter, not a site filter: it applies the
 //!    same rule to every public page and never special-cases a
 //!    host. Predictability is the feature.
-//!    The v28 uniform "video never plays" law is REPLACED —
+//!    The uniform "video never plays" law is REPLACED —
 //!    the user chose to watch plays (see `filterpipe` and the
 //!    play-gate runtime for the chosen-video model); hover
 //!    previews and every other unsolicited playback stay dead,
@@ -39,8 +39,7 @@ pub fn is_lite_class(rtype: ResourceType) -> bool {
     )
 }
 
-/// Is this URL shaped like a media stream? (v28 stream
-/// backstop.)
+/// Is this URL shaped like a media stream?
 ///
 /// MSE players (YouTube first among them) fetch their segments
 /// through fetch/XHR, so the request's resource class is `Xhr`,
@@ -48,28 +47,15 @@ pub fn is_lite_class(rtype: ResourceType) -> bool {
 /// bytes on the modern web. This matcher is the backstop's
 /// whole vocabulary, and it is deliberately narrow:
 ///
-/// - the URL path (everything before `?`/`#`, lowercased,
-///   percent-decoded per segment, with `;` terminating a
-///   segment's name — A2-F12) contains
-///   `/videoplayback` (the segmented-stream endpoint
-///   shape), or
-/// - the path ends in a streaming/media container extension:
-///   `.mpd`, `.m3u8`, `.mp4`, `.webm`, `.m4a`, `.m4v`, `.ts`.
-///
-/// API JSON must never match: the innertube player/bootstrap
-/// endpoints (`/youtubei/v1/player`, `/youtubei/v1/browse`, …)
-/// end in plain path segments and carry no media extension —
-/// the Shield's prune layer owns them, and blocking them
-/// would break the pages Lite is trying to lighten. The
-/// corpus test in this module pins both directions, including
-/// near-misses (`/videoplayback-guide`, `file.mp4.json`,
-/// `.ts` in a query string only).
-/// Percent-decode one path segment for the stream matcher
-/// a `%XX` with two hex digits becomes
-/// its byte when that byte is ASCII; anything else (a stray
-/// `%`, non-hex digits, a non-ASCII byte) is left exactly as
-/// written, so only spellings that decode to the matcher's
-/// own ASCII vocabulary can change a verdict.
+/// The corpus test in this module pins both directions,
+/// including near-misses (`/videoplayback-guide`,
+/// `file.mp4.json`, `.ts` in a query string only).
+/// Percent-decode one path segment for the stream matcher a
+/// `%XX` with two hex digits becomes its byte when that byte is
+/// ASCII; anything else (a stray `%`, non-hex digits, a
+/// non-ASCII byte) is left exactly as written, so only
+/// spellings that decode to the matcher's own ASCII vocabulary
+/// can change a verdict.
 fn percent_decode_segment(seg: &str) -> String {
     let b = seg.as_bytes();
     let mut out = String::with_capacity(seg.len());
@@ -96,7 +82,7 @@ fn percent_decode_segment(seg: &str) -> String {
         // Not a decodable escape: copy one CHAR (the segment
         // is valid UTF-8; slicing by a byte index that is not
         // a boundary would panic, and this matcher never may).
-        let ch_len = seg[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        let ch_len = seg[i..].chars().next().map_or(1, char::len_utf8);
         out.push_str(&seg[i..i + ch_len]);
         i += ch_len;
     }
@@ -106,7 +92,7 @@ fn percent_decode_segment(seg: &str) -> String {
 pub fn is_media_stream_url(url: &str) -> bool {
     let lower = url.to_ascii_lowercase();
     let raw_path = lower.split(['?', '#']).next().unwrap_or(lower.as_str());
-    // the checks below run on the DECODED
+    // The checks below run on the DECODED
     // path, segment by segment. `;` is a path-segment
     // terminator (matrix parameters: `/videoplayback;session=…`
     // is the videoplayback endpoint carrying a parameter), and
@@ -146,18 +132,12 @@ pub fn is_media_stream_url(url: &str) -> bool {
         .any(|ext| path.ends_with(ext))
 }
 
-/// Path segments that make a page "watch-shaped"
-/// a page whose job is to present ONE main video. The corpus
-/// is deliberately small and exact-segment (never substring):
-/// `watch`, `video`, `view`, `play`, `episode`, `clip`. The
-/// Lite document gate spells the same corpus in JS; both sides
-/// are pinned by tests. Watch-shaped matters twice: a fresh
-/// load of a watch-shaped page may designate its first large
-/// video as chosen without a gesture (the paste-a-watch-link
-/// case), and the network backstop never blocks stream shapes
-/// on a watch-shaped page (the main video streams through
-/// exactly those shapes — blocking them was the v28
-/// regression).
+/// Path segments that make a page "watch-shaped" a page whose
+/// job is to present ONE main video. The corpus is deliberately
+/// small and exact-segment (never substring): `watch`, `video`,
+/// `view`, `play`, `episode`, `clip`. The Lite document gate
+/// spells the same corpus in JS; both sides are pinned by
+/// tests.
 pub const WATCH_PATH_SEGMENTS: &[&str] = &["watch", "video", "view", "play", "episode", "clip"];
 
 /// Is this URL's PATH watch-shaped? Only the path is read —
@@ -165,16 +145,9 @@ pub const WATCH_PATH_SEGMENTS: &[&str] = &["watch", "video", "view", "play", "ep
 /// segments match (`/watchtower` and `/?next=/watch` are not
 /// watch pages; `/WATCH` and `/shows/episode/3` are).
 pub fn is_watch_shaped_url(url: &str) -> bool {
-    let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
-    // the query/fragment are stripped
-    // BEFORE the path is located. Through 0.30 the first `/`
-    // was found in the unstripped remainder, so a host-only
-    // URL whose QUERY held the first slash
-    // (`https://site.example?next=/watch`) read that slash as
-    // the path start and called the query watch-shaped —
-    // diverging from the document gate, which reads
-    // `location.pathname` and structurally cannot see a query
-    // at all. The network side then exempted a page the gate
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    // The query/fragment are stripped BEFORE the path is
+    // located. The network side then exempted a page the gate
     // had never designated. Neither `?` nor `#` can occur
     // inside an authority, so stripping here cannot eat path.
     let rest = rest.split(['?', '#']).next().unwrap_or(rest);
@@ -203,7 +176,7 @@ pub fn watch_identity(url: &str) -> Option<String> {
     if !is_watch_shaped_url(url) {
         return None;
     }
-    let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
     let nofrag = rest.split('#').next().unwrap_or(rest);
     let (host_path, query) = match nofrag.split_once('?') {
         Some((h, q)) => (h, q),
@@ -226,34 +199,7 @@ pub fn watch_identity(url: &str) -> Option<String> {
 /// May a tab's chosen-video designation survive a
 /// same-document URL change from `old` to `new`?
 ///
-/// The host flag mirrors the document gate's designation,
-/// and the gate resets that designation on EVERY route
-/// change — through 0.30 the host cleared its flag only on
-/// full navigation / toggle / tab close, so after an SPA
-/// route change away from a watch page, preview media and
-/// streams stayed network-allowed for the tab indefinitely
-/// (playback still gate-refused; the data-saving silently
-/// off). The survival matrix, pinned by tests:
-///
-/// - same URL → survives (not a change at all);
-/// - watch → watch, same video identity → survives: this
-///   is the designation bridge — the SourceChanged churn
-///   around one watch context (host-form flips, `t`/`list`
-///   parameter updates) must not starve the chosen video
-///   between its designation and its segment fetches;
-/// - watch → watch, different video → clears: the
-///   designation belonged to the previous video; the new
-///   one earns its own through the gate (and its segments
-///   are shape-exempt meanwhile, so clearing cannot starve
-///   it either);
-/// - watch → non-watch → clears (the C4 leak itself);
-/// - non-watch → watch → survives ("unaffected": nothing
-///   about entering watch territory can strand a flag —
-///   shape exempts the page's media regardless, and the
-///   flag is re-judged at the next change);
-/// - non-watch → different non-watch → clears: the
-///   designation belonged to the old page context, exactly
-///   as the gate judges it.
+/// The survival matrix, pinned by tests:
 ///
 /// The app consults this only for same-document changes;
 /// a full navigation retires the flag unconditionally (a
@@ -270,21 +216,17 @@ pub fn chosen_survives_url_change(old: &str, new: &str) -> bool {
     }
 }
 
-/// this module used to carry
-/// its own boolean `decide` and `is_local_url` as a "spec
-/// seam" beside the production pipeline. Neither had a caller
-/// — production decides in `filterpipe::decide` — and the
-/// module doc claimed a test pinned the two to the same
-/// outcomes; no such test existed, and the pair had already
-/// drifted on method handling. Both are deleted: the pipeline
-/// IS the spec, and its matrix tests pin Lite's behavior
-/// (class rule, stream backstop, local-sacred, toggle states)
-/// where it actually runs. What remains here is the layer's
-/// vocabulary (`is_lite_class`, `is_media_stream_url`) and its
-/// runtime counters.
-/// Cap on individually-logged Lite block lines per session
-/// (mirrors the Shield's sampling discipline: classify, don't
-/// mirror).
+/// Neither had a caller — production decides in
+/// `filterpipe::decide` — and the module doc claimed a test
+/// pinned the two to the same outcomes; no such test existed,
+/// and the pair had already drifted on method handling. Both
+/// are deleted: the pipeline IS the spec, and its matrix tests
+/// pin Lite's behavior (class rule, stream backstop,
+/// local-sacred, toggle states) where it actually runs. What
+/// remains here is the layer's vocabulary (`is_lite_class`,
+/// `is_media_stream_url`) and its runtime counters. Cap on
+/// individually-logged Lite block lines per session (mirrors
+/// the Shield's sampling discipline: classify, don't mirror).
 pub const LITE_LOG_SAMPLE: usize = 20;
 
 /// Lite runtime shared between the app and every content
@@ -297,8 +239,8 @@ pub struct LiteRuntime {
     /// set only by the validated `lite_chosen`
     /// content report, read by the request handler as a
     /// `filterpipe` fact, and cleared on full navigation,
-    /// Lite toggle and tab close — and, since
-    /// (A2-C4), on same-document URL changes the designation
+    /// Lite toggle and tab close — and
+    /// on same-document URL changes the designation
     /// does not survive (see
     /// [`chosen_survives_url_change`]). Runtime state only —
     /// never persisted: a designation belongs to one document
@@ -309,7 +251,7 @@ pub struct LiteRuntime {
 
 impl LiteRuntime {
     pub fn new(on: bool) -> Self {
-        LiteRuntime {
+        Self {
             on: AtomicBool::new(on),
             session_blocked: AtomicU64::new(0),
             log_sample_left: Mutex::new(LITE_LOG_SAMPLE),
@@ -327,16 +269,13 @@ impl LiteRuntime {
     pub fn mark_chosen(&self, tab: u64) -> bool {
         self.chosen_tabs
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(tab)
     }
 
     /// Has this tab designated a chosen video?
     pub fn is_chosen(&self, tab: u64) -> bool {
-        self.chosen_tabs
-            .lock()
-            .map(|set| set.contains(&tab))
-            .unwrap_or(false)
+        self.chosen_tabs.lock().is_ok_and(|set| set.contains(&tab))
     }
 
     /// Forget one tab's designation (route/document change,
@@ -362,7 +301,7 @@ impl LiteRuntime {
         let mut left = self
             .chosen_log_left
             .lock()
-            .unwrap_or_else(|p| p.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if *left > 0 {
             *left -= 1;
             true
@@ -378,7 +317,7 @@ impl LiteRuntime {
             let mut left = self
                 .log_sample_left
                 .lock()
-                .unwrap_or_else(|p| p.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if *left > 0 {
                 *left -= 1;
                 true
@@ -421,10 +360,9 @@ mod tests {
 
     #[test]
     fn stream_url_corpus_semicolon_and_percent_forms() {
-        // matrix parameters and
-        // percent-escapes must not hide a stream shape from
-        // the matcher — CDNs spell real segment URLs all
-        // three ways.
+        // Matrix parameters and percent-escapes must not
+        // hide a stream shape from the matcher — CDNs spell
+        // real segment URLs all three ways.
         for url in [
             // `;param` form: `;` terminates the segment name.
             "https://cdn.example/videoplayback;session=abc123",
@@ -503,10 +441,6 @@ mod tests {
         ] {
             assert!(!is_watch_shaped_url(url), "{url} must NOT be watch-shaped");
         }
-        // host-only URLs whose query or
-        // fragment holds the first slash — through 0.30 these
-        // read watch-shaped in Rust while the document gate
-        // (location.pathname) never saw a path at all.
         for url in [
             "https://site.example?next=/watch",
             "https://site.example?next=/video/123",

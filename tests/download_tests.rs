@@ -1,11 +1,11 @@
-//! 0.32 download manager: the pure core engine
-//! (`core::download`) — segment planning, work-stealing,
-//! filename/cookie safety, the resume decision, persisted
-//! task state, and the speed/ETA helpers.
+//! The pure core engine (`core::download`) — segment
+//! planning, work-stealing, filename/cookie safety, the
+//! resume decision, persisted task state, and the
+//! speed/ETA helpers.
 //!
 //! Everything here is pure or temp-dir I/O: no network, no
 //! window. The transport and manager layers are exercised
-//! elsewhere; this suite pins the CONTRACT in the 0.32 brief.
+//! elsewhere; this suite pins the CONTRACT in the brief.
 
 use pico_core::core::download::{
     classify_failure, cookie_capture_allowed, cookie_expiry_unix_ms, cookie_header,
@@ -54,7 +54,7 @@ fn task(total: Option<u64>, segments: Vec<Segment>) -> TaskState {
 }
 
 fn tmp(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("pico-v32-dl-test-{}-{tag}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("pico-dl-test-{}-{tag}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("temp dir");
     dir
@@ -71,7 +71,7 @@ fn plan_zero_total_is_one_empty_segment() {
 
 #[test]
 fn plan_smaller_than_connections_gives_one_byte_segments() {
-    // n = min(connections, total): no empty segments.
+    // N = min(connections, total): no empty segments.
     assert_eq!(
         plan_segments(3, 8),
         vec![seg(0, 1, 0), seg(1, 2, 0), seg(2, 3, 0)]
@@ -112,10 +112,6 @@ fn plan_connections_are_clamped() {
     assert_eq!(plan_segments(100, 1), vec![seg(0, 100, 0)]);
 }
 
-// ---------------------------------------------------------------------------
-// Planner: claim / steal / release / progress
-// ---------------------------------------------------------------------------
-
 #[test]
 fn claim_hands_out_fresh_segments_lowest_index_first() {
     let mut p = Planner::new(plan_segments(300, 3));
@@ -131,7 +127,7 @@ fn claim_hands_out_fresh_segments_lowest_index_first() {
 fn claim_never_steals_below_the_threshold() {
     let mut p = Planner::new(vec![seg(0, STEAL_MIN_REMAINING, 0)]);
     assert_eq!(p.claim(), Some(Claim::Fresh(0)));
-    // remaining == STEAL_MIN_REMAINING is NOT > the threshold.
+    // Remaining == STEAL_MIN_REMAINING is NOT > the threshold.
     assert_eq!(p.claim(), None);
 }
 
@@ -163,7 +159,7 @@ fn steal_split_accounts_for_progress_already_made() {
     match p.claim() {
         Some(Claim::Steal { from, start }) => {
             assert_eq!(from, 0);
-            // split = position + remaining/2 = 256K + 384K.
+            // Split = position + remaining/2 = 256K + 384K.
             let split = STEAL_MIN_REMAINING + (STEAL_MIN_REMAINING * 3) / 2;
             assert_eq!(p.segment(0), Some(seg(0, split, STEAL_MIN_REMAINING)));
             assert_eq!(p.segment(start), Some(seg(split, total, 0)));
@@ -309,7 +305,7 @@ fn sanitize_strips_path_traversal_and_separators() {
 
 #[test]
 fn sanitize_strips_bidi_and_zero_width_format_chars() {
-    // AUDIT 0.40.1: category-Cf characters (bidi controls,
+    // Category-Cf characters (bidi controls,
     // zero-width marks, BOM) survive `is_control` filtering
     // but can render a file name's extension reversed in
     // Explorer (the U+202E spoof) — they are stripped.
@@ -697,10 +693,6 @@ fn content_range_rejects_garbage_and_unknown_totals() {
     assert_eq!(parse_content_range(""), None);
 }
 
-// ---------------------------------------------------------------------------
-// TaskState: JSON round-trip + sanitized()
-// ---------------------------------------------------------------------------
-
 #[test]
 fn task_state_json_round_trips() {
     let mut t = task(Some(1_000), plan_segments(1_000, 4));
@@ -722,13 +714,10 @@ fn sanitized_rebuilds_a_corrupt_segment_map_from_the_total() {
     let mut t = task(Some(1_000), vec![seg(0, 600, 100), seg(500, 1_000, 100)]);
     t.connections = 2;
     let clean = t.sanitized().expect("recoverable");
-    // Revamp 04, R4: the rebuild is a production plan, so
-    // it goes through the minimum-segment-size cap — a
-    // 1_000-byte file rebuilds as ONE segment, not two.
     assert_eq!(clean.segments, plan_segments_capped(1_000, 2));
     assert_eq!(clean.downloaded(), 0);
 
-    // done past the segment end: same rebuild.
+    // Done past the segment end: same rebuild.
     let t = task(Some(100), vec![seg(0, 100, 500)]);
     let clean = t.sanitized().expect("recoverable");
     assert_eq!(clean.downloaded(), 0);
@@ -762,15 +751,10 @@ fn sanitized_keeps_an_honest_segment_map_and_clamps_fields() {
 
 #[test]
 fn sanitized_repairs_a_complete_records_missing_total() {
-    // AUDIT 0.34.2 (G3): live completion forces a done
-    // task's total to the file size, but a legacy record
-    // can persist `total: null` under Complete — the
-    // snapshot then carried percent: null for a finished
-    // file and the renderers drew an unfinished bar.
-    // Sanitization repairs the total from the segment
-    // map's progress sum (the unknown-total map is the
-    // single open-ended segment, whose `done` IS the
-    // finished size here).
+    // Sanitization repairs the total from the segment map's
+    // progress sum (the unknown-total map is the single
+    // open-ended segment, whose `done` IS the finished size
+    // here).
     let mut t = task(None, vec![seg(0, 0, 12_345)]);
     t.status = TaskStatus::Complete;
     let clean = t.sanitized().expect("recoverable");
@@ -786,7 +770,7 @@ fn sanitized_repairs_a_complete_records_missing_total() {
 
 #[test]
 fn sanitized_zeroes_an_out_of_range_added_ms() {
-    // AUDIT 0.34.2 (G5): `added_ms` feeds a JS Date on
+    // `added_ms` feeds a JS Date on
     // the downloads page; a crafted stamp outside the JS
     // Date range rendered as the literal text
     // "Invalid Date". Past the year-9999 stamp the value
@@ -881,11 +865,6 @@ fn save_load_round_trip_through_a_temp_dir() {
 
 #[test]
 fn load_tasks_restores_every_stored_status() {
-    // 0.35 (WS3): the full restore table through
-    // save_task → load_tasks. Downloading→Paused and
-    // Queued→Paused are pinned by the round-trip and
-    // dedupe tests above; this completes the table for
-    // the three statuses that restore as themselves.
     let dir = tmp("restore-table");
     let cases = [
         (31, TaskStatus::Paused, TaskStatus::Paused),
@@ -1006,11 +985,9 @@ fn eta_percent_and_text_helpers() {
 
 #[test]
 fn resolve_downloads_dir_prefers_the_exe_folder_when_writable() {
-    // RENAMED IN MEANING by 0.41.0 (name kept for history):
-    // the exe folder is NEVER a downloads destination
-    // anymore. A custom (user-changed) dir wins, then the
-    // standard Windows Downloads folder, then a Downloads
-    // folder inside Pico's AppData home as the last resort.
+    // A custom (user-changed) dir wins, then the standard
+    // Windows Downloads folder, then a Downloads folder inside
+    // Pico's AppData home as the last resort.
     let home = Path::new("C:/Users/x/AppData/Local/Pico");
     let user = Path::new("C:/Users/x/Downloads");
     let custom = Path::new("E:/My Downloads");
@@ -1030,10 +1007,6 @@ fn resolve_downloads_dir_prefers_the_exe_folder_when_writable() {
         "no user folder known: the AppData home is the last resort — never beside the exe"
     );
 }
-
-// ---------------------------------------------------------------------------
-// resolve_task_file — the F-A1 legacy fallback (0.41.0 WS-D)
-// ---------------------------------------------------------------------------
 
 #[test]
 fn resolve_task_file_prefers_current_when_the_file_is_in_both() {
@@ -1062,15 +1035,9 @@ fn resolve_task_file_falls_back_to_legacy_when_only_there() {
 fn resolve_task_file_without_legacy_is_current_only() {
     let current = Path::new("C:/Users/x/Downloads");
     let legacy = Path::new("D:/Pico/Downloads");
-    // The file exists ONLY at the legacy-shaped path, but
-    // no legacy folder is set (fresh install): the answer
-    // stays the current folder — the fallback is opt-in
-    // via the persisted field, never a guess.
     let legacy_path = legacy.join("tool.zip");
     let resolved = resolve_task_file_with_exists(current, None, "tool.zip", |p| p == legacy_path);
     assert_eq!(resolved, current.join("tool.zip"));
-    // A legacy folder EQUAL to the current one is no
-    // fallback either.
     let resolved =
         resolve_task_file_with_exists(current, Some(current), "tool.zip", |p| p == legacy_path);
     assert_eq!(resolved, current.join("tool.zip"));
@@ -1080,20 +1047,12 @@ fn resolve_task_file_without_legacy_is_current_only() {
 fn resolve_task_file_with_legacy_gone_or_file_nowhere_is_current() {
     let current = Path::new("C:/Users/x/Downloads");
     let legacy = Path::new("D:/Pico/Downloads");
-    // Legacy folder deleted after being recorded: nothing
-    // exists anywhere, so resolution degrades to the
-    // current folder (the create/report default).
     let resolved = resolve_task_file_with_exists(current, Some(legacy), "tool.zip", |_| false);
     assert_eq!(resolved, current.join("tool.zip"));
 }
 
 #[test]
 fn resolve_task_part_file_applies_the_same_rule_on_disk() {
-    // The `.part` twin against the real filesystem: a
-    // part that exists only in the legacy folder resolves
-    // there; once it also exists in the current folder,
-    // current wins; with the legacy folder removed, the
-    // answer is the current folder again.
     let root = std::env::temp_dir().join(format!("pico-fa1-resolve-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     let current = root.join("current");
@@ -1126,13 +1085,9 @@ fn resolve_task_part_file_applies_the_same_rule_on_disk() {
     let _ = fs::remove_dir_all(&root);
 }
 
-// ---------------------------------------------------------------------------
-// 0.32.1 audit regressions
-// ---------------------------------------------------------------------------
-
 #[test]
 fn open_ended_planner_claims_the_marker_exactly_once() {
-    // AUDIT 0.32.1 (P4-A1): an unknown-total task's marker
+    // An unknown-total task's marker
     // segment {0,0,0} has remaining() == 0, so a planner that
     // only hands out unfinished segments NEVER claims it and
     // the "download" completes instantly as a 0-byte file.
@@ -1152,10 +1107,6 @@ fn open_ended_planner_claims_the_marker_exactly_once() {
 
 #[test]
 fn steal_inserts_in_sorted_order_and_the_map_stays_honest() {
-    // AUDIT 0.32.1 (P4-A2): stealing used to PUSH the split
-    // segment at the end of the vector, leaving the persisted
-    // map unsorted — load_tasks then declared it dishonest
-    // and discarded ALL progress on the next launch.
     let s = STEAL_MIN_REMAINING;
     let total = 4 * s + 200;
     let mut p = Planner::new(vec![
@@ -1192,10 +1143,6 @@ fn steal_inserts_in_sorted_order_and_the_map_stays_honest() {
 
 #[test]
 fn replan_produces_a_sorted_honest_map() {
-    // AUDIT 0.32.1 (P4-A2): replan_pending used to append the
-    // fresh segments after ALL kept ones, so a kept partial
-    // segment sitting between two pending ranges left the
-    // persisted map unsorted (and dishonest on reload).
     let mut p = Planner::new(vec![
         seg(0, 100, 100),  // finished
         seg(100, 500, 0),  // pending
@@ -1220,9 +1167,6 @@ fn replan_produces_a_sorted_honest_map() {
 
 #[test]
 fn replan_budget_counts_only_segments_that_need_a_connection() {
-    // AUDIT 0.32.1 (P4-A7): the replan budget used to charge
-    // FINISHED segments against the connection count, so the
-    // pending range was split into fewer pieces than asked.
     let mut p = Planner::new(vec![
         seg(0, 100, 100),
         seg(100, 200, 100),
@@ -1240,7 +1184,7 @@ fn replan_budget_counts_only_segments_that_need_a_connection() {
 
 #[test]
 fn progress_by_start_key_survives_a_steal_insert() {
-    // AUDIT 0.32.1 (P1-10/P4-A8): workers address segments by
+    // Workers address segments by
     // their START, which no split, steal or replan can move —
     // an index into a rebuilt vector could silently name a
     // different byte range mid-flight.
@@ -1262,7 +1206,7 @@ fn progress_by_start_key_survives_a_steal_insert() {
 
 #[test]
 fn sanitize_reserved_stem_ignores_trailing_space_and_dots() {
-    // AUDIT 0.32.1 (P1-17): Windows resolves "CON .txt" to the
+    // Windows resolves "CON .txt" to the
     // CON device — the stem check must trim the same trailing
     // spaces/dots Win32 trims before comparing.
     assert_eq!(sanitize_file_name("CON .txt"), "_CON .txt");
@@ -1278,7 +1222,7 @@ fn sanitize_reserved_stem_ignores_trailing_space_and_dots() {
 
 #[test]
 fn sanitize_cap_counts_utf16_units_not_just_chars() {
-    // AUDIT 0.32.1 (P1-17): the cap counted chars(); 200
+    // The cap counted chars(); 200
     // astral chars are 400 UTF-16 code units — over NTFS's
     // 255-unit component limit, so the create failed.
     let astral = "𝄞".repeat(200);
@@ -1298,9 +1242,6 @@ fn sanitize_cap_counts_utf16_units_not_just_chars() {
 
 #[test]
 fn dedupe_suffix_stays_within_the_cap() {
-    // AUDIT 0.32.1 (P1-17): the " (n)" suffix used to be
-    // appended past the sanitizer's cap, producing names the
-    // filesystem refuses.
     let name = format!("{}.txt", "a".repeat(196)); // exactly 200 chars
     assert_eq!(name.chars().count(), 200);
     let out = dedupe_file_name(&name, |n| n == name);
@@ -1310,20 +1251,12 @@ fn dedupe_suffix_stays_within_the_cap() {
 
 #[test]
 fn dedupe_finds_a_free_name_past_1000() {
-    // AUDIT 0.32.1 (P1-23): the old cap returned "a (999).txt"
-    // EVEN THOUGH IT EXISTED when 1..=999 were all taken —
-    // and the finalize rename on Windows replaces, so the
-    // "never overwrites" promise broke exactly there.
     let out = dedupe_file_name("a.txt", |n| !n.ends_with("(1001).txt"));
     assert_eq!(out, "a (1001).txt");
 }
 
 #[test]
 fn cookie_header_respects_the_cookie_path() {
-    // AUDIT 0.32.1 (P2-3): the Path scope used to be ignored
-    // when the header was recomputed per redirect hop, so a
-    // path-scoped session cookie leaked to sibling paths (and
-    // subdomains) the browser itself would never send it to.
     let mut c = cookie("sid", "example.com", false, false);
     c.path = "/private".to_string();
     let cs = vec![c];
@@ -1351,7 +1284,7 @@ fn cookie_header_respects_the_cookie_path() {
 
 #[test]
 fn cookie_header_drops_expired_cookies() {
-    // AUDIT 0.32.1 (P2-4): captured cookies carried no expiry,
+    // Captured cookies carried no expiry,
     // so a cookie the browser later expired or the user
     // deleted stayed valid in the task file forever.
     let mut dead = cookie("old", "example.com", false, false);
@@ -1372,10 +1305,9 @@ fn cookie_header_drops_expired_cookies() {
 
 #[test]
 fn sanitize_cookies_drops_header_injection_shapes() {
-    // AUDIT 0.32.1 (P1-19): a ';' in a value would be emitted
-    // verbatim into the Cookie header, minting extra pairs; a
-    // ';' or '=' in a name does the same. Control stripping
-    // alone (the old rule) lets all three through.
+    // A ';' in a value would be emitted verbatim into the
+    // Cookie header, minting extra pairs; a ';' or '=' in a
+    // name does the same.
     let mut bad_value = cookie("a", "example.com", false, false);
     bad_value.value = "x; injected=1".to_string();
     let mut bad_name = cookie("a;b", "example.com", false, false);
@@ -1390,7 +1322,7 @@ fn sanitize_cookies_drops_header_injection_shapes() {
 
 #[test]
 fn cookie_capture_is_allowed_only_for_related_hosts() {
-    // AUDIT 0.32.1 (P2-1): cookie capture must be scoped to
+    // Cookie capture must be scoped to
     // the INITIATING PAGE's site, not just to the download
     // URL — otherwise any page can make Pico fire an
     // authenticated GET at an arbitrary host (blind CSRF by
@@ -1426,7 +1358,7 @@ fn cookie_capture_is_allowed_only_for_related_hosts() {
 
 #[test]
 fn strip_url_userinfo_removes_credentials_only() {
-    // AUDIT 0.32.1 (P2-4): the task URL was persisted
+    // The task URL was persisted
     // verbatim; an embedded password sat in the task JSON for
     // the task's whole life.
     assert_eq!(
@@ -1450,7 +1382,7 @@ fn strip_url_userinfo_removes_credentials_only() {
 
 #[test]
 fn cookie_expiry_converts_webview_dates() {
-    // AUDIT 0.32.1 (P2-4): ICoreWebView2Cookie::Expires is an
+    // ICoreWebView2Cookie::Expires is an
     // OLE DATE (days since 1899-12-30); session cookies read
     // as <= 0 and must become None, not a 19th-century expiry.
     assert_eq!(cookie_expiry_unix_ms(-1.0), None);
@@ -1462,7 +1394,7 @@ fn cookie_expiry_converts_webview_dates() {
 
 #[test]
 fn sanitized_drops_empty_validators_and_strips_url_userinfo() {
-    // AUDIT 0.32.1 (P1-5): an empty-string ETag in a task file
+    // An empty-string ETag in a task file
     // was never normalized, so Some("") vs a probe None fell
     // through to total-only resume instead of comparing as
     // "no validator".
@@ -1478,12 +1410,7 @@ fn sanitized_drops_empty_validators_and_strips_url_userinfo() {
 
 #[test]
 fn load_tasks_dedupes_ids_and_names_and_parks_queued_tasks() {
-    // AUDIT 0.32.1 (P1-20 / P4-A3 / P4-13): duplicate ids in
-    // hand-planted task files used to alias two rows onto one
-    // task; duplicate file names made two tasks share one
-    // .part; and a task persisted as Queued loaded as Queued
-    // with no supervisor and no way to resume it — stuck
-    // forever. Queued now parks as Paused, like Downloading.
+    // Queued now parks as Paused, like Downloading.
     let dir = tmp("dupes");
     let write = |file: &str, t: &TaskState| {
         fs::write(dir.join(file), serde_json::to_string(t).expect("serialize"))
@@ -1499,7 +1426,7 @@ fn load_tasks_dedupes_ids_and_names_and_parks_queued_tasks() {
     write("b.json", &b);
     let mut c = task(Some(10), plan_segments(10, 1));
     c.id = 22;
-    c.file_name = a.file_name.clone(); // same name as task 21
+    c.file_name = a.file_name; // same name as task 21
     write("c.json", &c);
     let loaded = load_tasks(&dir);
     assert_eq!(loaded.len(), 2, "the duplicate id is dropped: {loaded:?}");
@@ -1518,14 +1445,14 @@ fn load_tasks_dedupes_ids_and_names_and_parks_queued_tasks() {
 }
 
 // ---------------------------------------------------------------------------
-// 0.32.2: download URI triage + run generations
+// Download URI triage + run generations
 // ---------------------------------------------------------------------------
 
 #[test]
 fn triage_accepts_http_and_https_with_a_host() {
-    // AUDIT 0.32.2 (Fix 1): acceptance is exactly
-    // is_downloadable_url — an https URL with a host, and an
-    // http URL carrying userinfo and a port, both accept.
+    // Acceptance is exactly is_downloadable_url — an https
+    // URL with a host, and an http URL carrying userinfo and
+    // a port, both accept.
     assert_eq!(
         triage_download_uri("https://example.com/file.zip"),
         DownloadTriage::Accept
@@ -1538,7 +1465,7 @@ fn triage_accepts_http_and_https_with_a_host() {
 
 #[test]
 fn triage_rejects_with_plain_user_facing_reasons() {
-    // AUDIT 0.32.2 (Fix 1): every refusal names WHY, in words
+    // Every refusal names WHY, in words
     // the panel's error line can show verbatim. The scheme is
     // extracted before the "://" check, so blob: (which
     // contains "://" inside itself) lands on the scheme
@@ -1568,20 +1495,20 @@ fn triage_rejects_with_plain_user_facing_reasons() {
 
 #[test]
 fn generation_gate_only_accepts_the_current_token() {
-    // AUDIT 0.32.2 (Fix 2): token 0 is never valid, and a
+    // Token 0 is never valid, and a
     // fresh gate (current 0) accepts nothing at all.
     let mut gate = GenerationGate::new();
     assert_eq!(gate.current(), 0);
     assert!(!gate.accepts(0));
     assert!(!gate.accepts(1));
 
-    // begin mints the live token.
+    // Begin mints the live token.
     let first = gate.begin();
     assert!(first > 0, "begin never hands out the invalid 0");
     assert!(gate.accepts(first));
     assert!(!gate.accepts(0), "0 stays invalid after begins");
 
-    // invalidate retires the live token.
+    // Invalidate retires the live token.
     let after_invalidate = gate.invalidate();
     assert!(after_invalidate > first, "tokens strictly increase");
     assert!(!gate.accepts(first), "the old token is rejected");
@@ -1597,7 +1524,7 @@ fn generation_gate_only_accepts_the_current_token() {
 }
 
 // -----------------------------------------------------------------
-// The captured-navigation unwind (0.32.3): the pure
+// The captured-navigation unwind: the pure
 // decision over tab state. The defect it closes: a
 // main-frame navigation to a file URL is adopted into the
 // tab's live URL, the download is captured and cancelled
@@ -1613,16 +1540,11 @@ const FILE: &str = "https://dl2.example.com/soft/s/tool.rar?1794333393";
 const PAGE: &str = "https://example.com/download/tool/";
 const OLDER: &str = "https://example.com/";
 
-/// The no-redirect chain (0.35, WS2): a navigation that
-/// never redirected occupies exactly one URL — the file
-/// itself. Every pre-0.35 matrix case above/below is
-/// re-pointed at the chain gate with this singleton,
-/// which reproduces the old exact-match gate exactly.
 fn test_chain() -> Vec<String> {
     vec![FILE.to_string()]
 }
 
-/// Redirect hops for the 0.35 chain cases: the tab's
+/// Redirect hops for the chain cases: the tab's
 /// live URL sits on HOP0 while the download handler
 /// hands over FILE (the post-redirect final URL).
 const HOP0: &str = "https://dl2.example.com/get/tool.rar";
@@ -1988,15 +1910,9 @@ fn unwind_gates_dominate_origin() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// 0.35, WS2: the chain gate. The defect: his flow is
-// page tab → site opens a NEW tab at a pre-redirect URL
-// → 302 → CDN host → file. The tab's live URL holds the
-// PRE-redirect hop while the download handler hands
-// over the POST-redirect URI, so the pre-0.35 gate
-// (live == captured, exact string) could never pass and
-// the fate silently decided None. The capture now
-// carries the whole chain and the gate is live ∈ chain.
+// The defect: his flow is page tab → site opens a NEW tab at a pre-redirect
+// URL → 302 → CDN host → file. The capture now carries the whole chain and
+// the gate is live ∈ chain.
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -2032,9 +1948,6 @@ fn unwind_chain_gate_closes_an_adopted_tab_through_redirects() {
         ),
         UnwindAction::CloseTab
     );
-    // A user's own tab on the same chain still never
-    // closes: start page instead (origin is judged
-    // exactly as before, past the widened gate).
     assert_eq!(
         unwind_action(
             HOP0,
@@ -2156,7 +2069,7 @@ fn unwind_chain_members_are_dropped_from_committed_and_prev() {
 }
 
 // ---------------------------------------------------------------------------
-// 0.33: failure taxonomy, retry policy, hints
+// Failure taxonomy, retry policy, hints
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -2366,7 +2279,7 @@ fn failure_hint_exists_only_where_it_adds_information() {
 }
 
 // ---------------------------------------------------------------------------
-// 0.33: refresh_decision
+// refresh_decision
 // ---------------------------------------------------------------------------
 
 fn refresh_probe() -> ProbeFacts {
@@ -2457,7 +2370,7 @@ fn refresh_restarts_on_each_single_disagreement() {
 }
 
 // ---------------------------------------------------------------------------
-// 0.33: TokenBucket
+// TokenBucket
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -2498,7 +2411,7 @@ fn token_bucket_partial_wait_math_is_exact() {
 
 #[test]
 fn token_bucket_refill_saturates_instead_of_overflowing() {
-    // AUDIT 0.40.2: refill's `tokens + add` overflowed
+    // Refill's `tokens + add` overflowed
     // before the capacity clamp could run for absurd
     // rate × elapsed products (a debug-build panic at the
     // addition). Saturation IS the clamped result.
@@ -2510,8 +2423,6 @@ fn token_bucket_refill_saturates_instead_of_overflowing() {
 fn token_bucket_set_rate_refills_then_clamps() {
     let mut b = TokenBucket::new(1_000, 0);
     assert!(b.try_take(1_000, 0));
-    // One second at the OLD rate refills to the old cap
-    // (1000), then the new cap (100) clamps it down.
     b.set_rate(100, 1_000);
     assert_eq!(b.rate(), 100);
     assert_eq!(b.available(1_000), 100);
@@ -2565,10 +2476,6 @@ fn token_bucket_many_small_refills_do_not_drift() {
     assert_eq!(granted, 1_000, "1000 x 1ms refills grant exactly the rate");
 }
 
-// ---------------------------------------------------------------------------
-// 0.33: TaskState new fields — round-trip, old shape, sanitized
-// ---------------------------------------------------------------------------
-
 #[test]
 fn task_state_new_fields_round_trip() {
     let mut t = task(Some(1_000), plan_segments(1_000, 2));
@@ -2583,9 +2490,6 @@ fn task_state_new_fields_round_trip() {
 
 #[test]
 fn task_state_old_shape_json_still_loads() {
-    // A minimal pre-0.33 task file: no referer / sha256 /
-    // auto_retries / error_hint keys at all. Serde defaults
-    // fill them; sanitized() round-trips the result.
     let old = r#"{"version":1,"id":7,"url":"https://files.example.com/movie.mkv","file_name":"movie.mkv","total":1000,"etag":null,"last_modified":null,"connections":8,"status":"paused","added_ms":1000,"segments":[{"start":0,"end":1000,"done":0}],"cookies":[],"error":null}"#;
     let t: TaskState = serde_json::from_str(old).expect("old shape parses");
     assert_eq!(t.referer, None);
@@ -2637,7 +2541,7 @@ fn sanitized_handles_the_new_fields() {
 }
 
 // ---------------------------------------------------------------------------
-// 0.33: TabHistory::drop_top_entry + the WS1 composition
+// TabHistory::drop_top_entry + the WS1 composition
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -2675,9 +2579,9 @@ fn drop_top_entry_on_empty_history_is_a_noop() {
 
 #[test]
 fn ws1_repair_push_then_drop_restores_the_adopted_tab_to_no_page() {
-    // The WS1 composition (0.33): the adopted download tab's
+    // The WS1 composition: the adopted download tab's
     // history is polluted by record_push(file) (pollution
-    // arm 2 in the 0.33 contract). The repair drops that
+    // arm 2 in the contract). The repair drops that
     // entry; the tab is back to NO committed page, and the
     // unwind facts composed from the repaired state decide
     // CloseTab — the site-opened tab that only carried the
@@ -2741,10 +2645,6 @@ fn baseline_without_repair_a_committed_file_unwinds_to_start_page() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// 0.41.1 — Front D: SaveLock verdict + token (D-4/D-5)
-// ---------------------------------------------------------------------------
-
 #[test]
 fn lock_wait_verdict_breaks_only_an_unmoved_lock_once() {
     use pico_core::core::download::{lock_wait_verdict, LockWaitVerdict};
@@ -2789,24 +2689,23 @@ fn save_lock_tokens_never_repeat() {
 
 #[test]
 fn save_lock_holds_token_matches_only_the_claims_own_token() {
-    // AUDIT 0.41.3 (Front B S-2): the predicate behind
-    // acquire's claim confirmation. The true interleave
-    // (a second process breaking the lock between this
-    // process's create and its re-read) cannot be staged
-    // deterministically from outside `acquire_named`
-    // with this file's patterns — the break window is
-    // the create→re-read gap inside the call — so the
-    // predicate itself is pinned here: a file carrying
-    // ANOTHER claim's token confirms nothing, our own
-    // token confirms, a missing file confirms nothing.
+    // The predicate behind acquire's claim confirmation.
+    // The true interleave (a second process breaking the
+    // lock between this process's create and its
+    // re-read) cannot be staged deterministically from
+    // outside `acquire_named` with this file's patterns
+    // — the break window is the create→re-read gap
+    // inside the call — so the predicate itself is
+    // pinned here: a file carrying ANOTHER claim's token
+    // confirms nothing, our own token confirms, a
+    // missing file confirms nothing.
     use pico_core::core::download::{save_lock_holds_token, save_lock_token};
     let dir = std::env::temp_dir().join(format!(
         "pico-s2-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
+            .map_or(0, |d| d.as_nanos())
     ));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("downloads.lock");
@@ -2826,15 +2725,13 @@ fn save_lock_holds_token_matches_only_the_claims_own_token() {
 
 #[test]
 fn name_taken_in_dirs_consults_the_legacy_folder() {
-    // AUDIT 0.41.1 (Front D D-6).
     use pico_core::core::download::name_taken_in_dirs;
     let root = std::env::temp_dir().join(format!(
         "pico-d6-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
+            .map_or(0, |d| d.as_nanos())
     ));
     let cur = root.join("current");
     let legacy = root.join("legacy");
@@ -2843,14 +2740,12 @@ fn name_taken_in_dirs_consults_the_legacy_folder() {
     // Free everywhere.
     assert!(!name_taken_in_dirs(&cur, Some(&legacy), "a.zip"));
     assert!(!name_taken_in_dirs(&cur, None, "a.zip"));
-    // A finished file in legacy takes the name.
     std::fs::write(legacy.join("a.zip"), b"old").expect("legacy file");
     assert!(name_taken_in_dirs(&cur, Some(&legacy), "a.zip"));
     assert!(
         !name_taken_in_dirs(&cur, None, "a.zip"),
         "no legacy, no take"
     );
-    // An orphan legacy .part takes it too.
     assert!(!name_taken_in_dirs(&cur, Some(&legacy), "b.zip"));
     std::fs::write(legacy.join("b.zip.part"), b"partial").expect("legacy part");
     assert!(name_taken_in_dirs(&cur, Some(&legacy), "b.zip"));
@@ -2860,18 +2755,10 @@ fn name_taken_in_dirs_consults_the_legacy_folder() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-// ---------------------------------------------------------------------------
-// Revamp 04/09: G1 drain, G2 weak etags, G4 min segment, G5 Retry-After,
-// G6 checksum class, G7 straggler, G8 time-aware steal, 09-G7 quarantine
-// ---------------------------------------------------------------------------
-
 #[test]
 fn token_bucket_drain_never_deadlocks_below_one_chunk() {
-    // G1: at 1 kbps the bucket capacity (1024 B) is far
-    // below one 64 KiB chunk. The old all-or-nothing take
-    // could NEVER grant the chunk — try_take still honestly
-    // refuses it — but the debt-allowing drain proceeds and
-    // prices the wait off the overdraft (curl's shape).
+    // G1: at 1 kbps the bucket capacity (1024 B) is far below
+    // one 64 KiB chunk.
     let mut b = TokenBucket::new(1024, 0);
     assert!(!b.try_take(65_536, 0), "all-or-nothing still refuses");
     assert!(b.drain(65_536, 0), "drain proceeds into debt");
@@ -2904,7 +2791,6 @@ fn weak_etag_is_never_a_byte_identity() {
     // comparison, still a resume on total equality.
     p.etag = Some("\"abc\"".to_string());
     assert_eq!(resume_decision(&t, &p), ResumeDecision::Resume);
-    // Strong tags keep the old law: a difference restarts.
     t.etag = Some("\"abc\"".to_string());
     p.etag = Some("\"different\"".to_string());
     assert_eq!(resume_decision(&t, &p), ResumeDecision::Restart);
@@ -2927,7 +2813,10 @@ fn plan_capped_never_shreds_small_files() {
     let big = plan_segments_capped(100_000_000, 8);
     assert_eq!(big.len(), 8, "a large file still gets every connection");
     // The capped plan is still a plan: gapless, complete.
-    let covered: u64 = big.iter().map(|s| s.len()).sum();
+    let covered: u64 = big
+        .iter()
+        .map(pico_core::core::download::Segment::len)
+        .sum();
     assert_eq!(covered, 100_000_000);
     assert_eq!(plan_segments_capped(0, 8), vec![seg(0, 0, 0)]);
 }
@@ -3035,8 +2924,6 @@ fn steal_requires_time_to_finish_not_just_bytes() {
         Some(Claim::Steal { from: 0, .. }) => {}
         other => panic!("crawling victim must be stolen from, got {other:?}"),
     }
-    // And with no timed samples at all, the legacy
-    // byte-only rule still steals (existing behavior).
     let mut p = Planner::new(vec![seg(0, 4 * mib, 0), seg(4 * mib, 8 * mib, 0)]);
     assert_eq!(p.claim(), Some(Claim::Fresh(0)));
     assert_eq!(p.claim(), Some(Claim::Fresh(4 * mib)));
@@ -3079,4 +2966,21 @@ fn load_tasks_quarantines_corrupt_files() {
         "oversized file quarantined"
     );
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn superscript_and_zero_device_names_are_reserved_too() {
+    use pico_core::core::download::sanitize_file_name;
+    for name in [
+        "COM\u{b9}",
+        "com\u{b2}.txt",
+        "LPT\u{b3}.zip",
+        "COM0",
+        "lpt0.log",
+    ] {
+        assert!(sanitize_file_name(name).starts_with('_'), "{name}");
+    }
+    for name in ["COM10.txt", "LPT.txt", "Clock$", "console.log"] {
+        assert!(!sanitize_file_name(name).starts_with('_'), "{name}");
+    }
 }

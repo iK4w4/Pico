@@ -51,7 +51,7 @@ fn main() {
         println!(
             "  cached {} ({} bytes)",
             src.file_name,
-            std::fs::metadata(&cached).map(|m| m.len()).unwrap_or(0)
+            std::fs::metadata(&cached).map_or(0, |m| m.len())
         );
     }
     // Pass 2: the fetcher is dead — the engine must come from

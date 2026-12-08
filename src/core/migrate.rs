@@ -1,14 +1,10 @@
-//! Legacy-home migration: copying a pre-0.41 Pico home
-//! (the beside-exe `data\` tree, or the Roaming appdata
-//! tree) into the LocalAppData home — planned, performed,
-//! verified, and only then (for the beside-exe tree)
-//! removed. Extracted verbatim from `core::state`, where
-//! the cluster lived beside the persisted-state code it
-//! migrates; `core::state` re-exports every public name,
-//! so existing `core::state::…` paths keep resolving.
-//! The persisted value itself ([`PersistState`]), the
-//! size cap and the temp-recovery helper stay in
-//! `core::state` and are used from there.
+//! Extracted verbatim from `core::state`, where the cluster
+//! lived beside the persisted-state code it migrates;
+//! `core::state` re-exports every public name, so existing
+//! `core::state::…` paths keep resolving. The persisted value
+//! itself ([`PersistState`]), the size cap and the
+//! temp-recovery helper stay in `core::state` and are used from
+//! there.
 
 use std::path::{Path, PathBuf};
 
@@ -19,67 +15,48 @@ use super::state::{recover_from_temp, verbatim_form, PersistState, MAX_STATE_BYT
 /// enough to need it, the path itself otherwise. On
 /// non-Windows-shaped paths this is always the identity.
 fn migration_fs_path(path: &Path) -> PathBuf {
-    verbatim_form(&path.to_string_lossy())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| path.to_path_buf())
+    verbatim_form(&path.to_string_lossy()).map_or_else(|| path.to_path_buf(), PathBuf::from)
 }
 
-/// What a migration should do about a legacy home
-/// (0.41.0: the beside-exe `data\` tree or the Roaming
-/// appdata tree, into the LocalAppData home).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MigrationPlan {
     /// Nothing to migrate (no old data, or the new home
     /// already has state of its own — never clobber).
     None,
-    /// Copy the whole legacy tree (state + profile +
-    /// downloads task state) into the new home.
-    Copy { from: PathBuf, to: PathBuf },
+    Copy {
+        from: PathBuf,
+        to: PathBuf,
+    },
     /// Copy ONLY the state file: the new home already has
     /// a profile of its own, which is never overwritten.
-    CopyStateOnly { from: PathBuf, to: PathBuf },
-    /// Copy the whole legacy tree EXCEPT the state file
-    /// the new home's state
-    /// is LIVE (an interim session already saved its own,
-    /// or it was always healthy) and must not be rewound
-    /// to the legacy copy — but the tree (profile,
-    /// downloads task state) is still owed. With
-    /// `skip_profile`, the source's `WebView2` subtree is
-    /// left out too: the destination already has a live
-    /// profile of its own (the A5-H1 clobber law).
+    CopyStateOnly {
+        from: PathBuf,
+        to: PathBuf,
+    },
     CopyTreeOnly {
         from: PathBuf,
         to: PathBuf,
         skip_profile: bool,
-        /// Fill ONLY what is missing: a
-        /// file that already exists at the destination is
-        /// skipped, never rewound. Only the Live-no-pending
-        /// fill arm passes `true` — it completes a LIVE
-        /// home, whose existing files are newer by
-        /// definition of it being live. The pending-retry
-        /// and corrupt-rescue arms pass `false`: their
-        /// destinations are partial copies or rescues, and
-        /// the copy stays overwrite-idempotent as before.
+        /// Fill ONLY what is missing: a file that already
+        /// exists at the destination is skipped, never rewound.
+        /// Only the Live-no-pending fill arm passes `true` — it
+        /// completes a LIVE home, whose existing files are
+        /// newer by definition of it being live.
         missing_only: bool,
     },
 }
 
 /// Name of the migration-in-progress marker inside the
-/// destination data dir: written by the
-/// performer before a full copy and removed only when the
-/// copy completes cleanly. Its presence is how the planner
-/// tells a PARTIAL destination profile (resume the copy —
-/// the legacy source is its own origin) from a LIVE one
-/// whose state was lost (never recopy — the v28 clobber
-/// law).
+/// destination data dir: written by the performer before a full
+/// copy and removed only when the copy completes cleanly.
 pub const MIGRATION_PENDING_NAME: &str = "migration.pending";
 
-/// The pure migration planner (0.41.0 form). Migration is
+/// The pure migration planner. Migration is
 /// considered only when the destination has no state yet,
 /// and only when the source actually holds something worth
 /// carrying (a state file OR a profile folder).
 ///
-/// the planner also knows whether the
+/// The planner also knows whether the
 /// destination already has a PROFILE. A profile-only
 /// destination (state lost, profile present) must never
 /// get its live profile CLOBBERED by the stale source
@@ -126,25 +103,16 @@ pub fn plan_migration(
 }
 
 /// Outcome of a performed migration, for the startup log.
-/// `profile_files` counts every file copied OTHER than
-/// `state.json` (the WebView2 profile tree is the bulk of
-/// it; downloads task files count too since 0.41.0, whose
-/// performer copies the whole legacy tree, not just the
-/// profile). `skipped` counts everything not copied;
-/// `failed` counts only entries that SHOULD have copied
-/// and could not (the
+/// `skipped` counts everything not copied; `failed` counts only
+/// entries that SHOULD have copied and could not (the
 /// completion-marker gate keys on failures — a
-/// deliberately-uncopied symlink is honest in `skipped`
-/// but must not stall migration forever).
+/// deliberately-uncopied symlink is honest in `skipped` but
+/// must not stall migration forever).
 ///
-/// `details` itemizes the
-/// FAILURES and the PURE SKIPS (never the successes — a
-/// profile tree is thousands of files). Through 0.34 the
-/// report was counts only, so a field log could say
-/// "1 failed, 1 skipped" without naming WHAT failed; the
-/// per-item lines the app logs from `details` are the fix.
-/// (The `Copy` derive goes with this change: a `Vec` field
-/// cannot be `Copy`.)
+/// `details` itemizes the FAILURES and the PURE SKIPS (never
+/// the successes — a profile tree is thousands of files). (The
+/// `Copy` derive goes with this change: a `Vec` field cannot be
+/// `Copy`.)
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct MigrationReport {
     pub state_copied: bool,
@@ -154,7 +122,7 @@ pub struct MigrationReport {
     pub details: Vec<MigrationDetail>,
 }
 
-/// One itemized migration outcome (0.34.1): a single failed
+/// One itemized migration outcome: a single failed
 /// copy or a single deliberate skip. `path` is RELATIVE to
 /// the migration source root (e.g.
 /// `WebView2/Default/Network/Cookies`; `.` for the tree
@@ -204,16 +172,12 @@ fn migration_rel(root: &Path, path: &Path) -> String {
         Ok(rel) => rel.to_string_lossy().replace('\\', "/"),
         Err(_) => path
             .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| ".".to_string()),
+            .map_or_else(|| ".".to_string(), |n| n.to_string_lossy().into_owned()),
     }
 }
 
-/// Is this top-level legacy entry the log, the pending
-/// marker, or a state temp — entries the tree copy must
-/// not carry verbatim (0.41.0)? The log is carried by
-/// [`carry_legacy_log`] (append-shaped, not copy-shaped);
-/// temps are crash leftovers by definition.
+/// The log is carried by [`carry_legacy_log`] (append-shaped,
+/// not copy-shaped); temps are crash leftovers by definition.
 fn migration_excluded_top(name: &std::ffi::OsStr) -> bool {
     let name = name.to_string_lossy();
     name == "pico.log"
@@ -228,20 +192,8 @@ fn migration_excluded_top(name: &std::ffi::OsStr) -> bool {
 /// new profile and before anything reads state (the app
 /// runs it during startup, before the log even opens —
 /// the log itself initializes into the NEW home).
-///
-/// for a full copy everything else
-/// is copied first and `state.json` LAST, atomically
-/// (pid-unique temp + rename) — state presence is the
-/// planner's completion marker, so it may only appear
-/// once everything else has had its chance; an
-/// interrupted run is re-planned next start instead of
-/// standing down forever. 0.41.0: the full copy carries
-/// the WHOLE legacy tree (profile, downloads task state,
-/// any other Pico file), not just `WebView2\` — the
-/// exclusions are the log (carried separately), the
-/// pending marker, and state temps.
 pub fn perform_migration(plan: &MigrationPlan) -> MigrationReport {
-    // the plan decomposes into (copy the
+    // The plan decomposes into (copy the
     // tree?, copy the state?) plus the tree copy's profile
     // guard. `Copy` is (yes, yes); `CopyStateOnly` is
     // (no, yes); `CopyTreeOnly` is (yes, no) — the
@@ -260,7 +212,7 @@ pub fn perform_migration(plan: &MigrationPlan) -> MigrationReport {
     let full = tree;
     let mut report = MigrationReport::default();
     let _ = std::fs::create_dir_all(to);
-    // mark the copy in progress BEFORE
+    // Mark the copy in progress BEFORE
     // anything lands; the marker is removed only at clean
     // completion (below). A crash or a failed file leaves
     // it behind, and the planner (see plan_migration)
@@ -286,9 +238,9 @@ pub fn perform_migration(plan: &MigrationPlan) -> MigrationReport {
             if name == "state.json" || migration_excluded_top(name) {
                 continue;
             }
-            // a tree-only fill
-            // over a LIVE destination profile never touches
-            // the source's profile subtree (A5-H1).
+            // A tree-only fill over a LIVE destination
+            // profile never touches the source's profile
+            // subtree.
             if skip_profile && name == "WebView2" {
                 continue;
             }
@@ -297,7 +249,7 @@ pub fn perform_migration(plan: &MigrationPlan) -> MigrationReport {
                 Ok(meta) if meta.is_dir() => {
                     copy_tree_rooted(&src, &dst, from, &mut report, missing_only);
                 }
-                // a missing-only fill never
+                // A missing-only fill never
                 // rewinds a live destination file — an
                 // existing file is a pure skip, itemized
                 // with kind "(exists)".
@@ -319,19 +271,15 @@ pub fn perform_migration(plan: &MigrationPlan) -> MigrationReport {
             }
         }
     }
-    // state is the planner's completion
-    // marker, so it may only land when the copy phase had
-    // no FAILURES. Through v28 any per-file failure (a
-    // locked Cookies file, an AV hold) still landed state
-    // — the planner then stood down forever with a
-    // half-copied profile and a success-shaped log line.
-    // Now a failed copy leaves the marker absent: the plan
-    // is re-issued next start, and the copy is
-    // overwrite-idempotent, so the retry simply resumes.
+    // State is the planner's completion marker, so it may only
+    // land when the copy phase had no FAILURES. Now a failed
+    // copy leaves the marker absent: the plan is re-issued
+    // next start, and the copy is overwrite-idempotent, so the
+    // retry simply resumes.
     if full && report.failed > 0 {
         return report;
     }
-    // a tree-only plan never lands state —
+    // A tree-only plan never lands state —
     // the destination's own state is the live one.
     if copy_state {
         let src_state = from.join("state.json");
@@ -339,7 +287,7 @@ pub fn perform_migration(plan: &MigrationPlan) -> MigrationReport {
             match copy_atomic(&src_state, &to.join("state.json")) {
                 Ok(()) => report.state_copied = true,
                 Err(e) => {
-                    // 0.34.1: the error is CAPTURED into the
+                    // The error is CAPTURED into the
                     // detail, not discarded — a failed state
                     // copy is itemized like any other failure.
                     report.note_failure("state file", "state.json".to_string(), e);
@@ -357,16 +305,9 @@ pub fn perform_migration(plan: &MigrationPlan) -> MigrationReport {
     report
 }
 
-/// Verify a performed migration copy (0.41.0): every file
-/// the source holds (same exclusions as the copy) must
-/// exist at the destination with the same length, and
-/// `state.json` — the file whose loss is silent data loss
-/// — must additionally be byte-identical. Symlink entries
-/// are exempt (the copy deliberately skips them).
-/// Destination extras (the new home's own log, say) are
-/// ignored. This is the gate the legacy tree's REMOVAL
-/// keys on: unverified means untouched, however complete
-/// the copy looks.
+/// Symlink entries are exempt (the copy deliberately skips
+/// them). Destination extras (the new home's own log, say) are
+/// ignored.
 pub fn verify_migration_copy(from: &Path, to: &Path) -> bool {
     verify_migration_copy_scoped(
         from,
@@ -377,21 +318,13 @@ pub fn verify_migration_copy(from: &Path, to: &Path) -> bool {
     )
 }
 
-/// Which part of a performed copy a verification covers
-/// Through 0.41.0 the single
-/// full-tree verify ran for EVERY plan — including
-/// `CopyStateOnly`, which by design copies nothing but
-/// the state file, so its verification demanded files
-/// the plan never carried and could essentially never
-/// pass (the source then stayed forever, the log said
-/// NOT VERIFIED forever, and any files the plan did not
-/// cover were stranded). Each plan now verifies exactly
-/// what it copied.
+/// Each plan now verifies exactly what it copied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VerifyScope {
     /// Everything the full copy carries, state included.
-    Full { include_profile: bool },
-    /// Only `state.json`, byte-identical.
+    Full {
+        include_profile: bool,
+    },
     StateOnly,
     /// Everything except `state.json` (the destination
     /// state is live and is not the copy's business).
@@ -432,15 +365,9 @@ fn verify_migration_copy_scoped(from: &Path, to: &Path, scope: VerifyScope) -> b
         } => (include_profile, missing_only),
         VerifyScope::StateOnly => unreachable!(),
     };
-    // the walk mirrors the
-    // performer's depth discipline EXACTLY — the copy
-    // skips subtrees deeper than COPY_TREE_MAX_DEPTH as a
-    // pure skip, and through 0.41.0 this uncapped walk
-    // then demanded those very files at the destination,
-    // failing verification permanently. Top-level entries
-    // are depth-less (the performer's top loop); each
-    // top-level directory is walked at depth 0, like
-    // `copy_tree_rooted`.
+    // Top-level entries are depth-less (the performer's top
+    // loop); each top-level directory is walked at depth 0,
+    // like `copy_tree_rooted`.
     fn walk_dir(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) -> bool {
         if depth > COPY_TREE_MAX_DEPTH {
             return true;
@@ -478,7 +405,7 @@ fn verify_migration_copy_scoped(from: &Path, to: &Path, scope: VerifyScope) -> b
         };
         let path = entry.path();
         if kind.is_symlink() {
-            // the performer follows
+            // The performer follows
             // TOP-LEVEL symlinks (its top loop reads
             // `fs::metadata`, which resolves them), so a
             // top-level symlink-to-dir is copied through
@@ -534,18 +461,17 @@ fn verify_migration_copy_scoped(from: &Path, to: &Path, scope: VerifyScope) -> b
         if !dmeta.is_file() || smeta.len() != dmeta.len() {
             return false;
         }
-        // byte-compare the
-        // small files (and state.json at any size), not
-        // just their lengths.
-        // a missing-only fill is the one
-        // exception — its destination files that already
-        // existed were deliberately NOT copied, so their
-        // bytes are the live home's own, not the source's;
+        // Byte-compare the small files (and state.json at
+        // any size), not just their lengths. a
+        // missing-only fill is the one exception — its
+        // destination files that already existed were
+        // deliberately NOT copied, so their bytes are the
+        // live home's own, not the source's;
         // byte-comparing them would fail every honest
-        // fill. Presence + equal length is the honest
-        // fill check: which individual files the
-        // performer actually copied is not knowable
-        // post-hoc, so no stronger claim is made here.
+        // fill. Presence + equal length is the honest fill
+        // check: which individual files the performer
+        // actually copied is not knowable post-hoc, so no
+        // stronger claim is made here.
         if !missing_only
             && (rel == Path::new("state.json") || smeta.len() <= VERIFY_BYTE_COMPARE_MAX)
         {
@@ -560,14 +486,6 @@ fn verify_migration_copy_scoped(from: &Path, to: &Path, scope: VerifyScope) -> b
     true
 }
 
-/// Carry the legacy log into the new home (0.41.0). Runs
-/// BEFORE the logger initializes into the new home, so
-/// there is no open handle to fight: when the new home
-/// has no `pico.log` yet, the legacy log becomes it
-/// verbatim (the new session appends after the old
-/// history); when one already exists (a migration
-/// retry), the legacy log is preserved beside it as
-/// `pico-legacy.log` instead of being merged twice.
 fn carry_legacy_log(from: &Path, to: &Path) -> bool {
     let src = from.join("pico.log");
     if !src.is_file() {
@@ -581,14 +499,6 @@ fn carry_legacy_log(from: &Path, to: &Path) -> bool {
     std::fs::copy(&src, &dst).is_ok()
 }
 
-/// The full first-run legacy migration outcome (0.41.0),
-/// for the startup log: every step the app must report —
-/// whether a migration ran at all, its copy report, the
-/// log carry, the verification verdict, and whether the
-/// legacy tree was removed (only ever after a verified
-/// copy, and only when the caller asked for removal —
-/// the beside-exe tree; the Roaming tree stays as the
-/// standing backup, as it did through the v27 move).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LegacyMigrationOutcome {
     pub attempted: bool,
@@ -597,40 +507,32 @@ pub struct LegacyMigrationOutcome {
     pub verified: bool,
     pub source_removed: bool,
     pub remove_failed: bool,
-    /// The source held a `pico.log` (Front
-    /// A F7): lets the caller log honestly when the carry
-    /// failed, and gates source removal (a verified copy
-    /// whose log never arrived does not authorize deleting
-    /// the only copy of that log).
+    /// The source held a `pico.log`: lets the
+    /// caller log honestly when the carry failed, and
+    /// gates source removal (a verified copy whose log
+    /// never arrived does not authorize deleting the only
+    /// copy of that log).
     pub source_had_log: bool,
-    /// Removal was withheld because the legacy log could
-    /// not be carried — the
-    /// source stays until a start manages the carry.
     pub removal_withheld_for_log: bool,
     /// When removal renamed the source aside but could
-    /// not finish deleting it: where the remains live
-    ///, so the log can say
+    /// not finish deleting it: where the remains live,
+    /// so the log can say
     /// exactly what is left instead of "left in place"
     /// about a half-deleted tree.
     pub remove_leftover: Option<PathBuf>,
 }
 
-/// The destination state file's health, for the
-/// migration stand-down decision:
-/// through 0.41.0 the check was existence-only, so
-/// a truncated or corrupt `state.json` counted as a live
-/// home and blocked rescue by an intact legacy state.
 pub enum DestState {
     Absent,
     Live,
     Corrupt,
 }
 
-/// Classify a state file READ-ONLY (REMASTER 04-F7):
-/// the same verdicts [`load_from_checked`] reaches —
-/// including temp recovery (a complete temp sibling is
-/// the newest intent, so the destination counts Live) —
-/// but WITHOUT the loader's side effects: no quarantine
+/// Classify a state file READ-ONLY: the same verdicts
+/// `load_from_checked` reaches — including temp
+/// recovery (a complete temp sibling is the newest
+/// intent, so the destination counts Live) — but
+/// WITHOUT the loader's side effects: no quarantine
 /// rename and no stale-temp cleanup. The migration
 /// planner probes with this; a probe must never consume
 /// the "corrupt state" evidence the app's own load is
@@ -690,24 +592,14 @@ pub fn classify_destination(path: &Path) -> DestState {
     }
 }
 
-/// Remove a migrated legacy source (Front
-/// A F5): the tree is first RENAMED to a sibling
-/// quarantine name, and only the renamed tree is
-/// deleted. Through 0.41.0, verify walked the tree and
-/// `remove_dir_all` then deleted whatever was in the
-/// source at deletion time — anything written into the
-/// source between the two walks (a second Pico instance
-/// starting mid-migration, a script, an old build still
-/// running) was deleted unverified. After the rename,
-/// new writes to the original path land in a fresh
-/// folder that this removal never touches. A removal
-/// that fails after the rename reports the quarantine
-/// path, so the remains are findable.
+/// After the rename, new writes to the original path land in a
+/// fresh folder that this removal never touches. A removal that
+/// fails after the rename reports the quarantine path, so the
+/// remains are findable.
 fn remove_migrated_source(source: &Path, outcome: &mut LegacyMigrationOutcome) {
     let name = source
         .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "data".to_string());
+        .map_or_else(|| "data".to_string(), |n| n.to_string_lossy().into_owned());
     let quarantine = source.with_file_name(format!("{name}.pico-migrated-{}", std::process::id()));
     if quarantine.exists() {
         // Our own earlier leftover: it was already
@@ -726,43 +618,29 @@ fn remove_migrated_source(source: &Path, outcome: &mut LegacyMigrationOutcome) {
     }
 }
 
-/// Migrate one legacy home into the new home (0.41.0):
-/// plan → copy → carry the log → verify → (optionally)
-/// remove the source. A source equal to the destination,
-/// or not a directory at all, is a no-op. On ANY failure
-/// or failed verification the source is left exactly as
-/// it was and Pico runs from the migrated copies; the
-/// plan re-issues next start.
+/// A source equal to the destination, or not a directory at
+/// all, is a no-op. On ANY failure or failed verification the
+/// source is left exactly as it was and Pico runs from the
+/// migrated copies; the plan re-issues next start.
 ///
-/// through 0.41.0 ANY dest
-/// `state.json` stood the migration down and retired the
-/// pending marker — but a FAILED copy leaves the marker
-/// and withholds state precisely so the next start
-/// resumes, and the interim session then saves its own
-/// state (the F-A1 legacy-downloads save does so
-/// deterministically). The retry was therefore defeated
-/// by the session it was promised to: pending is now
-/// consulted FIRST, and a pending migration over a live
-/// dest state completes the TREE only (the interim state
-/// is newer and is never rewound).
+/// The retry was therefore defeated by the session it was
+/// promised to: pending is now consulted FIRST, and a pending
+/// migration over a live dest state completes the TREE only
+/// (the interim state is newer and is never rewound).
 pub fn migrate_legacy_home(
     source: &Path,
     dest: &Path,
     remove_source: bool,
 ) -> LegacyMigrationOutcome {
     let outcome = LegacyMigrationOutcome::default();
-    // a relative source stands down.
-    // A CWD-relative `data` must never become a migration
-    // source — its "verified removal" would delete
-    // whatever folder the process's working directory
-    // happens to name, which is not a legacy home.
+    // A relative source stands down.
     if !source.is_absolute() {
         return outcome;
     }
     if source == dest || !source.is_dir() {
         return outcome;
     }
-    // the file operations run
+    // The file operations run
     // on extended-length roots when a root is long enough
     // to need them (the outcome and the caller keep
     // speaking of the original paths).
@@ -770,11 +648,10 @@ pub fn migrate_legacy_home(
     let dest_fs = migration_fs_path(dest);
     let source = &source_fs;
     let dest = &dest_fs;
-    // REMASTER 04-F7: the probe is read-only — the full
-    // loader would quarantine a corrupt destination and
-    // clean its temps even when the migration then
-    // stands down, consuming evidence the app's own load
-    // must report.
+    // The probe is read-only — the full loader would
+    // quarantine a corrupt destination and clean its
+    // temps even when the migration then stands down,
+    // consuming evidence the app's own load must report.
     let dest_state = classify_destination(&dest.join("state.json"));
     let pending = dest.join(MIGRATION_PENDING_NAME).is_file();
     let source_has_state = source.join("state.json").is_file();
@@ -796,13 +673,9 @@ pub fn migrate_legacy_home(
             return outcome;
         }
         let plan = MigrationPlan::CopyTreeOnly {
-            from: source.to_path_buf(),
-            to: dest.to_path_buf(),
+            from: source.clone(),
+            to: dest.clone(),
             skip_profile: dest_has_profile,
-            // the fill arm fills only what
-            // is missing — a live home's existing files
-            // (a NEWER downloads task file, say) are
-            // never rewound to the legacy copy.
             missing_only: true,
         };
         return run_migration_plan(plan, source, dest, remove_source, outcome);
@@ -815,41 +688,32 @@ pub fn migrate_legacy_home(
         // always).
         if matches!(dest_state, DestState::Live) {
             MigrationPlan::CopyTreeOnly {
-                from: source.to_path_buf(),
-                to: dest.to_path_buf(),
-                // (companion):
-                // the interim session's LIVE profile must
-                // never be rewound either — this arm used
-                // to pass `false` unconditionally, unlike
-                // both sibling arms. The tree copy stays
-                // overwrite-shaped for everything else
-                // (missing_only: false): the destination
-                // tree outside the profile is a partial
-                // copy of this very source, not live data.
+                from: source.clone(),
+                to: dest.clone(),
+                // The tree copy stays overwrite-shaped for
+                // everything else (missing_only: false): the
+                // destination tree outside the profile is a
+                // partial copy of this very source, not live
+                // data.
                 skip_profile: dest_has_profile,
                 missing_only: false,
             }
         } else {
             MigrationPlan::Copy {
-                from: source.to_path_buf(),
-                to: dest.to_path_buf(),
+                from: source.clone(),
+                to: dest.clone(),
             }
         }
     } else if matches!(dest_state, DestState::Corrupt) {
-        // a corrupt dest
-        // state does not stand the migration down when
-        // the legacy tree holds a state to rescue it
-        // with; plan as if the dest had no state (the
-        // copy lands state atomically over the corrupt
-        // file). A corrupt state with nothing to rescue
-        // it is the app loader's own affair.
+        // A corrupt state with nothing to rescue it is the app
+        // loader's own affair.
         if !source_has_state && !source_has_profile {
             return outcome;
         }
         if source_has_profile && !source_has_state {
             MigrationPlan::CopyTreeOnly {
-                from: source.to_path_buf(),
-                to: dest.to_path_buf(),
+                from: source.clone(),
+                to: dest.clone(),
                 skip_profile: dest_has_profile,
                 missing_only: false,
             }
@@ -881,10 +745,8 @@ pub fn migrate_legacy_home(
     run_migration_plan(plan, source, dest, remove_source, outcome)
 }
 
-/// Does the legacy tree hold a non-state, non-profile
-/// top-level entry the destination lacks? Presence at the top level is the check —
-/// the stranded class is whole folders (the downloads
-/// task state), not individual files.
+/// Presence at the top level is the check — the stranded class is whole folders
+/// (the downloads task state), not individual files.
 fn legacy_tree_fill_needed(source: &Path, dest: &Path) -> bool {
     let Ok(rd) = std::fs::read_dir(source) else {
         return false;
@@ -933,7 +795,7 @@ fn run_migration_plan(
     outcome.log_carried = carry_legacy_log(source, dest);
     outcome.verified =
         outcome.report.failed == 0 && verify_migration_copy_scoped(source, dest, scope);
-    // source removal — the one irreversible
+    // Source removal — the one irreversible
     // step — keys on a FULL verified copy only. A
     // state-only or tree-only plan carried a subset by
     // design; the source remains the standing backup for
@@ -941,11 +803,6 @@ fn run_migration_plan(
     // tree-only case, its profile in the state-only case).
     let full_copy = matches!(plan, MigrationPlan::Copy { .. });
     if outcome.verified && remove_source && full_copy {
-        // the carried log is
-        // part of what "verified" must mean before the
-        // only other copy is deleted — through 0.41.0 a
-        // failed carry was silent and the source (with
-        // the log) was removed anyway.
         if outcome.source_had_log && !outcome.log_carried {
             outcome.removal_withheld_for_log = true;
         } else {
@@ -956,9 +813,9 @@ fn run_migration_plan(
 }
 
 /// Migrate a beside-exe WebView2 user-data folder into
-/// the new home (0.41.0). What the current build creates:
+/// the new home. What the current build creates:
 /// nothing beside the exe — every WebView is built on the
-/// one explicit [`webview_data_dir`] context (pinned by a
+/// one explicit `webview_data_dir` context (pinned by a
 /// source-scan test). But a default-context WebView2 (an
 /// older experiment, another build) leaves
 /// `<exe>\Pico.exe.WebView2\` — a full user-data folder
@@ -971,8 +828,8 @@ fn run_migration_plan(
 /// source is left in place — this migration never
 /// removes anything. An existing destination profile is
 /// never clobbered.
-/// Marker names for the beside-exe WebView2 migration
-///, kept in the destination
+/// Marker names for the beside-exe WebView2 migration,
+/// kept in the destination
 /// home: `webview-migration.pending` while a copy is
 /// incomplete, `webview-migration.done` once one has
 /// completed cleanly.
@@ -983,8 +840,8 @@ pub const WEBVIEW_MIGRATION_DONE_NAME: &str = "webview-migration.done";
 pub fn migrate_beside_exe_webview(exe_dir: &Path, dest_home: &Path) -> (bool, MigrationReport) {
     let mut report = MigrationReport::default();
     let mut attempted = false;
-    // long roots get the
-    // extended-length form for the file operations.
+    // Long roots get the extended-length form for
+    // the file operations.
     let exe_dir_fs = migration_fs_path(exe_dir);
     let dest_home_fs = migration_fs_path(dest_home);
     let exe_dir = &exe_dir_fs;
@@ -994,19 +851,12 @@ pub fn migrate_beside_exe_webview(exe_dir: &Path, dest_home: &Path) -> (bool, Mi
         (exe_dir.join("Pico.exe.WebView2"), dest_wv.clone()),
         (exe_dir.join("EBWebView"), dest_wv.join("EBWebView")),
     ];
-    // through 0.41.0 the only
-    // stand-down guard was "the EBWebView directory
-    // exists at the destination" — but the copy CREATES
-    // that directory before copying any file, so one
-    // interrupted or locked-file attempt left an empty or
-    // partial profile that blocked every retry forever
-    // (and blocked the second candidate in the same run).
     // The migration now keeps the main migration's marker
     // discipline: stand down only on a recorded CLEAN
-    // completion, or when a destination profile exists
-    // that this migration did not start (a live profile —
-    // never clobbered). A leftover pending marker means
-    // the partial tree is ours: resume it.
+    // completion, or when a destination profile exists that
+    // this migration did not start (a live profile — never
+    // clobbered). A leftover pending marker means the partial
+    // tree is ours: resume it.
     let done_marker = dest_home.join(WEBVIEW_MIGRATION_DONE_NAME);
     if done_marker.is_file() {
         return (attempted, report);
@@ -1026,11 +876,7 @@ pub fn migrate_beside_exe_webview(exe_dir: &Path, dest_home: &Path) -> (bool, Mi
         }
         // The second candidate is the fallback spelling
         // of the same profile: it runs only when the
-        // first delivered no files at all. (REMASTER
-        // 04-F11 re-check: a zero-file first candidate
-        // copies nothing, so the two spellings can never
-        // mix content in the destination; the fallback is
-        // deliberate and pinned by the 0.41.1 F3 test.)
+        // first delivered no files at all.
         if attempted && report.profile_files > 0 {
             break;
         }
@@ -1043,10 +889,7 @@ pub fn migrate_beside_exe_webview(exe_dir: &Path, dest_home: &Path) -> (bool, Mi
     }
     (attempted, report)
 }
-/// Flush a just-copied file to disk (Front
-/// A F9). The handle is opened for writing because
-/// `sync_all` needs write access on Windows (the 0.40.2
-/// lesson from `copy_atomic`).
+/// Flush a just-copied file to disk.
 fn sync_copied_file(path: &Path) -> std::io::Result<()> {
     let f = std::fs::OpenOptions::new().write(true).open(path)?;
     f.sync_all()
@@ -1055,26 +898,26 @@ fn sync_copied_file(path: &Path) -> std::io::Result<()> {
 /// Copy one file atomically: write to a per-process temp
 /// sibling, fsync, then rename over the destination, so a
 /// crash or a second concurrent instance can never leave a
-/// torn file at the real path (the fsync is
-/// A5-8 — rename alone publishes whatever the OS
-/// had buffered, which a power loss can still tear).
+/// torn file at the real path (the fsync matters: a
+/// rename alone publishes whatever the OS had buffered,
+/// which a power loss can still tear).
 fn copy_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
-    let name = dst
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "state.json".to_string());
+    let name = dst.file_name().map_or_else(
+        || "state.json".to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
     let tmp = dst.with_file_name(format!("{name}.{}.tmp", std::process::id()));
     let copied = (|| -> std::io::Result<()> {
         std::fs::copy(src, &tmp)?;
         // `fs::copy` copies the source's
         // permissions, so a read-only source would make the
         // copy itself read-only — the destination would be
-        // born poisoned even with the 0.34.1 clearing below.
+        // born poisoned even with the clearing below.
         // Clear the attribute on the temp, before it is
         // published under the real name.
         clear_readonly(&tmp);
         {
-            // the sync handle must be opened
+            // The sync handle must be opened
             // with WRITE access. On Windows `sync_all` is
             // FlushFileBuffers, which requires a GENERIC_WRITE
             // handle; the read-only `File::open` used here
@@ -1086,27 +929,25 @@ fn copy_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
             let f = std::fs::OpenOptions::new().write(true).open(&tmp)?;
             f.sync_all()?;
         }
-        // a previous partial
-        // migration can leave the destination state.json
-        // READ-ONLY (fs::copy copies the source's permissions);
-        // on Windows a rename over a read-only destination
-        // fails with access denied, so every retry would fail
-        // forever even after the original cause cleared. Clear
-        // the attribute first, best-effort. (The Windows
-        // read-only rename semantics are reasoned from the
-        // platform docs, not verifiable on the Linux build
-        // host, where rename ignores the file's mode.)
+        // A previous partial migration can leave the
+        // destination state.json READ-ONLY (fs::copy copies the
+        // source's permissions); on Windows a rename over a
+        // read-only destination fails with access denied, so
+        // every retry would fail forever even after the
+        // original cause cleared. Clear the attribute first,
+        // best-effort. (The Windows read-only rename semantics
+        // are reasoned from the platform docs, not verifiable
+        // on the Linux build host, where rename ignores the
+        // file's mode.)
         clear_readonly(dst);
-        // Revamp 09 (G1+G2): durable, retried replace —
-        // the shared helper (see `core::persist`). The
-        // migration's state.json copy is the completion
-        // marker the whole retry discipline keys on, so
-        // its rename is exactly the one that must not
-        // silently roll back after a power loss.
+        // The migration's state.json copy is the completion
+        // marker the whole retry discipline keys on, so its
+        // rename is exactly the one that must not silently
+        // roll back after a power loss.
         crate::core::persist::durable_replace(&tmp, dst)
     })();
     if copied.is_err() {
-        // a leftover temp is named exactly like
+        // A leftover temp is named exactly like
         // a `save_to` temp, and the loader promotes a complete
         // temp as the newest intent — a failed migration copy
         // must not become the state after the migration
@@ -1118,7 +959,7 @@ fn copy_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
 }
 
 /// Best-effort: if `path` exists and is read-only, clear
-/// its read-only attribute (0.34.1 retry-poisoning fix).
+/// its read-only attribute.
 /// The `set_readonly(false)` call is the point — on
 /// Windows it clears exactly the one attribute; the
 /// clippy lint against it assumes a unix mode rewrite,
@@ -1141,18 +982,18 @@ pub(crate) fn clear_readonly(path: &Path) {
 /// and counted like every other skip.
 const COPY_TREE_MAX_DEPTH: usize = 32;
 
-/// Test-only convenience (0.34.1): the performer calls
+/// Test-only convenience: the performer calls
 /// `copy_tree_rooted` with the migration source root; the
 /// in-module pins call this wrapper, whose detail paths
 /// are relative to the tree root itself.
 #[cfg(test)]
 fn copy_tree(src: &Path, dst: &Path, report: &mut MigrationReport) {
-    copy_tree_at_depth(src, dst, src, report, 0, false)
+    copy_tree_at_depth(src, dst, src, report, 0, false);
 }
 
 /// The migration performer's entry: detail paths are
 /// relative to the migration SOURCE root, so a profile
-/// file reads `WebView2/...` in the log (0.34.1).
+/// file reads `WebView2/...` in the log.
 /// `missing_only` is the performer's fill
 /// discipline: directories are still created, but a file
 /// that already exists at the destination is skipped
@@ -1164,7 +1005,7 @@ fn copy_tree_rooted(
     report: &mut MigrationReport,
     missing_only: bool,
 ) {
-    copy_tree_at_depth(src, dst, root, report, 0, missing_only)
+    copy_tree_at_depth(src, dst, root, report, 0, missing_only);
 }
 
 fn copy_tree_at_depth(
@@ -1175,15 +1016,15 @@ fn copy_tree_at_depth(
     depth: usize,
     missing_only: bool,
 ) {
-    // depth cap — deeper entries are
+    // Depth cap — deeper entries are
     // skipped (and counted), never followed.
     if depth > COPY_TREE_MAX_DEPTH {
-        // 0.34.1: the skip is itemized, with its reason.
+        // The skip is itemized, with its reason.
         report.note_skip("profile dir (depth cap)", migration_rel(root, src));
         return;
     }
     if let Err(e) = std::fs::create_dir_all(dst) {
-        // 0.34.1: the error is captured, not discarded.
+        // The error is captured, not discarded.
         report.note_failure("profile dir", migration_rel(root, src), e);
         return;
     }
@@ -1195,11 +1036,6 @@ fn copy_tree_at_depth(
         }
     };
     for entry in entries {
-        // a per-entry read_dir error is
-        // counted as skipped — through v27 `flatten()` dropped
-        // them silently and the report overstated the copy.
-        // (0.34.1: the entry has no name to itemize, so the
-        // detail names the directory being read.)
         let entry = match entry {
             Ok(entry) => entry,
             Err(e) => {
@@ -1218,7 +1054,7 @@ fn copy_tree_at_depth(
         if kind.is_dir() {
             copy_tree_at_depth(&s, &d, root, report, depth + 1, missing_only);
         } else if kind.is_file() && missing_only && d.exists() {
-            // the fill never rewinds a live
+            // The fill never rewinds a live
             // destination file (see copy_tree_rooted).
             report.note_skip("(exists)", migration_rel(root, &s));
         } else if kind.is_file() {
@@ -1226,18 +1062,16 @@ fn copy_tree_at_depth(
                 // `fs::copy` copies the source's
                 // permissions — clear a read-only attribute on
                 // the NEW copy, so the portable profile is not
-                // born read-only (the 0.34.1 fix below only
+                // born read-only (the fix below only
                 // clears a PRE-EXISTING destination on retry).
                 Ok(_) => {
                     clear_readonly(&d);
-                    // the copy is
-                    // not done when the OS accepts the bytes —
-                    // a verified copy authorizes deleting the
-                    // only other one, so the file is synced
-                    // before it counts (the A5-8 discipline
-                    // copy_atomic already had; the tree copy
-                    // never did). A sync failure is a copy
-                    // failure.
+                    // The copy is not done when the OS accepts
+                    // the bytes — a verified copy authorizes
+                    // deleting the only other one, so the file
+                    // is synced before it counts (the
+                    // same discipline as copy_atomic). A sync failure is
+                    // a copy failure.
                     match sync_copied_file(&d) {
                         Ok(()) => report.profile_files += 1,
                         Err(e) => {
@@ -1246,8 +1080,7 @@ fn copy_tree_at_depth(
                     }
                 }
                 Err(first) => {
-                    // a
-                    // partial earlier copy may have left
+                    // A partial earlier copy may have left
                     // the destination READ-ONLY (fs::copy
                     // copies the source's permissions); on
                     // Windows the retry then fails with
@@ -1262,7 +1095,7 @@ fn copy_tree_at_depth(
                     if d.exists() {
                         clear_readonly(&d);
                         match std::fs::copy(&s, &d) {
-                            // same born-read-only
+                            // Same born-read-only
                             // clearing as the first-copy arm.
                             Ok(_) => {
                                 clear_readonly(&d);
@@ -1291,12 +1124,8 @@ fn copy_tree_at_depth(
                 }
             }
         } else {
-            // symlinks and exotic entries
-            // are not copied, but they are COUNTED — through
-            // v28 they vanished silently and the report (and
-            // now the completion marker) overstated the copy.
-            // 0.34.1: itemized as pure skips (error None),
-            // with the reason in the kind.
+            // Itemized as pure skips (error None), with the
+            // reason in the kind.
             if kind.is_symlink() {
                 report.note_skip("profile entry (symlink)", migration_rel(root, &s));
             } else {
@@ -1319,8 +1148,6 @@ mod tests {
 
     #[test]
     fn copy_tree_depth_cap_skips_deep_entries() {
-        // A5-L10: nesting past the cap is skipped (counted),
-        // shallow files still copy.
         let dir = scratch("copydepth");
         let src = dir.join("src");
         let dst = dir.join("dst");
@@ -1351,8 +1178,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn copy_tree_skips_symlink_dirs() {
-        // A5-L10 companion: a symlinked directory is an exotic
-        // entry — counted as skipped, never followed.
         let dir = scratch("copysymlink");
         let src = dir.join("src");
         let dst = dir.join("dst");
@@ -1376,7 +1201,7 @@ mod tests {
     #[test]
     fn copy_tree_details_name_a_failed_file() {
         // A directory squatting the destination makes the
-        // file copy fail portably (the v29 test's shape, at
+        // file copy fail portably (the test's shape, at
         // copy_tree level): the failure is itemized with the
         // file's root-relative path and the captured error,
         // and the counters stay consistent with the details
@@ -1470,13 +1295,13 @@ mod tests {
 
     #[test]
     fn copy_tree_retries_once_over_a_readonly_destination() {
-        // a destination a
-        // partial earlier copy left read-only must not doom
-        // every retry. The stale read-only file is replaced
-        // by the fresh copy and counts as a copy, not a
-        // failure. (On hosts where the first copy already
-        // succeeds — e.g. a privileged test runner — the
-        // same outcome assertions hold trivially.)
+        // A destination a partial earlier copy left
+        // read-only must not doom every retry. The stale
+        // read-only file is replaced by the fresh copy and
+        // counts as a copy, not a failure. (On hosts where
+        // the first copy already succeeds — e.g. a
+        // privileged test runner — the same outcome
+        // assertions hold trivially.)
         let dir = scratch("retrypoison");
         let src = dir.join("src");
         let dst = dir.join("dst");

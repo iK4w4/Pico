@@ -1,11 +1,7 @@
-//! The nav-command vocabulary (0.41.0, Workstream B) —
-//! the strict protocol for every bookmarks/history
-//! gesture the chrome, the start page, and the history
-//! page can ask the shell to perform. It mirrors
-//! `core::dlcmd` (the downloads vocabulary) exactly in
-//! shape and discipline, because the two share the
-//! problem: untrusted page script must never be able to
-//! ask for more than its surface is allowed.
+//! It mirrors `core::dlcmd` (the downloads vocabulary) exactly
+//! in shape and discipline, because the two share the problem:
+//! untrusted page script must never be able to ask for more
+//! than its surface is allowed.
 //!
 //! Canonical wire body, identical on every surface:
 //!
@@ -210,15 +206,15 @@ impl NavCommand {
     /// The wire spelling (the log line's verb).
     pub fn name(&self) -> &'static str {
         match self {
-            NavCommand::BookmarkToggle => "bookmark-toggle",
-            NavCommand::BookmarkQuery => "bookmark-query",
-            NavCommand::BookmarksList => "bookmarks-list",
-            NavCommand::BookmarkRemove { .. } => "bookmark-remove",
-            NavCommand::HistoryList => "history-list",
-            NavCommand::HistorySearch { .. } => "history-search",
-            NavCommand::HistoryRemove { .. } => "history-remove",
-            NavCommand::HistoryClear => "history-clear",
-            NavCommand::SuggestionsQuery { .. } => "suggestions-query",
+            Self::BookmarkToggle => "bookmark-toggle",
+            Self::BookmarkQuery => "bookmark-query",
+            Self::BookmarksList => "bookmarks-list",
+            Self::BookmarkRemove { .. } => "bookmark-remove",
+            Self::HistoryList => "history-list",
+            Self::HistorySearch { .. } => "history-search",
+            Self::HistoryRemove { .. } => "history-remove",
+            Self::HistoryClear => "history-clear",
+            Self::SuggestionsQuery { .. } => "suggestions-query",
         }
     }
 }
@@ -241,10 +237,10 @@ pub enum NavDeny {
 impl NavDeny {
     pub fn as_str(&self) -> &'static str {
         match self {
-            NavDeny::Malformed => "malformed",
-            NavDeny::WrongKind => "wrong-kind",
-            NavDeny::UnknownAction => "unknown-action",
-            NavDeny::BadArgs => "bad-args",
+            Self::Malformed => "malformed",
+            Self::WrongKind => "wrong-kind",
+            Self::UnknownAction => "unknown-action",
+            Self::BadArgs => "bad-args",
         }
     }
 }
@@ -340,7 +336,7 @@ pub fn parse_nav_body(raw: &str) -> Result<NavCommand, NavDeny> {
 /// carries `how`/`href` and must fall through to the
 /// observer parser untouched.
 ///
-/// the check is STRUCTURAL
+/// The check is STRUCTURAL
 /// now — trim, require `{`, parse the Value, require
 /// `kind == "nav"` AND an `action` key present. The
 /// substring version swallowed honest bodies: an
@@ -413,7 +409,7 @@ mod tests {
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), NAV_COMMANDS.len(), "verb names unique");
-        assert_eq!(NAV_COMMANDS.len(), 9, "the 0.41.0 nav vocabulary");
+        assert_eq!(NAV_COMMANDS.len(), 9, "the nav vocabulary");
         for spec in NAV_COMMANDS {
             assert_eq!(spec_for(spec.name).map(|s| s.name), Some(spec.name));
             assert!(!spec.surfaces.is_empty(), "{} has a surface", spec.name);
@@ -529,11 +525,10 @@ mod tests {
         ));
         assert!(!looks_like_nav_body(r#"{"kind":"dl","action":"list"}"#));
         assert!(!looks_like_nav_body("not json"));
-        // an honest observer
-        // note from a page titled exactly "action" is NOT
-        // a command — the word is a title VALUE, not a
-        // top-level action key (the substring prefilter
-        // swallowed this note).
+        // An honest observer note from a page titled
+        // exactly "action" is NOT a command — the word is
+        // a title VALUE, not a top-level action key (the
+        // substring prefilter swallowed this note).
         assert!(!looks_like_nav_body(
             r#"{"kind":"nav","how":"push","href":"https://example.com/","title":"action"}"#
         ));

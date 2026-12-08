@@ -1,7 +1,3 @@
-//! 0.41.0 (Workstream C) — movable tabs: the parts of
-//! the feature the GUI cannot prove on this host, pinned
-//! at the levels that CAN run here.
-//!
 //! - The reorder math and the new-Pico plan are pure
 //!   `core::tabcmd` functions; their unit tests live in
 //!   the module. These integration tests re-check the
@@ -232,18 +228,11 @@ fn source_scan_new_pico_is_a_new_process_with_an_honest_close() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// 0.41.1 — Front C: facts assembly, query secrets, tab id 0
-// ---------------------------------------------------------------------------
-
 #[test]
 fn facts_assembly_classifies_the_localhost_alias_as_local_server() {
-    // AUDIT 0.41.1 (Front C F1): the tab sits on Pico's
-    // own file server under its LOCALHOST alias — no
-    // root id on the tab, no exact root match (the alias
-    // spelling is not the 127.0.0.1 prefix). Through
-    // 0.41.0 this was "plain web": Move to New Window,
-    // token URL on argv, original closed, dead page.
+    // The tab sits on Pico's own file server under its
+    // LOCALHOST alias — no root id on the tab, no exact root
+    // match (the alias spelling is not the 127.0.0.1 prefix).
     use pico_core::core::tabcmd::{new_pico_facts_for, NewPicoPlan};
     let facts = new_pico_facts_for(
         "http://localhost:49152/r/TOKEN123/page.html",
@@ -285,7 +274,6 @@ fn facts_assembly_classifies_the_localhost_alias_as_local_server() {
 
 #[test]
 fn query_and_fragment_secrets_are_never_offered() {
-    // AUDIT 0.41.1 (Front C F2).
     use pico_core::core::tabcmd::{has_query_secret, new_pico_facts_for, NewPicoPlan};
     for u in [
         "https://example.com/cb?token=abc",
@@ -315,12 +303,8 @@ fn query_and_fragment_secrets_are_never_offered() {
 
 #[test]
 fn tab_id_zero_is_refused_by_the_tab_parser() {
-    // AUDIT 0.41.1 (Front E F5).
     use pico_core::core::tabcmd::{parse_tab_body, TabDeny};
     for body in [
-        // AUDIT 0.41.3: the move body names its neighbour
-        // (`before`) — the 0.41.1 body carried the gap
-        // field `to`, which the parser no longer knows.
         r#"{"kind":"tab","action":"move","tab":0,"before":1}"#,
         r#"{"kind":"tab","action":"move-step","tab":0,"dir":-1}"#,
         r#"{"kind":"tab","action":"open-in-new-pico","tab":0}"#,
@@ -329,9 +313,6 @@ fn tab_id_zero_is_refused_by_the_tab_parser() {
     }
 }
 
-/// Revamp 02 R1: the closed-tab stack through the public
-/// surface — bounded, LIFO, screened by the new-Pico
-/// plan, and the reopen verb parses argument-free.
 #[test]
 fn closed_stack_public_surface() {
     let mut stack = ClosedTabStack::new();
@@ -364,7 +345,7 @@ fn closed_stack_public_surface() {
     );
 }
 
-/// Source pin (revamp 02 R1): the shell's close path
+/// Source pin: the shell's close path
 /// records through the core screen, the new-Pico move
 /// suppresses its record, and the reopen routes through
 /// add_tab + the one reorder path.

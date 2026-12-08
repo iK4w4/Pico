@@ -2,28 +2,13 @@
 //! WebView2 browser-argument string, the media-response probe
 //! classification, and the profile-persistence witnesses.
 //!
-//! History: v18 pinned the UA (previously the runtime default
-//! went out unpinned and unlogged), pinned the browser args in
-//! source (previously whatever wry substituted invisibly), and
-//! added the response probe so a "Video unavailable" player
-//! leaves Pico-side evidence. v22 changes the UA's FORM:
-//!
-//! **The v22 UA change.** v18–v21 composed the
-//! Edge-token form (`… Chrome/{v} Safari/537.36 Edg/{v}`). The
-//! user's pico.log proved anonymous YouTube playback is refused
-//! server-side on his egress (403 `server-refusal` on main
-//! formats) — that part is YouTube's trust decision and Pico
-//! does not circumvent it. But the same fingerprint class also
-//! breaks the fallback the user asked for — *logging in*: Google
-//! sign-in refuses browser contexts it identifies as embedded or
-//! non-standard ("This browser or app may not be secure"), and
-//! an `Edg/`-token UA emitted by a WebView2 host is precisely
-//! such a signal. v22 therefore composes the standard **desktop
-//! Chrome** form with the runtime's major version
-//! (`Chrome/{major}.0.0.0` — Chrome's own UA freezes the minor
-//! components to zero). This is a compatibility statement, not a
-//! disguise: the string is what a stock desktop Chrome sends,
-//! it carries no Pico token, and it is logged at startup.
+//! The user's pico.log proved anonymous YouTube playback is
+//! refused server-side on his egress (403 `server-refusal` on
+//! main formats) — that part is YouTube's trust decision and
+//! Pico does not circumvent it. This is a compatibility
+//! statement, not a disguise: the string is what a stock desktop
+//! Chrome sends, it carries no Pico token, and it is logged at
+//! startup.
 //!
 //! Everything here is pure and host-testable; the GUI layer only
 //! wires the results into wry/webview2-com calls.
@@ -88,12 +73,7 @@ pub fn compose_user_agent(runtime_version: Option<&str>) -> String {
 }
 
 /// The additional browser arguments Pico passes to WebView2,
-/// pinned in source. Before v18 this string was
-/// whatever wry 0.53.5 substituted when the app set none; the
-/// pinned value is byte-identical to that substituted default —
-/// pinning changes *visibility*, not behavior — and
-/// [`args_are_media_safe`] keeps any future edit inside the
-/// media-safe allowlist.
+/// pinned in source.
 ///
 /// The SAME string must be set on every WebView builder: all of
 /// Pico's WebViews share one user-data folder, and WebView2
@@ -129,7 +109,7 @@ pub fn args_are_media_safe(args: &str) -> bool {
     })
 }
 
-/// The profile-persistence witness (v22): does the
+/// The profile-persistence witness: does the
 /// pinned WebView2 profile folder already hold a cookies
 /// database? Existence ONLY — the file's contents are never
 /// read, parsed, or logged. WebView2 keeps cookies at
@@ -166,17 +146,9 @@ pub struct MediaProbeTarget {
 /// URLs carry tokens there — and the probe logs hosts and
 /// statuses only, never the URI).
 ///
-/// through 0.41.2 this
-/// function hand-rolled its own path matcher, and the
-/// two had drifted apart — the probe's was case-SENSITIVE,
-/// never percent-decoded, and knew no extensions, so a
-/// stream Lite recognized (`/VIDEO.MP4`, `/video%70layback`,
-/// any `.m3u8`) was invisible to the probe whose whole job
-/// is classifying "Video unavailable" reports. The probe
-/// now IS the lite definition, plus the googlevideo host
-/// rule (which stays probe-only, with this function's
-/// existing host handling: userinfo dropped, trailing
-/// dot trimmed, case folded).
+/// The probe is the lite definition plus the googlevideo host
+/// rule (probe-only, with this function's host handling:
+/// userinfo dropped, trailing dot trimmed, case folded).
 pub fn probe_target(uri: &str) -> Option<MediaProbeTarget> {
     let (_, rest) = uri.split_once("://")?;
     let authority_end = rest
@@ -226,18 +198,18 @@ pub enum MediaClass {
 impl MediaClass {
     pub fn label(self) -> &'static str {
         match self {
-            MediaClass::StreamServed => "served",
-            MediaClass::ServerRefusal => "server-refusal",
-            MediaClass::TransportFailure => "transport",
-            MediaClass::Unexpected(_) => "unexpected",
+            Self::StreamServed => "served",
+            Self::ServerRefusal => "server-refusal",
+            Self::TransportFailure => "transport",
+            Self::Unexpected(_) => "unexpected",
         }
     }
 }
 
 pub fn classify_media_status(status: Option<i32>) -> MediaClass {
     match status {
-        Some(200) | Some(206) => MediaClass::StreamServed,
-        Some(401) | Some(403) => MediaClass::ServerRefusal,
+        Some(200 | 206) => MediaClass::StreamServed,
+        Some(401 | 403) => MediaClass::ServerRefusal,
         Some(0) | None => MediaClass::TransportFailure,
         Some(other) => MediaClass::Unexpected(other),
     }
@@ -259,16 +231,11 @@ pub struct MediaProbeBudget {
 
 impl MediaProbeBudget {
     pub fn new() -> Self {
-        MediaProbeBudget {
+        Self {
             used: HashMap::new(),
         }
     }
 
-    /// Forget a closed tab's budget
-    /// through 0.32 nothing ever removed an entry, so the map
-    /// grew by one per tab ever opened, for the whole
-    /// session — and a recycled tab id inherited a stranger's
-    /// spent budget.
     pub fn forget_tab(&mut self, tab: u64) {
         self.used.remove(&tab);
     }
@@ -303,7 +270,7 @@ mod tests {
 
     #[test]
     fn cookies_db_witness_checks_both_locations() {
-        let dir = std::env::temp_dir().join(format!("pico-v23-media-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("pico-media-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         assert!(!cookies_db_present(&dir));
         let net = dir.join("Default").join("Network");

@@ -1,15 +1,6 @@
-//! New-window routing matrix (AUDIT V22-10/15).
+//! New-window routing matrix.
 //!
-//! Pico v21 and earlier denied EVERY `window.open` /
-//! `target=_blank` request from content (the handler was a flat
-//! `NewWindowResponse::Deny`), which broke full-page sign-in
-//! flows — Google/YouTube sign-in among them — that open their
-//! credential step in a new window. v22 routes the request
-//! through the pure decision in `core::addr::route_new_window`:
-//! allowlisted http/https (and the start page) open in a NEW
-//! TAB, internal action URLs are denied (actions belong to the
-//! gated start-page dispatch only), and every other scheme is
-//! denied. These tests pin the whole matrix without a window.
+//! These tests pin the whole matrix without a window.
 
 use pico_core::core::addr::{route_new_window, NewWindowRoute};
 
@@ -48,8 +39,6 @@ fn ordinary_web_popups_open_in_a_new_tab() {
 
 #[test]
 fn the_signin_shaped_popup_opens() {
-    // The exact shape that failed in v21: a YouTube/Google
-    // sign-in continuation opened via window.open.
     let u = opens("https://accounts.google.com/v3/signin/identifier?flowName=WebLiteSignIn");
     assert!(u.starts_with("https://accounts.google.com/"));
 }
@@ -57,19 +46,17 @@ fn the_signin_shaped_popup_opens() {
 #[test]
 fn the_start_page_may_open_as_a_tab() {
     assert_eq!(opens("pico://start"), "pico://start");
-    // wry's folded spelling normalizes to the same tab.
+    // Wry's folded spelling normalizes to the same tab.
     assert_eq!(opens("https://pico.start/"), "pico://start");
 }
 
 #[test]
 fn the_downloads_page_may_not_open_as_a_tab() {
-    // AUDIT 0.40.1: the downloads page renders the user's
-    // download history (names, hosts) — a web page must not
-    // mint a tab showing it. Through 0.35.1 the downloads
-    // spellings rode the shared navigation allowlist into
-    // OpenTab. (The page's ACTIONS from such a tab were
-    // already dead at the page gate, which requires the
-    // app's own is_downloads flag; this closes the display.)
+    // The downloads page renders the user's download history
+    // (names, hosts) — a web page must not mint a tab showing
+    // it. (The page's ACTIONS from such a tab were already
+    // dead at the page gate, which requires the app's own
+    // is_downloads flag; this closes the display.)
     for u in [
         "pico://downloads",
         "pico://downloads/",
@@ -78,9 +65,6 @@ fn the_downloads_page_may_not_open_as_a_tab() {
     ] {
         assert_eq!(denies(u), "internal-page", "url: {u}");
     }
-    // The chrome document is not a page-mintable tab either
-    // (it was never in the allowlist — the fallthrough's
-    // reason, unchanged).
     assert_eq!(denies("pico://chrome"), "scheme-not-allowed");
 }
 
@@ -143,9 +127,6 @@ fn routing_never_produces_a_url_outside_the_allowlist() {
 
 #[test]
 fn the_shell_wires_the_pure_router_and_logs_decisions() {
-    // Source pins: the event arm must call the pure function
-    // (not re-implement the policy inline, as v21 did) and must
-    // log both outcomes.
     let app = {
         let root = env!("CARGO_MANIFEST_DIR");
         let mut out = String::new();

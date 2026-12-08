@@ -1,10 +1,3 @@
-//! Asset-integrity tests (AUDIT V14-1): the FINAL assembled chrome
-//! and start-page HTML — the exact bytes the runtime serves through
-//! the `pico://` protocol — must be complete, self-contained pages.
-//! v13's black chrome shipped because nothing ever asserted on the
-//! assembled output; these tests exist so a broken assembly fails
-//! the build instead of failing silently on the user's screen.
-
 use pico_core::core::assets::{
     assemble_chrome_html, assemble_downloads_html, assemble_history_html, assemble_start_html,
     extract_inline_scripts, CHROME_TEMPLATE, CSS_TOKEN, DOWNLOADS_TEMPLATE, HISTORY_TEMPLATE,
@@ -81,13 +74,13 @@ fn start_final_html_is_complete() {
     );
 }
 
-/// REMASTER (03-F6): the display version is single-sourced.
-/// Every assembled page carries the current DISPLAY_VERSION
-/// (in at least the two spots each page paints it), no
-/// version token survives assembly, and NO raw template
-/// carries the version as a hand-maintained literal — the
-/// templates hold only the token, so a version bump cannot
-/// leave a stale literal painted on any page.
+/// The display version is single-sourced. Every assembled
+/// page carries the current DISPLAY_VERSION (in at least
+/// the two spots each page paints it), no version token
+/// survives assembly, and NO raw template carries the
+/// version as a hand-maintained literal — the templates
+/// hold only the token, so a version bump cannot leave a
+/// stale literal painted on any page.
 #[test]
 fn assembled_pages_carry_the_display_version_and_no_stale_literal() {
     let pages = [
@@ -125,13 +118,8 @@ fn assembled_pages_carry_the_display_version_and_no_stale_literal() {
     }
 }
 
-/// 0.41.2 favicon contract, assembled-page half: the
-/// icon slots ship in all three rendering surfaces, the
-/// letter/glyph fallbacks ship beside them, and the
-/// transport stays the CSP the pages already had
-/// (`img-src data:` — no widening, no icon route). The
-/// core half (keying, bounds, the shell wiring) is
-/// pinned in tests/icon_pair.rs.
+/// The core half (keying, bounds, the shell wiring) is pinned
+/// in tests/icon_pair.rs.
 #[test]
 fn favicon_slots_ship_in_the_assembled_pages() {
     let start = assemble_start_html("{}");
@@ -170,17 +158,15 @@ fn favicon_slots_ship_in_the_assembled_pages() {
 }
 
 /// Syntax-check every inline script with node's parser when node is
-/// available. (node --check validates syntax only; behavior is
-/// covered by the DOM test in scripts/dom_test.mjs when jsdom is
-/// installed, and by these structural assertions otherwise.)
+/// available. (`node --check` validates syntax only; behavior is
+/// covered by the structural assertions in this suite.)
 #[test]
 fn inline_scripts_parse_under_node() {
     let pages = [
         ("chrome", assemble_chrome_html()),
         ("start", assemble_start_html("{}")),
-        // 0.41.1: the downloads and history pages' scripts
-        // join the syntax check (their behavior is covered
-        // by the DOM suite).
+        // The downloads and history pages' scripts join the
+        // syntax check.
         (
             "downloads",
             pico_core::core::assets::assemble_downloads_html("{}"),
@@ -196,8 +182,8 @@ fn inline_scripts_parse_under_node() {
         assert!(!scripts.is_empty(), "{name} page has no inline script");
         let Some(node) = &node else { continue };
         for (i, script) in scripts.iter().enumerate() {
-            let path =
-                std::env::temp_dir().join(format!("pico-v20-{name}-{i}-{}.js", std::process::id()));
+            let path = std::env::temp_dir()
+                .join(format!("pico-page-{name}-{i}-{}.js", std::process::id()));
             std::fs::write(&path, script).expect("write temp script");
             let out = std::process::Command::new(node)
                 .arg("--check")
@@ -214,7 +200,7 @@ fn inline_scripts_parse_under_node() {
     }
 }
 
-/// v15 branding contract: the author's mark is on both pages, the
+/// The author's mark is on both pages, the
 /// social chips are wired by enum name only, and the two destination
 /// URLs appear NOWHERE in either page — they live exclusively as
 /// constants in Rust (`SocialSite::url`), so no page content can
@@ -281,12 +267,8 @@ fn branding_is_present_and_enum_wired() {
     }
 }
 
-/// v16 header contract: the merged single-row header and the
-/// feather, as assembled — and the CSS side of the geometry must
-/// agree with the single source of truth in `core::layout` (the
-/// dual-height-definition class is what sank the C# v9 chrome).
 #[test]
-fn header_structure_is_the_v20_contract() {
+fn header_structure_is_contract() {
     use pico_core::core::layout::{CHROME_H, FEATHER_H, SOLID_H};
     let html = assemble_chrome_html();
 
@@ -344,10 +326,6 @@ fn header_structure_is_the_v20_contract() {
         "navbar solid stop must sit at SOLID_H − 40 ({} DIP)",
         SOLID_H as u32 - 40
     );
-    // The feather is a real gradient melt (surface color → nothing),
-    // with the baked shadow layer. v19: the shade comes from the
-    // --feather-shade token (per-theme); the v18 hardcoded black
-    // rgba must never come back (AUDIT D7).
     assert!(
         html.contains("linear-gradient(to bottom, var(--surface), transparent)"),
         "feather fade gradient missing"
@@ -358,7 +336,7 @@ fn header_structure_is_the_v20_contract() {
     );
     assert!(
         !html.contains("rgba(0, 0, 0, 0.22)"),
-        "the hardcoded v18 feather shade must not return"
+        "the old hardcoded feather shade must not return"
     );
     // The body is transparent (the controller is too — app.rs), so
     // the window's themed background is the failure color.
@@ -372,16 +350,12 @@ fn header_structure_is_the_v20_contract() {
         html.contains("min-width: 0; height: 40px"),
         "tab strip must opt out of the flex content floor"
     );
-    // shellwarn overlays the TOP of the chrome — it must never
+    // Shellwarn overlays the TOP of the chrome — it must never
     // reflow the 86 DIP geometry.
     assert!(
         html.contains("right: 0; top: 0; z-index: 99"),
         "shellwarn must be pinned to the top as an overlay"
     );
-    // v20 ONE SLAB (AUDIT N3): the top row paints the same
-    // material token the navbar's solid zone and the feather melt
-    // use, and the active tab is attached by the clipped-shadow +
-    // concave-fillet mechanism — not by a fill or a border.
     let style = chrome_style_block();
     assert!(
         rule_body(&style, "#topbar").contains("background: var(--surface)"),
@@ -436,10 +410,6 @@ fn rule_body(css: &str, selector: &str) -> String {
     clean[open + 1..close].to_string()
 }
 
-/// The declaration body of one generated theme block in the
-/// ASSEMBLED page CSS (v27: theme tokens are generated by
-/// core::themes and appended at assembly, so the blocks live
-/// in the assembled output, not in the raw style.css).
 fn theme_block(palette: &str, mode: &str) -> String {
     let css = assemble_chrome_html();
     let marker = format!("[data-palette=\"{palette}\"][data-theme=\"{mode}\"]");
@@ -452,7 +422,7 @@ fn theme_block(palette: &str, mode: &str) -> String {
 }
 
 /// The alpha component of an `rgba(...)` token value in `block`.
-/// Searches for the token's DEFINITION (`--token:`) — since v20 a
+/// Searches for the token's DEFINITION (`--token:`) — a
 /// theme block also contains var() REFERENCES to the token (e.g.
 /// --neu-focus references --focus-glow) before the definition.
 fn rgba_alpha(block: &str, token: &str) -> f64 {
@@ -491,10 +461,7 @@ fn px_literals(value: &str) -> Vec<f64> {
                 .parse()
                 .unwrap_or(f64::NAN);
             let unit: String = chars[i..].iter().take(2).collect();
-            let bare = !chars
-                .get(i)
-                .map(|c| c.is_alphabetic() || *c == '%')
-                .unwrap_or(false);
+            let bare = !chars.get(i).is_some_and(|c| c.is_alphabetic() || *c == '%');
             if unit == "px" || (num == 0.0 && bare) {
                 out.push(num);
             }
@@ -505,23 +472,18 @@ fn px_literals(value: &str) -> Vec<f64> {
     out
 }
 
-/// v19 alignment contract (AUDIT D3): every margin/padding/gap in
-/// the chrome CSS is drawn from the spacing scale
-/// {0, 2, 4, 6, 8, 12, 16}. The single documented exception —
-/// #navbar's geometry-derived vertical padding — is pinned
-/// exactly, neutralized, and the scan proceeds without it.
-/// The downloads popover used to carry four more exemptions
-/// (10px card padding, 8px/10px row padding, 5px row gap,
-/// -5px error-line absorption); those were folded back onto
-/// the scale, so the scan below needs no popover
-/// neutralizations at all.
+/// Every margin/padding/gap in the chrome CSS is drawn from the
+/// spacing scale {0, 2, 4, 6, 8, 12, 16}. The single documented
+/// exception — #navbar's geometry-derived vertical padding — is
+/// pinned exactly, neutralized, and the scan proceeds without
+/// it.
 #[test]
 fn chrome_spacing_stays_on_the_scale() {
     const SCALE: [f64; 7] = [0.0, 2.0, 4.0, 6.0, 8.0, 12.0, 16.0];
     let mut css = strip_comments(&chrome_style_block());
     assert!(
         css.contains("padding: 1px 12px 13px;"),
-        "the #navbar geometry padding changed shape (AUDIT D9 pins it)"
+        "the #navbar geometry padding changed shape"
     );
     css = css.replace("padding: 1px 12px 13px;", "padding: 12px;");
     let props = [
@@ -551,7 +513,7 @@ fn chrome_spacing_stays_on_the_scale() {
             checked += 1;
             assert!(
                 SCALE.contains(&n),
-                "spacing value {n}px in '{}' is outside the v19 scale {SCALE:?}",
+                "spacing value {n}px in '{}' is outside the scale {SCALE:?}",
                 chunk.trim()
             );
         }
@@ -559,7 +521,7 @@ fn chrome_spacing_stays_on_the_scale() {
     assert!(checked >= 20, "spacing scan saw too little ({checked})");
 }
 
-/// Text selection + caret (0.32.3): selected text in the
+/// Text selection + caret: selected text in the
 /// chrome is themed — the --selection token (an accent
 /// tint derived to keep --text at AA in core::themes)
 /// behind the theme's own text color, never the platform
@@ -588,7 +550,7 @@ fn selection_and_caret_are_themed() {
     );
 }
 
-/// The download toast's geometry (0.32.3) is a three-party
+/// The download toast's geometry is a three-party
 /// contract, same as the popover's: the CSS declaration,
 /// the DL_TOAST_* constants the app sizes the chrome rect
 /// with, and this pin must agree. The pill height is the
@@ -609,7 +571,7 @@ fn download_toast_matches_the_layout_contract() {
     ] {
         assert!(
             toast.contains(decl),
-            "#dl-toast lost '{decl}' (0.32.3 pins the toast geometry)"
+            "#dl-toast lost '{decl}' (the toast geometry is pinned)"
         );
     }
     assert!(
@@ -639,9 +601,9 @@ fn download_toast_matches_the_layout_contract() {
     }
 }
 
-/// v19 radius contract (AUDIT D4): border-radius values in the
-/// chrome come only from the shared --r-* tokens (or 50% for true
-/// circles, or 0), and the tokens themselves hold the scale.
+/// Border-radius values in the chrome come only from the shared
+/// --r-* tokens (or 50% for true circles, or 0), and the tokens
+/// themselves hold the scale.
 #[test]
 fn chrome_radii_come_from_the_token_scale() {
     let css = strip_comments(&chrome_style_block());
@@ -658,15 +620,12 @@ fn chrome_radii_come_from_the_token_scale() {
             assert!(
                 tok.starts_with("var(--r-") || tok == "50%" || tok == "0" || tok == "inherit",
                 "border-radius token '{tok}' is outside the radius system \
-                 (var(--r-*) tokens, 50%, 0, or 'inherit' — the v20 tab \
+                 (var(--r-*) tokens, 50%, 0, or 'inherit' — the tab \
                  shadow layer inherits its tab's radius by design)"
             );
         }
     }
     assert!(checked >= 8, "radius scan saw too little ({checked})");
-    // v24 consciously re-pins --r-lg/--r-xl at +2px (AUDIT
-    // V24-3 modern touch: softer cards/inputs); the small radii
-    // — and therefore the chrome geometry — are unchanged.
     for (name, val) in [
         ("--r-sm", "6px"),
         ("--r-md", "8px"),
@@ -681,22 +640,19 @@ fn chrome_radii_come_from_the_token_scale() {
     }
 }
 
-/// v20 focus contract (AUDIT v20 N4): the address well has NO
-/// border and focus draws NO outline and NO border — focus adds
-/// ONLY the --neu-focus glow (accent at <= 0.18 alpha) layered
-/// over the unchanged --neu-inset pair. The input itself never
-/// paints a ring (render pass 1 caught the shared :focus-visible
-/// shadow doing exactly that inside the pill).
+/// The input itself never paints a ring (render pass 1 caught
+/// the shared :focus-visible shadow doing exactly that inside
+/// the pill).
 #[test]
 fn address_focus_is_a_shadow_only_glow() {
     let html = assemble_chrome_html();
     assert!(
         !html.contains("outline: 2px solid var(--accent)"),
-        "the v18 full-alpha focus hoop must not return"
+        "the full-alpha focus hoop must not return"
     );
     assert!(
         !html.contains("border: 1px solid transparent"),
-        "the v19 pre-allocated focus border must not return"
+        "the pre-allocated focus border must not return"
     );
     let style = chrome_style_block();
     let wrap = rule_body(&style, "#addr-wrap");
@@ -709,9 +665,6 @@ fn address_focus_is_a_shadow_only_glow() {
         "addr focus must cross-fade its shadow in 120ms"
     );
     let focus = rule_body(&style, "#addr-wrap:focus-within");
-    // v27 re-pin (AUDIT V27-A3): the focus layer gains the
-    // theme's --glow on top of the v20 inset+focus pair — the
-    // address bar is one of the approved glow sites.
     assert!(
         focus.contains("box-shadow: var(--neu-inset), var(--neu-focus), var(--glow)"),
         "focus must layer the glow over the resting inset pair, got: {focus}"
@@ -739,10 +692,10 @@ fn address_focus_is_a_shadow_only_glow() {
     }
 }
 
-/// v19 control contract (AUDIT D2/D4): icon buttons share one
-/// 30x30 box and the --r-md radius; caption buttons are 38 wide;
-/// no per-button glyph-size overrides survive; both rows' content
-/// starts on the shared 12 DIP page inset.
+/// Icon buttons share one 30x30 box and the --r-md radius;
+/// caption buttons are 38 wide; no per-button glyph-size
+/// overrides survive; both rows' content starts on the shared 12
+/// DIP page inset.
 #[test]
 fn chrome_controls_share_one_box_and_glyph_size() {
     let style = chrome_style_block();
@@ -784,15 +737,11 @@ fn token_value(block: &str, token: &str) -> String {
     rest[..end].trim().to_string()
 }
 
-/// v20 theme parity, generalized by v27 (AUDIT V27-A): EVERY
-/// palette × mode block defines the full derived token set
-/// and the ONE MATERIAL rule holds in each: --bg and
-/// --surface are the same color, so page, slab and elements
-/// are one material. The --neu-* shadow GEOMETRY moved to the
-/// shared :root (it only composes the per-theme tints), and
-/// is asserted there once.
+/// The --neu-* shadow GEOMETRY moved to the shared :root (it
+/// only composes the per-theme tints), and is asserted there
+/// once.
 #[test]
-fn both_themes_define_the_v20_token_set() {
+fn both_themes_define_token_set() {
     for p in pico_core::core::themes::PALETTES {
         for mode in ["light", "dark"] {
             let block = theme_block(p.id, mode);
@@ -881,8 +830,7 @@ fn declarations(css: &str) -> Vec<(String, String)> {
 }
 
 /// Cut the FIRST rule matching `selector` out of a CSS text
-/// (selector through its closing brace). Returns the input
-/// unchanged when the selector is absent.
+/// (selector through its closing brace).
 fn remove_rule(css: &str, selector: &str) -> String {
     let Some(at) = css.find(selector) else {
         return css.to_string();
@@ -895,12 +843,11 @@ fn remove_rule(css: &str, selector: &str) -> String {
     format!("{}{}", &css[..at], &css[close + 1..])
 }
 
-/// v20 no-borders contract (AUDIT N5): in the neumorphic material,
-/// NO border draws a shape. Every border declaration in the
-/// shipped CSS must be the `none` reset — with ONE allowlisted
-/// exception: the loading spinner's ring (.tab .spin), a
-/// functional progress indicator whose border IS its rendering,
-/// removed here by exact selector before the scan.
+/// Every border declaration in the shipped CSS must be the
+/// `none` reset — with ONE allowlisted exception: the loading
+/// spinner's ring (.tab .spin), a functional progress indicator
+/// whose border IS its rendering, removed here by exact
+/// selector before the scan.
 #[test]
 fn no_border_draws_a_shape_anywhere() {
     for (name, css) in all_css_sources() {
@@ -923,19 +870,15 @@ fn no_border_draws_a_shape_anywhere() {
             assert!(
                 value == "none" || value == "0",
                 "{name}: border declaration '{prop}: {value}' draws a shape — \
-                 v20 controls are shaped by shadow only (AUDIT N5)"
+                 controls are shaped by shadow only"
             );
         }
     }
 }
 
-/// v20 shadow-vocabulary contract (AUDIT N2): EVERY box-shadow
-/// declaration in the shipped CSS is composed solely of --neu-*
-/// token references (or is `none`). A raw shadow literal — the
-/// way v19's pages each hand-rolled their own pairs — fails here.
-/// v27 amendment (AUDIT V27-A3): the two GLOW tokens are the
-/// second sanctioned shadow vocabulary — the accent layer the
-/// glow contract sites compose over the neumorphic base.
+/// The two GLOW tokens are the second sanctioned shadow
+/// vocabulary — the accent layer the glow contract sites compose
+/// over the neumorphic base.
 #[test]
 fn every_box_shadow_references_a_neu_token() {
     let mut checked = 0usize;
@@ -966,19 +909,12 @@ fn every_box_shadow_references_a_neu_token() {
     );
 }
 
-/// v20 focus contract, global half (AUDIT N4): no `outline`
-/// declaration anywhere carries a visible style — focus is
-/// drawn by the shadow system only — and no `outline-offset`
-/// survives from the outline era.
 #[test]
 fn focus_treatment_uses_no_outline() {
     for (name, css) in all_css_sources() {
         for (prop, value) in declarations(&css) {
             if prop == "outline" {
-                assert_eq!(
-                    value, "none",
-                    "{name}: outline must be none in v20, got '{value}'"
-                );
+                assert_eq!(value, "none", "{name}: outline must be none, got '{value}'");
             }
             assert!(
                 prop != "outline-offset",
@@ -988,14 +924,14 @@ fn focus_treatment_uses_no_outline() {
     }
 }
 
-/// v24 icon assets (AUDIT V24-1): the runtime RGBA is exactly
+/// The runtime RGBA is exactly
 /// 64x64x4; the .ico the resource compiler consumed is a real
 /// multi-frame ICO of PNG-compressed images; and the .rc that
 /// produced the checked-in .res names ONLY an icon — no
 /// manifest, no version info, nothing else to give an
 /// activation context.
 #[test]
-fn v24_icon_assets_are_well_formed() {
+fn icon_assets_are_well_formed() {
     use pico_core::core::assets::{ICON_RGBA_64, ICON_SIZE};
     assert_eq!(ICON_SIZE, 64);
     assert_eq!(
@@ -1028,16 +964,12 @@ fn v24_icon_assets_are_well_formed() {
     assert!(rc.contains("ICON"), "the .rc must declare the icon");
     assert!(
         !rc.contains("MANIFEST") && !rc.contains("VERSIONINFO") && !rc.contains("RT_MANIFEST"),
-        "the .rc must contain NOTHING but the icon (AUDIT V24-1)"
+        "the .rc must contain NOTHING but the icon"
     );
 }
 
-/// v24 start-page structure (AUDIT V24-2/3): the reorganized
-/// placement — compact hero, services first, recents (with its
-/// management controls) next, the drop hint attached to the
-/// file-opening cluster, and the byline demoted to the footer.
 #[test]
-fn start_page_v24_layout_and_recents_controls() {
+fn start_page_layout_and_recents_controls() {
     let html = assemble_start_html("{}");
     let at = |needle: &str| {
         html.find(needle)
@@ -1064,12 +996,7 @@ fn start_page_v24_layout_and_recents_controls() {
     );
     // The byline lives in the footer zone now.
     let byline = at("class=\"byline\"");
-    assert!(
-        byline > footer,
-        "the byline must be inside the footer zone (v24)"
-    );
-    // Recents management controls exist, with the exact legacy
-    // action-URL hrefs the fallback transport dispatches on.
+    assert!(byline > footer, "the byline must be inside the footer zone");
     for id in [
         "recents-head",
         "recents-count",
@@ -1096,24 +1023,13 @@ fn start_page_v24_layout_and_recents_controls() {
     );
 }
 
-// ---- AUDIT V26 (D8): the user-supplied palette ----
-
 /// The six user-supplied hexes ARE the two materials: dark is
 /// built on the near-black violet, light is its mirror on the
 /// pale lavender, and the accents are the palette's own steps.
 /// These pins make a future theme edit argue with the test
 /// suite before it argues with the user's screenshot.
-///
-/// v27 re-pin (AUDIT V27-A4): under the ONE derivation, violet
-/// dark still recovers v26's exact material/text/accent —
-/// but the light surface is now the documented derivation of
-/// the same palette (slot5 lifted toward white 0.30 →
-/// #D9D4EB, and light text is slot1 #0E0B1D per the uniform
-/// mapping; v26's hand-set #C9C2E3 base / #2A1E4D text were
-/// the theme's own exception). Nothing else about v26's
-/// look changed: accents, shadows and geometry carry over.
 #[test]
-fn v26_palette_materials_and_accents() {
+fn palette_materials_and_accents() {
     let dark = theme_block("violet", "dark");
     assert_eq!(token_value(&dark, "--bg:"), "#0E0B1D");
     assert_eq!(token_value(&dark, "--surface:"), "#0E0B1D");
@@ -1126,7 +1042,7 @@ fn v26_palette_materials_and_accents() {
     assert_eq!(token_value(&light, "--accent:"), "#5A3B8C");
 }
 
-/// Derivation equality (AUDIT V27-A5): every generated block
+/// Derivation equality: every generated block
 /// in the shipped pages carries EXACTLY the values
 /// core::themes::derive computes — the derivation is re-run
 /// here from the table, so a hand-edit to a shipped value (or
@@ -1151,17 +1067,8 @@ fn generated_blocks_equal_the_derivation() {
     }
 }
 
-/// Palette purity: the OLD base/accent hexes must never
-/// reappear in the shipped style assets (style.css is injected
-/// into both pages, so scanning it plus the two page sources
-/// covers every shipped style). v27 generalizes the scan
-/// (AUDIT V27-A5): every hex literal in the shipped styles
-/// must be a palette slot, a derived value, or one of the
-/// functional constants below (QR matrix, the native-failure
-/// strip red, and the two service-brand hover tints) — no
-/// other color may sneak in as a literal.
 #[test]
-fn v26_palette_purity_no_old_hexes() {
+fn palette_purity_no_old_hexes() {
     let chrome = assemble_chrome_html();
     let start = assemble_start_html("{}");
     for (name, text) in [
@@ -1231,13 +1138,13 @@ fn v26_palette_purity_no_old_hexes() {
     }
 }
 
-/// Glow contract (AUDIT V27-A3): the --glow layer appears at
+/// Glow contract: the --glow layer appears at
 /// EXACTLY the approved sites and nowhere else — the address
 /// bar when focused, the active tab's top edge, the brand
 /// mark, icon buttons on hover, the filter/teleport/palette
 /// buttons in their active state, the picker cards, the
-/// start page's primary cards on hover, (0.30) the
-/// savings band's tiles on hover, and (0.32) the Downloads
+/// start page's primary cards on hover, the
+/// savings band's tiles on hover, and the Downloads
 /// button while its panel is open. Resting surfaces never
 /// glow (that would kill the material).
 #[test]
@@ -1277,10 +1184,6 @@ fn glow_lives_only_at_the_approved_sites() {
         rule_body(&start, ".card:hover").contains("var(--glow)"),
         "start cards must glow on hover"
     );
-    // Round 3 (fresh-eyes F9): the savings tiles are NOT an
-    // approved glow site any more — they have no click action,
-    // so their hover must not borrow the clickable cards' lift
-    // and glow; a purely tonal shift is all they get.
     assert!(
         !rule_body(&start, ".stat-tile:hover").contains("var(--glow)"),
         "savings tiles must not glow on hover (they are not clickable)"
@@ -1295,13 +1198,13 @@ fn glow_lives_only_at_the_approved_sites() {
     );
 }
 
-/// Rearrangement contract (AUDIT V27-B): the address row's
-/// controls stand in the v27 cluster order — navigation left
+/// Rearrangement contract: the address row's
+/// controls stand in the cluster order — navigation left
 /// of the bar, filters right of it, send/appearance last —
 /// separated by groove markers, and the counter badges
 /// collapse before anything can overflow at min width.
 #[test]
-fn navbar_clusters_stand_in_v27_order() {
+fn navbar_clusters_stand_in_order() {
     let html = assemble_chrome_html();
     let nav_at = html.find("id=\"navbar\"").expect("navbar exists");
     let nav = &html[nav_at..];
@@ -1323,10 +1226,7 @@ fn navbar_clusters_stand_in_v27_order() {
         let at = nav
             .find(id)
             .unwrap_or_else(|| panic!("{id} missing from navbar"));
-        assert!(
-            i == 0 || at > last,
-            "{id} stands out of the v27 cluster order"
-        );
+        assert!(i == 0 || at > last, "{id} stands out of the cluster order");
         last = at;
     }
     assert_eq!(
@@ -1386,12 +1286,6 @@ fn lane_c_polish_pins() {
     assert!(rule_body(&style, "#dl-toast").contains("top: 80px"));
 }
 
-/// Round-3 strip remake (Shape B) + fresh-eyes chrome pins: the
-/// strip is shrink-to-fit with a definite tab basis and the
-/// window controls absorb the free space; edge fillets get
-/// their full 12px; badge pills are height-pinned; the strip
-/// translates vertical wheel input; the Home tooltip carries
-/// its shortcut.
 #[test]
 fn round3_strip_and_chrome_pins() {
     let style = chrome_style_block();
@@ -1432,4 +1326,48 @@ fn round3_strip_and_chrome_pins() {
         html.contains("title=\"Start page (Alt+Home)\""),
         "the Home button tooltip must advertise Alt+Home"
     );
+}
+
+/// Every script Pico injects into web pages (the Shield's scriptlet,
+/// cosmetic and collapse layers, the Lite gate, the navigation
+/// observer) must parse, compiled from the real-shaped synthetic
+/// filter lists. Skipped when node is not installed.
+#[test]
+fn injected_page_scripts_parse_under_node() {
+    use pico_core::core::{filterpipe, ipc, shield::ShieldEngine};
+    let Some(node) = which_node() else { return };
+    let lists = [
+        include_str!("fixtures/easylist-synthetic.txt"),
+        include_str!("fixtures/easyprivacy-synthetic.txt"),
+        include_str!("fixtures/ublock-filters-synthetic.txt"),
+        include_str!("fixtures/ublock-privacy-synthetic.txt"),
+    ];
+    let engine = ShieldEngine::compile(&lists);
+    let (document, _) = engine.build_document_script(344_000, 344_000);
+    let (cosmetic, _, _) = engine.build_cosmetic_script(344_000);
+    let scripts = [
+        ("document", document),
+        ("cosmetic", cosmetic),
+        ("collapse", filterpipe::COLLAPSE_RUNTIME.to_string()),
+        ("lite-gate", filterpipe::LITE_GATE_RUNTIME.to_string()),
+        ("lite-document", filterpipe::lite_document_script()),
+        ("nav-observer", ipc::NAV_OBSERVER_SCRIPT.to_string()),
+    ];
+    for (name, script) in scripts {
+        assert!(!script.trim().is_empty(), "{name} script is empty");
+        let path =
+            std::env::temp_dir().join(format!("pico-inject-{name}-{}.js", std::process::id()));
+        std::fs::write(&path, &script).expect("write temp script");
+        let out = std::process::Command::new(&node)
+            .arg("--check")
+            .arg(&path)
+            .output()
+            .expect("run node --check");
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            out.status.success(),
+            "node --check failed for the {name} script: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }

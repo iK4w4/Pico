@@ -1,5 +1,3 @@
-//! 0.34 Law 3 — the JS/Rust downloads pair test.
-//!
 //! `core::dlcmd::DL_COMMANDS` is the SINGLE vocabulary for
 //! every downloads command on every surface, and the JS in
 //! `assets/chrome.html`, `assets/downloads.html`,
@@ -16,7 +14,7 @@
 //! It MUST fail if someone adds a verb to the table
 //! without a JS emitter, or adds a JS emitter for a verb
 //! that is not in the table — that failure is the point:
-//! the 0.33 split (chrome snake_case commands in
+//! the split (chrome snake_case commands in
 //! `core::ipc`, page kebab verbs in `core::dlaction`, ad-hoc
 //! arms in `app.rs`) drifted precisely because nothing
 //! paired the sides.
@@ -242,7 +240,7 @@ fn every_surfaced_table_verb_is_emitted() {
 #[test]
 fn no_legacy_download_command_spellings() {
     // The chrome `Command` spellings W2 deleted from
-    // core::ipc in the 0.34 rebuild. As QUOTED command
+    // core::ipc in the rebuild. As QUOTED command
     // strings they must not survive in any of the four
     // files — the canonical bodies name kebab verbs now.
     const LEGACY_QUOTED: &[&str] = &[
@@ -301,7 +299,7 @@ fn no_legacy_download_command_spellings() {
 
 #[test]
 fn per_file_emissions_stay_on_their_surface() {
-    // AUDIT 0.40.1: the app transports now enforce the
+    // The app transports now enforce the
     // surface table, so each surface's OWN sender file may
     // only emit verbs that surface allows. (dlrows.js is the
     // shared renderer — its two row builders are pinned by

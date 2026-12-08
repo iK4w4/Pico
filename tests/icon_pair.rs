@@ -1,7 +1,3 @@
-//! 0.41.2 — the favicon pair test: the Rust shell, the
-//! core cache and the three rendering surfaces must
-//! agree on the icon contract, mechanically.
-//!
 //! The contract being paired:
 //!
 //! - the shell registers the native pipeline
@@ -177,8 +173,8 @@ fn surfaces_render_icons_with_fallback_intact() {
         "history rows need the fixed slot"
     );
     // Lane D (F2b): history rows resolve the icon through
-    // the v2 side map (`icons[entry.iconHost]`, one URI per
-    // host) with the v1 inline field as fallback.
+    // the side map (`icons[entry.iconHost]`, one URI per
+    // host) with the inline field as fallback.
     assert!(history.contains("attachIcon(fav, entryIcon(e))"));
     assert!(history.contains("iconMap[e.iconHost]"));
     assert!(

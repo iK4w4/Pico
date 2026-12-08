@@ -7,41 +7,16 @@
 //! HTTP request on the *caller's* thread (never the UI thread),
 //! extracts `<title>`, and produces the card data for the start page.
 //!
-//! v13 changes vs v12.1 (see AUDIT.md):
-//! - **M7:** probe-cache entries carry timestamps. `NotHttp` expires
-//!   after [`NOT_HTTP_TTL`], `Http` titles refresh after
-//!   [`HTTP_TITLE_TTL`] — a service that was still booting (or whose
-//!   title changed after boot) no longer stays wrong forever, while
-//!   in-TTL services are still never refetched.
-//! - **M8:** when the plaintext probe fails, a TLS ClientHello probe
-//!   classifies TLS-only listeners (mkcert / dev-cert HTTPS dev
-//!   servers) as HTTPS services. No certificate is fetched or
-//!   trusted; Pico stores no title for them — clicking the card opens
-//!   the page in WebView2, whose own TLS validation applies.
-//! - **L9/L10:** numeric character references decode; `<title`
-//!   matching requires a real tag boundary and skips HTML comments.
-//!
-//! v14 changes vs v13 (see AUDIT.md, V14-5 — "detector precision"):
-//! v13 carded *every* listener that spoke HTTP or TLS, so the start
-//! page filled with junk (Discord's RPC JSON API, an unidentified TLS
-//! port, a 404 boilerplate page titled "Not Found"). v14 adds a
-//! **qualification bar**: a listener becomes a card only with real
-//! evidence it is a dev server — an HTML page title, a known
-//! dev-server signature, a dev-runtime process speaking HTTP, or a
-//! curated dev port serving HTML (TLS: dev process or dev port only).
 //! Everything else is counted in one aggregate (`other_listeners`).
 //! Titles are additionally cleaned here: control characters stripped,
 //! capped at 80 chars, and boilerplate error titles ("Not Found",
-//! "404 Not Found", "Internal Server Error", …) treated as *no
-//! title* — an error page's furniture is not an app's name.
+//! "404 Not Found", "Internal Server Error", …) treated as *no title*
+//! — an error page's furniture is not an app's name.
 //!
-//! v22: `parse_http_response` no longer computes the
-//! body offset by accumulating line lengths — the v21 arithmetic
-//! drifted one byte short on CRLF responses (the status line was
-//! measured after trimming its `\r`). The head/body split is now
-//! found directly at the header terminator. Nothing else in this
-//! module changed: qualification, probes, TTLs and signatures were
-//! re-verified line by line and carried.
+//! The head/body split is now found directly at the header
+//! terminator. Nothing else in this module changed: qualification,
+//! probes, TTLs and signatures were re-verified line by line and
+//! carried.
 
 use serde::Serialize;
 use std::collections::HashMap;
@@ -55,14 +30,14 @@ pub const MAX_PARALLEL_PROBES: usize = 8;
 /// How long a "does not speak HTTP(S)" result is trusted before the
 /// listener is probed again (covers servers still booting).
 pub const NOT_HTTP_TTL: Duration = Duration::from_secs(15);
-/// Second-step `NotHttp` backoff (Area 06 F5): a listener that
+/// Second-step `NotHttp` backoff: a listener that
 /// keeps answering "not HTTP" is re-probed less and less often
 /// instead of receiving a full HTTP GET + TLS ClientHello every
 /// 15 s forever. The escalation resets the moment the listener's
 /// verdict changes (any non-`NotHttp` outcome replaces the
 /// entry, strikes and all).
 pub const NOT_HTTP_TTL_2: Duration = Duration::from_secs(60);
-/// Final `NotHttp` backoff step (Area 06 F5).
+/// Final `NotHttp` backoff step.
 pub const NOT_HTTP_TTL_MAX: Duration = Duration::from_secs(300);
 
 /// The `NotHttp` re-probe delay after `strikes` consecutive
@@ -105,19 +80,11 @@ pub struct Service {
     /// Display label: the page title, or a guess based on the port.
     pub label: String,
     pub url: String,
-    /// http or https — drives the card's scheme tag.
+    /// Http or https — drives the card's scheme tag.
     pub kind: ServiceKind,
 }
 
 /// Which local IPs are worth probing for a listener bound to `addr`.
-///
-/// - IPv4 loopback bind → that exact address (127.0.0.0/8 is all local).
-/// - IPv4 wildcard `0.0.0.0` → 127.0.0.1.
-/// - IPv6 loopback `::1` → ::1.
-/// - IPv6 wildcard `::` → both loopbacks (dual-stack sockets accept
-///   IPv4 too, but a v6-only socket does not, so try each).
-/// - Anything else (LAN addresses, link-local) → not probed; the brief
-///   covers loopback + unspecified listeners only.
 pub fn listener_probe_ips(addr: &str) -> Vec<IpAddr> {
     match addr.trim().trim_matches(['[', ']']).parse::<IpAddr>() {
         Ok(IpAddr::V4(v4)) => {
@@ -231,15 +198,9 @@ pub fn parse_title(html: &str) -> Option<String> {
                 continue;
             }
         }
-        // an unclosed quote
-        // in THIS candidate's attributes makes
-        // find_tag_close_gt run to EOF and return None —
-        // through 0.41.2 that None ended the whole scan,
-        // so one broken tag hid every later, valid
-        // <title> in the document. Resume the candidate
-        // scan after this candidate's start instead (the
-        // same `cand + 1` step every other rejection
-        // here takes).
+        // Resume the candidate scan after this candidate's
+        // start instead (the same `cand + 1` step every other
+        // rejection here takes).
         let Some(close_gt) = find_tag_close_gt(bytes, cand + 6) else {
             search_from = cand + 1;
             continue;
@@ -375,9 +336,7 @@ fn utf8_len(first: u8) -> usize {
 pub const MAX_TITLE_CHARS: usize = 80;
 
 /// Boilerplate titles that carry no information about the app: the
-/// standard reason phrases frameworks stamp onto error pages. A page
-/// whose `<title>` is one of these is treated as *untitled* (the
-/// v13 screenshot's "Not Found" card is exactly this furniture).
+/// standard reason phrases frameworks stamp onto error pages.
 const GENERIC_TITLES: &[&str] = &[
     "ok",
     "error",
@@ -573,8 +532,8 @@ pub fn guess_service(port: u16, title: Option<&str>) -> String {
 enum CachedProbe {
     /// The port spoke neither HTTP nor TLS when last probed.
     /// `strikes` counts consecutive NotHttp verdicts for this
-    /// (port, pid) and drives the re-probe backoff (Area 06
-    /// F5 — see [`not_http_ttl`]).
+    /// (port, pid) and drives the re-probe backoff
+    /// (see [`not_http_ttl`]).
     NotHttp { at: Instant, strikes: u32 },
     /// It spoke HTTP; the facts qualification needs (cleaned title,
     /// dev-server signature, whether the response was HTML) and the
@@ -593,10 +552,10 @@ enum CachedProbe {
 impl CachedProbe {
     fn fresh(&self, now: Instant) -> bool {
         match self {
-            CachedProbe::NotHttp { at, strikes } => {
+            Self::NotHttp { at, strikes } => {
                 now.saturating_duration_since(*at) < not_http_ttl(*strikes)
             }
-            CachedProbe::Http { at, .. } | CachedProbe::Https { at, .. } => {
+            Self::Http { at, .. } | Self::Https { at, .. } => {
                 now.saturating_duration_since(*at) < HTTP_TITLE_TTL
             }
         }
@@ -659,7 +618,7 @@ pub struct ProbeResult {
 /// source is a `<title>` element in an HTML body.
 pub fn parse_http_response(text: &str) -> Option<ProbeResult> {
     // Split head from body at the header terminator, exactly.
-    // (the v21 code accumulated per-line lengths to
+    // (the code accumulated per-line lengths to
     // find this offset and drifted one byte short on CRLF
     // responses, because the status line was measured after its
     // `\r` was trimmed. Detection tolerated the stray byte; the
@@ -732,7 +691,7 @@ pub fn probe_http(ip: IpAddr, port: u16, timeout: Duration) -> Option<ProbeResul
 }
 
 /// [`probe_http`] with an explicit `Host` header value — the
-/// retry shape for host-name-scoped servers (Area 06 F4: IIS
+/// retry shape for host-name-scoped servers (IIS
 /// Express bindings carry a host name, and HTTP.sys answers a
 /// non-matching Host with a title-less 400 before the app is
 /// ever reached).
@@ -754,10 +713,6 @@ fn probe_http_with_host(
     // or it doesn't. The read is capped at 64 KiB *and* by a total
     // deadline, so a service that trickles one byte per read-timeout
     // cannot hold the probe (and its thread) open indefinitely.
-    // Area 06 F5: the total patience has a ~2 s floor — the old
-    // 3×300 ms ≈ 900 ms budget misclassified slow-first-byte
-    // servers (cold JVM, loaded machine) as NotHttp, and they
-    // flapped in and out of the aggregate count.
     let deadline =
         Instant::now() + (timeout.max(Duration::from_millis(50)) * 3).max(Duration::from_secs(2));
     let mut buf = Vec::with_capacity(8192);
@@ -809,7 +764,7 @@ fn client_hello() -> [u8; 50] {
     h[8] = 0x29; // handshake body length: 41
     h[9] = 0x03;
     h[10] = 0x03; // client version: TLS 1.2
-                  // bytes 11..43: random (zeros)
+                  // Bytes 11..43: random (zeros)
     h[43] = 0x00; // session id length: 0
     h[44] = 0x00;
     h[45] = 0x02; // cipher suites length: 2
@@ -850,7 +805,7 @@ fn probe_target(target: &ProbeTarget, timeout: Duration) -> CachedProbe {
     let now = Instant::now();
     for ip in &target.ips {
         if let Some(res) = probe_http(*ip, target.port, timeout) {
-            // Area 06 F4: a title-less 400 is the signature of
+            // A title-less 400 is the signature of
             // a host-name-scoped binding (IIS Express) — retry
             // once with `Host: localhost:<port>` before taking
             // the verdict. The outcome is cached as part of
@@ -896,7 +851,7 @@ fn service_url(ip: IpAddr, port: u16, kind: ServiceKind) -> String {
         ServiceKind::Https => "https",
     };
     match ip {
-        // Area 06 F11: the card URL must name the address that
+        // The card URL must name the address that
         // actually answered. `localhost` resolves to 127.0.0.1,
         // so a service bound to another loopback address only
         // (e.g. 127.0.0.2) carded fine and then dead-clicked.
@@ -917,12 +872,9 @@ pub struct ScanOutcome {
 
 /// Decide whether one probed listener earns a card, and build it.
 ///
-/// The qualification bar (module docs, V14-5) — HTTP qualifies via
-/// (a) a real page title, (b) a dev-server signature, (c) a
-/// dev-runtime process (any valid HTTP response is enough), or
-/// (d) a curated dev port serving HTML. TLS qualifies via (c) or (d)
-/// only and never carries a title. Everything else returns `None`
-/// and is counted as an "other listener" by the caller.
+/// TLS qualifies via (c) or (d) only and never carries a title.
+/// Everything else returns `None` and is counted as an "other
+/// listener" by the caller.
 fn qualify(target: &ProbeTarget, probe: &CachedProbe, process: Option<String>) -> Option<Service> {
     match probe {
         CachedProbe::Http {
@@ -1021,9 +973,6 @@ pub fn scan_services(
                 .collect()
         });
         for (target, outcome) in chunk.iter().zip(probed) {
-            // Area 06 F5: consecutive NotHttp verdicts for an
-            // unchanged listener escalate the backoff; any
-            // other outcome replaces the entry and resets it.
             let outcome = match outcome {
                 CachedProbe::NotHttp { at, .. } => {
                     let strikes = match cache.map.get(&(target.port, target.pid)) {
@@ -1107,7 +1056,7 @@ mod tests {
 
     #[test]
     fn not_http_backoff_escalates_with_strikes() {
-        // Area 06 F5: 15 s → 60 s → 300 s cap as consecutive
+        // 15 s → 60 s → 300 s cap as consecutive
         // NotHttp verdicts accumulate for one listener.
         assert_eq!(not_http_ttl(1), Duration::from_secs(15));
         assert_eq!(not_http_ttl(2), Duration::from_secs(60));

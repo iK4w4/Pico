@@ -1,19 +1,6 @@
-//! Bookmarks + history store (0.41.0, Workstream B) — the
-//! user's own navigation record: pages they bookmarked and
-//! pages they visited. Pure core: no GUI deps, no clock of
-//! its own (timestamps are injected by the caller as
-//! milliseconds since the Unix epoch), no I/O beyond the
-//! one file this module owns.
-//!
-//! REVAMP 03/09: frecency is a legacy places-style
-//! model over a ≤10-timestamp ring per entry, with a
-//! typed-visit count and the hidden rule for
-//! all-error entries (see [`frecency_score`] and
-//! [`NavStore::record_visit_full`]); the final replace
-//! of every save goes through
-//! `core::persist::durable_replace` (write-through +
-//! bounded retry), and a replace-failed save leaves its
-//! complete temp for the loader's promotion path.
+//! Pure core: no GUI deps, no clock of its own (timestamps are
+//! injected by the caller as milliseconds since the Unix
+//! epoch), no I/O beyond the one file this module owns.
 //!
 //! STORAGE CHOICE. A dedicated file, `nav.json`, in the
 //! Pico home (`%LOCALAPPDATA%\Pico\`, resolved by
@@ -30,7 +17,7 @@
 //! `core::state::load_from_checked`: a size cap checked
 //! from metadata BEFORE reading, a missing file is
 //! `Missing` (defaults), an unusable one is `Corrupt`
-//! (defaults) — and, since 0.41.1, a corrupt file is
+//! (defaults) — and,, a corrupt file is
 //! quarantined to `nav.json.corrupt` at load (so the
 //! session's first save cannot silently overwrite the
 //! only copy), a complete save temp is promoted over a
@@ -46,8 +33,8 @@
 //! rule) or a `file://`
 //! URL naming a local path. (Pico's own file-server
 //! pages pass this module's predicate too — they are
-//! http — but the shell never offers them for recording
-//! since 0.41.1: their port + root token are per-session,
+//! http — but the shell never offers them for recording:
+//! their port + root token are per-session,
 //! so a stored entry would be a dead link.) `pico://` internal pages are
 //! NEVER recorded — the check is explicit and runs first,
 //! before the scheme rules — and neither is anything else
@@ -58,26 +45,22 @@
 //! non-empty), `last_visited`, and `visits += 1` — never a
 //! duplicate row.
 //!
-//! CAPS. History is capped at [`MAX_HISTORY`] entries;
-//! past the cap the LOWEST-frecency entries are pruned,
-//! with entries visited in the last 24 h protected while
-//! any older candidate exists (revamp 03, R6).
-//! Bookmarks are capped at [`MAX_BOOKMARKS`] by REFUSAL:
-//! a new bookmark past the cap is not added, and an
-//! existing bookmark is never auto-pruned (revamp 03,
-//! R5). Titles are capped
-//! at 512 chars and stripped of control characters; URLs
-//! longer than [`MAX_NAV_URL_CHARS`] are not recorded.
+//! CAPS. History is capped at [`MAX_HISTORY`] entries; past the
+//! cap the LOWEST-frecency entries are pruned, with entries
+//! visited in the last 24 h protected while any older candidate
+//! exists. Titles are capped at 512 chars and stripped of
+//! control characters; URLs longer than [`MAX_NAV_URL_CHARS`]
+//! are not recorded.
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 /// Schema version of the nav file (independent of the
 /// state file's schema — the two files evolve separately).
-/// v2 (revamp 03): history entries gained the per-visit
+/// History entries gained the per-visit
 /// timestamp ring, the typed-visit count and the
-/// unproven flag — all serde-defaulted, so a v1 file
-/// loads losslessly and a downgrade to a v1 binary drops
+/// unproven flag — all serde-defaulted, so a file
+/// loads losslessly and a downgrade to a binary drops
 /// only the new fields on its next save.
 pub const NAV_SCHEMA_VERSION: u32 = 2;
 /// Hard cap on remembered history entries.
@@ -93,9 +76,6 @@ pub const MAX_NAV_TITLE_CHARS: usize = 512;
 /// bigger file is a hand-grown anomaly, not data.
 pub const MAX_NAV_BYTES: u64 = 8 * 1024 * 1024;
 
-/// One bookmark: the URL, the title the page reported
-/// when it was bookmarked (or the host fallback), and
-/// when it was added (ms since the Unix epoch).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Bookmark {
     pub url: String,
@@ -103,11 +83,7 @@ pub struct Bookmark {
     pub added_at: u64,
 }
 
-/// How many per-visit timestamps one history entry
-/// keeps (revamp 03, R1): the frecency sample window,
-/// The `MAX_VISITS_TO_SAMPLE`-shape bound of the
-/// legacy places model. At the history cap the rings cost ~160 KB
-/// worst case.
+/// At the history cap the rings cost ~160 KB worst case.
 pub const MAX_RECENT_VISITS: usize = 10;
 
 /// One history entry: a visited URL, its latest known
@@ -119,24 +95,22 @@ pub struct HistoryEntry {
     pub title: String,
     pub last_visited: u64,
     pub visits: u32,
-    /// The last ≤[`MAX_RECENT_VISITS`] visit timestamps
-    /// (ms since the Unix epoch, oldest first) — the
-    /// frecency sample (revamp 03, R1). Serde-defaulted
-    /// (empty = a pre-v2 entry; frecency then falls back
-    /// to the single-sample shape over `last_visited`).
+    /// The last ≤[`MAX_RECENT_VISITS`] visit timestamps (ms
+    /// since the Unix epoch, oldest first) — the frecency
+    /// sample.
     #[serde(default)]
     pub recent_visits: Vec<u64>,
     /// How many of this entry's visits were typed /
-    /// picked from the address bar (revamp 03, R2) — the
+    /// picked from the address bar — the
     /// strongest ranking signal both reference browsers
     /// keep. Serde-defaulted (0 = never typed).
     #[serde(default)]
     pub typed_visits: u32,
-    /// The hidden rule (revamp 03, R3): every
-    /// visit so far carried an HTTP error status, so the
-    /// entry shows in history but is skipped by
-    /// suggestions until a successful visit proves it.
-    /// Serde-defaulted (false = proven).
+    /// The hidden rule: every visit so far carried an
+    /// HTTP error status, so the entry shows in history
+    /// but is skipped by suggestions until a successful
+    /// visit proves it. Serde-defaulted (false =
+    /// proven).
     #[serde(default)]
     pub unproven: bool,
 }
@@ -158,12 +132,12 @@ pub struct Suggestion {
     pub kind: SuggestionKind,
 }
 
-/// One deletion tombstone
-/// the canonical key of an entry the user deleted, and
-/// when (ms since the Unix epoch). Tombstones are what
-/// make a deletion survive [`merge_nav_stores`]: the
-/// merge is a union, so without them a second process
-/// holding the pre-deletion snapshot resurrects every
+/// One deletion tombstone the canonical key of an
+/// entry the user deleted, and when (ms since the Unix
+/// epoch). Tombstones are what make a deletion survive
+/// [`merge_nav_stores`]: the merge is a union, so
+/// without them a second process holding the
+/// pre-deletion snapshot resurrects every
 /// cleared/removed entry on its next save.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tombstone {
@@ -185,36 +159,27 @@ pub struct NavStore {
     pub bookmarks: Vec<Bookmark>,
     #[serde(default)]
     pub history: Vec<HistoryEntry>,
-    /// The clear-history watermark:
-    /// a history entry survives a merge /
-    /// sanitize only when it was visited AFTER this
-    /// instant. Serde-defaulted (0 = never cleared), so
-    /// every pre-0.41.3 nav.json loads unchanged.
+    /// The clear-history watermark: a history entry survives a
+    /// merge / sanitize only when it was visited AFTER this
+    /// instant.
     #[serde(default)]
     pub history_cleared_at: u64,
     /// Per-entry deletion tombstones.
     /// Serde-defaulted, same as above.
     #[serde(default)]
     pub tombstones: Vec<Tombstone>,
-    /// The largest `at_ms` of any tombstone ever pruned
-    /// by the [`MAX_TOMBSTONES`] cap (REMASTER 04-F6).
-    /// Pruning used to re-open the resurrection the
-    /// tombstones exist to prevent: once a key's
-    /// tombstone scrolled out of the cap, a stale second
-    /// process still holding the entry resurrected it
-    /// through the merge union. The floor survives the
-    /// prune: in [`merge_nav_stores`], an entry present
-    /// in only ONE side whose newest activity is at or
-    /// below the OTHER side's floor is treated as
-    /// deleted and dropped. Serde-defaulted (0 = nothing
-    /// ever pruned), so pre-remaster files load unchanged.
+    /// The largest `at_ms` of any tombstone ever pruned by the
+    /// [`MAX_TOMBSTONES`] cap. The floor survives the prune:
+    /// in [`merge_nav_stores`], an entry present in only ONE
+    /// side whose newest activity is at or below the OTHER
+    /// side's floor is treated as deleted and dropped.
     #[serde(default)]
     pub tombstone_floor_ms: u64,
 }
 
 impl Default for NavStore {
     fn default() -> Self {
-        NavStore {
+        Self {
             version: NAV_SCHEMA_VERSION,
             bookmarks: Vec::new(),
             history: Vec::new(),
@@ -231,9 +196,9 @@ impl Default for NavStore {
 /// pruning the oldest by `at_ms`. Returns the largest
 /// `at_ms` the cap pruned (0 when nothing was pruned),
 /// so the caller can advance its persisted
-/// `tombstone_floor_ms` (REMASTER 04-F6): the pruned
-/// records are gone, but the floor keeps their deletion
-/// horizon enforceable in a later merge.
+/// `tombstone_floor_ms`: the pruned records are gone,
+/// but the floor keeps their deletion horizon
+/// enforceable in a later merge.
 fn prune_tombstones(tombstones: &mut Vec<Tombstone>) -> u64 {
     let mut deduped: Vec<Tombstone> = Vec::with_capacity(tombstones.len());
     for t in tombstones.drain(..) {
@@ -294,21 +259,14 @@ fn clean_title(raw: &str) -> String {
         .to_string()
 }
 
-/// The canonical identity of a recorded URL.
-/// Through 0.41.0 a record's
-/// identity was its exact string, so one page split
-/// into several entries across spellings that name the
-/// same resource: fragment variants, a trailing-dot
-/// host, an explicit default port, host case. The key
-/// lowercases scheme+host (via `web_origin`, which also
-/// fills the default port — dropped here), drops the
-/// default port and one trailing host dot, and drops
-/// the fragment; path and query stay byte-exact (they
-/// are case-sensitive data). The STORED string is
-/// untouched — the first-seen spelling is what the UI
-/// shows and opens; the key only decides sameness.
-/// Non-web URLs (file://) key on the string minus its
-/// fragment.
+/// The canonical identity of a recorded URL. The key lowercases
+/// scheme+host (via `web_origin`, which also fills the default
+/// port — dropped here), drops the default port and one
+/// trailing host dot, and drops the fragment; path and query
+/// stay byte-exact (they are case-sensitive data). The STORED
+/// string is untouched — the first-seen spelling is what the UI
+/// shows and opens; the key only decides sameness. Non-web URLs
+/// (file://) key on the string minus its fragment.
 pub fn canonical_nav_key(url: &str) -> String {
     if let Some((scheme, host, port)) = crate::core::addr::web_origin(url) {
         let host = host.strip_suffix('.').unwrap_or(&host).to_string();
@@ -330,12 +288,11 @@ pub fn canonical_nav_key(url: &str) -> String {
                 .unwrap_or(rest.len());
             let tail = &rest[end..];
             let tail = tail.split('#').next().unwrap_or(tail);
-            // an empty path
-            // tail normalizes to "/" — `https://example.com`
-            // and `https://example.com/` are one page and
-            // now share one key (a query-only tail gets
-            // the "/" in front of its `?` for the same
-            // reason).
+            // An empty path tail normalizes to "/" —
+            // `https://example.com` and
+            // `https://example.com/` are one page and now
+            // share one key (a query-only tail gets the "/"
+            // in front of its `?` for the same reason).
             if tail.is_empty() {
                 key.push('/');
             } else if let Some(query) = tail.strip_prefix('?') {
@@ -350,15 +307,10 @@ pub fn canonical_nav_key(url: &str) -> String {
     url.split('#').next().unwrap_or(url).to_string()
 }
 
-/// Is this URL one of Pico's internal pages in wry's
-/// folded spelling, tolerant of the case/port/
-/// trailing-dot variation WebView2 can hand us? `normalize_pico_url` folds
-/// case-SENSITIVELY, so `https://PICO.start/`,
-/// `https://pico.start:443/` and `https://pico.start./`
-/// all escaped the recordability gate's internal test
-/// through 0.41.0. This check is deliberately LOCAL to
-/// the nav store — the shared fold feeds navigation
-/// gates whose exact-spelling discipline is a security
+/// Is this URL one of Pico's internal pages in wry's folded spelling,
+/// tolerant of the case/port/ trailing-dot variation WebView2 can hand us?
+/// This check is deliberately LOCAL to the nav store — the shared fold
+/// feeds navigation gates whose exact-spelling discipline is a security
 /// property and must not change.
 fn is_folded_internal(url: &str) -> bool {
     let lower = url.to_ascii_lowercase();
@@ -402,23 +354,16 @@ pub fn is_recordable_url(url: &str) -> bool {
     if crate::core::ipc::url_has_userinfo(url) {
         return false;
     }
-    // Secret-bearing URLs are never recorded either: a
-    // query or fragment carrying a true secret value
-    // (core::tabcmd::has_persisted_secret, query AND
-    // fragment) must not persist in history or bookmarks.
-    // The STRICT predicate is the one wired here (round 3,
-    // audit 02 F2): the loose `has_query_secret` was built
-    // to over-fire for ephemeral screening (closed-tab
-    // stack, new-Pico command line), and running it as the
-    // recording gate silently deleted benign bookmarks
-    // (`country_code`, `promo_code`, `?key=`, `?auth=`) on
-    // load and silently refused new stars. Because this
-    // gate is the single predicate every write path and
-    // the sanitizer run, entries persisted before this rule
-    // that carry a TRUE secret are dropped on load by
-    // `sanitized` (history and bookmarks alike), benign
-    // entries survive, and suggestions / history search
-    // can never surface a true-secret entry.
+    // Secret-bearing URLs are never recorded either: a query
+    // or fragment carrying a true secret value
+    // (core::tabcmd::has_persisted_secret, query AND fragment)
+    // must not persist in history or bookmarks. Because this
+    // gate is the single predicate every write path and the
+    // sanitizer run, entries persisted before this rule that
+    // carry a TRUE secret are dropped on load by `sanitized`
+    // (history and bookmarks alike), benign entries survive,
+    // and suggestions / history search can never surface a
+    // true-secret entry.
     if crate::core::tabcmd::has_persisted_secret(url) {
         return false;
     }
@@ -434,7 +379,7 @@ pub fn is_recordable_url(url: &str) -> bool {
 }
 
 /// Does a completed navigation's verdict mean a real
-/// page was DISPLAYED at its URL (0.41.2)? The verdict
+/// page was DISPLAYED at its URL? The verdict
 /// is the navigation's own `NavigationCompleted` args:
 /// `success` (IsSuccess) and `http_status` (the HTTP
 /// status the navigation received, 0 when no response
@@ -451,70 +396,52 @@ pub fn is_recordable_url(url: &str) -> bool {
 /// reset, timeout, cert error) displayed the browser's
 /// own error page, not a page at the URL: not a visit.
 ///
-/// This replaces the 0.41.1 gate (Front B F1), which
-/// compared the committed URL against the tab's "last
-/// failed source" — a mark written by a SEPARATE event
-/// stream, keyed by the core's LIVE Source property
-/// read at dispatch time (the completed args carry no
-/// URL). When a new navigation started before the
-/// previous page finished loading — the normal pattern
-/// on a slow connection, where a page is clickable
-/// seconds before NavigationCompleted fires — the
-/// aborted navigation's failure verdict was stamped
-/// with the NEW page's URL (Source advances before
-/// ContentLoading), and the new page's own record was
-/// then refused. First navigations in a fresh tab
-/// survived (empty mark); later ones were refused
-/// whenever a matching mark existed. See BUILD_NOTES
-/// (0.41.2). Per-tab session history never consults
-/// this: Back must keep working to and from error
-/// pages.
+/// This replaces the gate, which compared the
+/// committed URL against the tab's "last failed source" — a
+/// mark written by a SEPARATE event stream, keyed by the core's
+/// LIVE Source property read at dispatch time (the completed
+/// args carry no URL). When a new navigation started before the
+/// previous page finished loading — the normal pattern on a
+/// slow connection, where a page is clickable seconds before
+/// NavigationCompleted fires — the aborted navigation's failure
+/// verdict was stamped with the NEW page's URL (Source advances
+/// before ContentLoading), and the new page's own record was
+/// then refused. First navigations in a fresh tab survived
+/// (empty mark); later ones were refused whenever a matching
+/// mark existed. Per-tab session history never consults this:
+/// Back must keep working to and from error pages.
 pub fn verdict_records_visit(success: bool, http_status: i32) -> bool {
     success || http_status != 0
 }
 
-/// One tab's pending history visits (0.41.2; the
-/// id-keyed candidate queue). A navigation has committed (its page is
-/// displayed), but its completion verdict has not been
-/// processed yet. The commit STASHES the URL here
-/// instead of recording at once; the verdict decides
-/// it via [`PendingVisit::note_verdict`].
+/// A navigation has committed (its page is displayed), but its
+/// completion verdict has not been processed yet. The commit STASHES
+/// the URL here instead of recording at once; the verdict decides it
+/// via [`PendingVisit::note_verdict`].
 ///
-/// Through 0.41.2 this was a SINGLE slot: the verdict
-/// carries no URL, so it decided whatever candidate
-/// happened to be current — and the pairing argument
-/// ("a verdict is always processed before the next
-/// commit") was a queue-order assumption about the
-/// shell, not a property of the data. Candidates and
-/// verdicts are now paired by the navigation's own id
-/// (`nav_id`, supplied by the shell): a verdict finds
-/// ITS candidate by id, wherever it sits in the queue,
-/// so interleaved commits can never stamp one
-/// navigation's verdict onto another's URL. A verdict
-/// for an id that is not queued (already flushed or
-/// evicted) decides NOTHING ([`VerdictOutcome::NoMatch`]).
-/// A candidate still pending when the tab goes away
-/// is flushed as a record by [`PendingVisit::flush_all`]
-/// — it committed and displayed. A lost verdict
-/// therefore degrades to recording (the pre-0.41.1
-/// behavior), never to silence; a candidate pushed out
-/// of the bounded queue is returned by
-/// [`PendingVisit::note_candidate`] for the same
-/// immediate recording (the lost-verdict doctrine).
+/// Candidates and verdicts are now paired by the navigation's
+/// own id (`nav_id`, supplied by the shell): a verdict finds
+/// ITS candidate by id, wherever it sits in the queue, so
+/// interleaved commits can never stamp one navigation's verdict
+/// onto another's URL. A verdict for an id that is not queued
+/// (already flushed or evicted) decides NOTHING
+/// ([`VerdictOutcome::NoMatch`]). A candidate still pending
+/// when the tab goes away is flushed as a record by
+/// [`PendingVisit::flush_all`] — it committed and displayed.
 #[derive(Debug, Default, Clone)]
 pub struct PendingVisit {
     queue: Vec<(u64, String, bool)>,
-    /// Polish F14: nav ids whose verdict is KNOWN to have
-    /// failed (a transport failure proved no page was
-    /// displayed). A candidate is normally removed by its own
-    /// verdict, but a verdict can also arrive for an id whose
-    /// candidate was already flushed/evicted in a race; the
-    /// flush paths consult this set so a known-failed candidate
-    /// is never recorded after the fact. Bounded like the queue.
+    /// Nav ids whose verdict is KNOWN to have failed (a
+    /// transport failure proved no page was displayed). A
+    /// candidate is normally removed by its own verdict, but a
+    /// verdict can also arrive for an id whose candidate was
+    /// already flushed/evicted in a race; the flush paths
+    /// consult this set so a known-failed candidate is never
+    /// recorded after the fact. Bounded like the queue.
     failed_verdicts: Vec<u64>,
 }
 
-/// One flushed candidate, ready to record (revamp 03):
+/// One flushed candidate, ready to record:
 /// the URL and whether its navigation was typed /
 /// picked from the address bar (the R2 signal, stashed
 /// at candidate time because the verdict and the flush
@@ -532,12 +459,12 @@ pub struct PendingRecord {
 /// [`PendingVisit::note_candidate`]).
 pub const MAX_PENDING_VISITS: usize = 8;
 
-/// What one verdict did to its candidate (0.41.3).
+/// What one verdict did to its candidate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VerdictOutcome {
     /// The verdict proves a page was displayed: record
     /// this URL. The verdict's own `success` /
-    /// `http_status` ride along (revamp 03, R3) so the
+    /// `http_status` ride along so the
     /// record path can apply the hidden rule — an
     /// all-error entry stays out of suggestions until a
     /// successful visit proves it.
@@ -564,21 +491,17 @@ impl PendingVisit {
         }
     }
 
-    /// Polish F14: has a verdict already proved navigation
-    /// `nav_id` displayed no page?
+    /// Has a verdict already proved navigation `nav_id`
+    /// displayed no page?
     pub fn has_failed_verdict(&self, nav_id: u64) -> bool {
         self.failed_verdicts.contains(&nav_id)
     }
 
-    /// A navigation committed: `(nav_id, url, typed)`
-    /// becomes a pending candidate (`typed` = the
-    /// navigation was submitted from the address bar /
-    /// a suggestion pick, revamp 03 R2). A repeat
-    /// `nav_id` replaces its URL in place (same queue
+    /// A repeat `nav_id` replaces its URL in place (same queue
     /// position). When the queue exceeds
-    /// [`MAX_PENDING_VISITS`], the OLDEST candidate is
-    /// evicted and returned for immediate recording (the
-    /// lost-verdict doctrine); otherwise `None`.
+    /// [`MAX_PENDING_VISITS`], the OLDEST candidate is evicted
+    /// and returned for immediate recording (the lost-verdict
+    /// doctrine); otherwise `None`.
     pub fn note_candidate(&mut self, nav_id: u64, url: &str, typed: bool) -> Option<PendingRecord> {
         if let Some(slot) = self.queue.iter_mut().find(|(id, _, _)| *id == nav_id) {
             slot.1 = url.to_string();
@@ -600,10 +523,10 @@ impl PendingVisit {
     /// [`VerdictOutcome::NoMatch`].
     pub fn note_verdict(&mut self, nav_id: u64, success: bool, http_status: i32) -> VerdictOutcome {
         let Some(pos) = self.queue.iter().position(|(id, _, _)| *id == nav_id) else {
-            // Polish F14: even with no candidate queued, a
-            // failed verdict is remembered — a flush that
-            // re-queues or still holds this navigation must
-            // not record a visit the verdict system rejected.
+            // Even with no candidate queued, a failed verdict
+            // is remembered — a flush that re-queues or still
+            // holds this navigation must not record a visit
+            // the verdict system rejected.
             if !verdict_records_visit(success, http_status)
                 && !self.failed_verdicts.contains(&nav_id)
             {
@@ -616,9 +539,9 @@ impl PendingVisit {
         };
         let (_, url, typed) = self.queue.remove(pos);
         if !verdict_records_visit(success, http_status) {
-            // Polish F14: remember the failure so a later
-            // flush of a re-queued candidate for this id (or a
-            // flush racing this verdict) cannot record it.
+            // Remember the failure so a later flush of a
+            // re-queued candidate for this id (or a flush
+            // racing this verdict) cannot record it.
             if !self.failed_verdicts.contains(&nav_id) {
                 self.failed_verdicts.push(nav_id);
                 if self.failed_verdicts.len() > MAX_PENDING_VISITS * 4 {
@@ -643,10 +566,10 @@ impl PendingVisit {
     /// committed and displayed, so all of them record,
     /// in FIFO (commit) order.
     pub fn flush_all(&mut self) -> Vec<PendingRecord> {
-        // Polish F14: a candidate whose verdict is already
-        // known-failed is dropped, never flushed into history.
-        // Candidates with NO verdict still flush (the
-        // lost-verdict doctrine above, incl. shutdown).
+        // A candidate whose verdict is already known-failed is
+        // dropped, never flushed into history. Candidates with
+        // NO verdict still flush (the lost-verdict doctrine
+        // above, incl. shutdown).
         let failed = std::mem::take(&mut self.failed_verdicts);
         self.queue
             .drain(..)
@@ -662,9 +585,6 @@ impl PendingVisit {
 /// everything (the dropdown's "just focused" shape and the
 /// history page's unfiltered list both rely on it).
 ///
-/// PERF (0.41.2): through 0.41.1 this function lowercased the
-/// QUERY on every call — one allocation per store entry per
-/// keystroke — on top of the per-entry title/URL lowercases.
 /// The query lowercase is now hoisted to the two call sites
 /// (computed once per search, not once per entry); the three
 /// disjuncts below are the original expressions verbatim
@@ -672,10 +592,10 @@ impl PendingVisit {
 /// lowering: it alone applies the Greek final-sigma context
 /// rule). An allocation-free ASCII byte scan was tried and
 /// REVERTED on measurement: it replaced memchr-backed
-/// `str::contains` with a naive window scan and made
-/// miss-heavy searches slower. Equivalence is pinned by the
-/// differential tests in `tests/perf_equiv.rs`.
-// Lane D (F3): the query paths below run through the
+/// `str::contains` with a naive window scan and made miss-heavy
+/// searches slower. Equivalence is pinned by the differential
+/// tests in `tests/perf_equiv.rs`.
+// The query paths below run through the
 // scratch matcher (`matches_scratch`); this original
 // per-entry form is retained as the reference the
 // scratch's differential test pins against.
@@ -687,17 +607,9 @@ fn matches_query(q: &str, title: &str, url: &str) -> bool {
     title.to_lowercase().contains(q) || url.to_lowercase().contains(q) || host_of(url).contains(q)
 }
 
-/// Perf (Lane D, F3): the per-query scratch for one entry —
-/// its lowercase title, lowercase URL and host, computed
-/// ONCE per query pass instead of once per `matches_query`
-/// call (the old shape allocated two fresh Strings and ran
-/// a host parse for every entry on every keystroke). The
-/// scratch lives only for the duration of one
-/// `search_history` / `suggestions` call, so there is no
-/// cached copy to invalidate when an entry mutates. The
-/// match verdict is byte-identical to `matches_query`:
-/// the same `to_lowercase` results and the same `host_of`
-/// result, merely hoisted out of the per-entry call.
+/// The scratch lives only for the duration of one
+/// `search_history` / `suggestions` call, so there is no cached
+/// copy to invalidate when an entry mutates.
 struct QueryScratch {
     title_l: String,
     url_l: String,
@@ -719,10 +631,6 @@ fn matches_scratch(q: &str, s: &QueryScratch) -> bool {
     s.title_l.contains(q) || s.url_l.contains(q) || s.host.contains(q)
 }
 
-/// The recency weight of ONE visit at a given age —
-/// the legacy places bucket curve (revamp 03,
-/// R1; the reference query anchors are the same numbers):
-///
 /// ```text
 /// age <= 4 days  -> 100
 /// age <= 14 days ->  70
@@ -770,41 +678,25 @@ fn ring_merged(a: &[u64], b: &[u64]) -> Vec<u64> {
 }
 
 /// Did a verdict's visit carry an HTTP error status
-/// (revamp 03, R3)? A successful navigation is never an
-/// error visit; an unsuccessful one with a 4xx/5xx
+///? A successful navigation is never an
+/// Error visit; an unsuccessful one with a 4xx/5xx
 /// status is — it displayed the server's error page,
 /// not a page the user can rely on being suggestible.
 fn verdict_is_error_visit(success: bool, http_status: i32) -> bool {
     !success && (400..=599).contains(&http_status)
 }
 
-/// The frecency score of one history entry at `now_ms`
-/// (revamp 03, R1 — the legacy places model,
-/// reimplemented from its published formula, never its
-/// code): each SAMPLED visit (the entry's last
-/// ≤[`MAX_RECENT_VISITS`] timestamps) contributes the
-/// bucket weight of ITS OWN age; the sampled mean is
-/// then scaled by the TOTAL visit count —
-///
 /// ```text
 /// points   = Σ bucket_weight(age of sampled visit)
 /// score    = ceil(visits * points / sampled) + typed_visits * 100
 /// ```
 ///
-/// The pre-revamp formula multiplied the total count by
-/// the LAST visit's weight alone, so one fresh visit
-/// resurrected a hundred ancient ones at full weight;
-/// here 100 ancient visits + 1 fresh one sample as
-/// 1 fresh + 9 ancient and score an order of magnitude
-/// lower. A pre-v2 entry (empty ring) falls back to the
-/// single-sample shape: `visits * bucket_weight(age of
-/// last_visited)`. The typed term is R2's flat bonus
-/// (The reference model weights a typed visit ×20 a link visit;
-/// the count of typed visits is what Pico stores, so
-/// the bonus is per typed visit at the base weight).
-/// Ordering ties break on `last_visited` (newer first),
-/// then URL ascending — the full ordering is total, so
-/// two runs over the same store always agree (pinned
+/// The typed term is R2's flat bonus (The reference model
+/// weights a typed visit ×20 a link visit; the count of typed
+/// visits is what Pico stores, so the bonus is per typed visit
+/// at the base weight). Ordering ties break on `last_visited`
+/// (newer first), then URL ascending — the full ordering is
+/// total, so two runs over the same store always agree (pinned
 /// by test).
 pub fn frecency_score(entry: &HistoryEntry, now_ms: u64) -> u64 {
     let (points, sampled) = if entry.recent_visits.is_empty() {
@@ -820,13 +712,13 @@ pub fn frecency_score(entry: &HistoryEntry, now_ms: u64) -> u64 {
             .sum();
         (pts, entry.recent_visits.len() as u64)
     };
-    let base = (entry.visits as u64)
+    let base = u64::from(entry.visits)
         .saturating_mul(points)
         .div_ceil(sampled.max(1));
-    base.saturating_add((entry.typed_visits as u64).saturating_mul(100))
+    base.saturating_add(u64::from(entry.typed_visits).saturating_mul(100))
 }
 
-/// Polish F11: what a bookmark toggle actually did.
+/// What a bookmark toggle actually did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BookmarkOutcome {
     Added,
@@ -839,27 +731,21 @@ pub enum BookmarkOutcome {
 
 impl NavStore {
     /// Sanitize a store that came from disk (or anywhere
-    /// untrusted): drop unrecordable URLs, clean titles,
-    /// fill empty titles with the fallback, dedupe by
-    /// canonical key (bookmarks keep the first/newest;
-    /// history merges duplicates by summing visits and
-    /// taking the latest visit/title), re-sort both
-    /// lists newest-first, and enforce both caps.
-    /// `now_ms` is the caller's clock (this module keeps
-    /// none of its own): timestamps from the future are
-    /// clamped to it (through
-    /// 0.41.0 a hand-grown future `last_visited` pinned
-    /// an entry to the top of the recency sort and the
-    /// frecency table indefinitely).
+    /// untrusted): drop unrecordable URLs, clean titles, fill
+    /// empty titles with the fallback, dedupe by canonical key
+    /// (bookmarks keep the first/newest; history merges
+    /// duplicates by summing visits and taking the latest
+    /// visit/title), re-sort both lists newest-first, and
+    /// enforce both caps.
     pub fn sanitized(mut self, now_ms: u64) -> Self {
         self.version = NAV_SCHEMA_VERSION;
-        // a loaded store
-        // self-cleans against its own deletion record —
-        // the same survival filters `merge_nav_stores`
-        // applies (see there for the rules and the
-        // same-millisecond caveat). Tombstones are
-        // normalized first so the lookups below see one
-        // entry per key at its max `at_ms`.
+        // A loaded store self-cleans against its own
+        // deletion record — the same survival filters
+        // `merge_nav_stores` applies (see there for the
+        // rules and the same-millisecond caveat).
+        // Tombstones are normalized first so the
+        // lookups below see one entry per key at its
+        // max `at_ms`.
         let pruned_floor = prune_tombstones(&mut self.tombstones);
         self.tombstone_floor_ms = self.tombstone_floor_ms.max(pruned_floor);
         let tombstone_at: std::collections::HashMap<&str, u64> = self
@@ -867,16 +753,7 @@ impl NavStore {
             .iter()
             .map(|t| (t.key.as_str(), t.at_ms))
             .collect();
-        // PERF (0.41.2): both dedupe passes below used to
-        // recompute the canonical key of every already-kept
-        // entry for every candidate — O(N²) key computations
-        // (a key is a URL parse plus allocations), measured
-        // at ~0.3–8.7 s for a full store on the bench host.
-        // Keys are now computed once per entry and carried in
-        // a set/index map; the kept set never holds two
-        // entries with the same key, so set membership /
-        // first-index lookup is exactly the old linear scan's
-        // verdict. Pinned by the differential tests in
+        // Pinned by the differential tests in
         // `tests/perf_equiv.rs`.
         let mut bookmarks: Vec<Bookmark> = Vec::new();
         let mut bookmark_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -885,8 +762,6 @@ impl NavStore {
                 continue;
             }
             let key = canonical_nav_key(&b.url);
-            // a bookmark survives only
-            // when it was added after its tombstone.
             if let Some(&at) = tombstone_at.get(key.as_str()) {
                 if b.added_at.min(now_ms) <= at {
                     continue;
@@ -902,15 +777,6 @@ impl NavStore {
             b.added_at = b.added_at.min(now_ms);
             bookmarks.push(b);
         }
-        // sort by added_at
-        // (through 0.41.0 bookmarks were ordered by file
-        // position; the history half already sorted).
-        // Revamp 03 (R5): NO truncation — bookmarks are
-        // never auto-pruned, here or anywhere (the
-        // reference expiration policy refuses to expire a
-        // bookmarked page outright); the cap is enforced by REFUSING a
-        // new bookmark in `toggle_bookmark`, never by
-        // silently dropping an existing one.
         bookmarks.sort_by(|a, b| b.added_at.cmp(&a.added_at).then_with(|| a.url.cmp(&b.url)));
         self.bookmarks = bookmarks;
 
@@ -929,11 +795,7 @@ impl NavStore {
                 e.visits = 1;
             }
             e.last_visited = e.last_visited.min(now_ms);
-            // Revamp 03 (R1): normalize the frecency
-            // ring — timestamps clamped to now like
-            // `last_visited`, sorted oldest-first,
-            // capped at the sample bound.
-            for ts in e.recent_visits.iter_mut() {
+            for ts in &mut e.recent_visits {
                 *ts = (*ts).min(now_ms);
             }
             e.recent_visits.sort_unstable();
@@ -941,7 +803,7 @@ impl NavStore {
                 e.recent_visits
                     .drain(..e.recent_visits.len() - MAX_RECENT_VISITS);
             }
-            // a history entry survives
+            // A history entry survives
             // only when visited after the clear watermark
             // AND after its tombstone (when one exists).
             if e.last_visited <= self.history_cleared_at {
@@ -956,11 +818,6 @@ impl NavStore {
             if let Some(&idx) = history_index.get(&key) {
                 let existing = &mut history[idx];
                 existing.visits = existing.visits.saturating_add(e.visits);
-                // Revamp 03: the dedupe merge sums the
-                // typed counts like the visit counts,
-                // unions the frecency rings, and keeps
-                // the entry unproven only when BOTH
-                // spellings are unproven.
                 existing.typed_visits = existing.typed_visits.saturating_add(e.typed_visits);
                 existing.unproven = existing.unproven && e.unproven;
                 existing.recent_visits = ring_merged(&existing.recent_visits, &e.recent_visits);
@@ -979,24 +836,15 @@ impl NavStore {
                 .then_with(|| a.url.cmp(&b.url))
         });
         self.history = history;
-        // Revamp 03 (R6): the cap prunes by VALUE
-        // (lowest frecency first, recent entries
-        // protected), not by a blind tail truncate.
         self.prune_history(now_ms);
         self
     }
 
-    /// Prune history down to [`MAX_HISTORY`] by value
-    /// (revamp 03, R6 — the reference expiration shape,
-    /// scaled): victims are the LOWEST-frecency entries;
-    /// an entry visited within the last 24 h is never
-    /// pruned while any older candidate exists. Ties
-    /// break oldest-visited first, then URL descending,
-    /// so the victim set is a total, deterministic
-    /// function of the store and `now_ms`. A bookmarked
-    /// page's HISTORY entry may prune — the bookmark
-    /// itself is a separate record and always survives
-    /// (R5).
+    /// Ties break oldest-visited first, then URL descending, so
+    /// the victim set is a total, deterministic function of the
+    /// store and `now_ms`. A bookmarked page's HISTORY entry
+    /// may prune — the bookmark itself is a separate record and
+    /// always survives (R5).
     fn prune_history(&mut self, now_ms: u64) {
         if self.history.len() <= MAX_HISTORY {
             return;
@@ -1027,14 +875,7 @@ impl NavStore {
     // -- bookmarks -------------------------------------------------
 
     pub fn is_bookmarked(&self, url: &str) -> bool {
-        // Canonical identity (0.41.1, Front B F5): a
-        // spelling variant of a bookmarked page IS the
-        // bookmark.
         let key = canonical_nav_key(url);
-        // Revamp 03 (G8, prefilter half): every stored
-        // key is computed exactly once into a vector up
-        // front; the scan below is a plain string
-        // compare, never a re-parse per comparison.
         let keys: Vec<String> = self
             .bookmarks
             .iter()
@@ -1044,7 +885,7 @@ impl NavStore {
     }
 
     /// The stored entries' canonical keys, computed
-    /// once (revamp 03, G8 prefilter): used by the one
+    /// once: used by the one
     /// scan that is exhaustive by nature
     /// (`remove_history`'s retain), which would
     /// otherwise re-parse every stored URL inside its
@@ -1085,12 +926,9 @@ impl NavStore {
             .retain(|t| !(t.key == key && t.at_ms <= now_ms));
     }
 
-    /// Toggle one URL's bookmark. Returns the NEW state
-    /// (`true` = now bookmarked). An unrecordable URL
-    /// changes nothing and returns `false`.
-    /// Polish F11: the distinguishable outcome of a bookmark
-    /// toggle — a cap refusal is NOT an un-bookmark, and the
-    /// shell needs to tell them apart to give feedback.
+    /// Toggle one URL's bookmark. Returns the NEW state (`true`
+    /// = now bookmarked). An unrecordable URL changes nothing
+    /// and returns `false`.
     pub fn toggle_bookmark_outcome(
         &mut self,
         url: &str,
@@ -1121,15 +959,11 @@ impl NavStore {
         if !is_recordable_url(url) {
             return false;
         }
-        // Revamp 03 (R5): at the cap a NEW bookmark is
-        // REFUSED — the caller's star simply does not
-        // light — instead of the pre-revamp truncate,
-        // which silently destroyed the oldest bookmark.
         // Bookmarks are never auto-pruned, anywhere.
         if self.bookmarks.len() >= MAX_BOOKMARKS {
             return false;
         }
-        // bookmarking is a fresh
+        // Bookmarking is a fresh
         // action — it supersedes any deletion of the key.
         self.drop_tombstone(&canonical_nav_key(url), now_ms);
         let mut title = clean_title(title);
@@ -1147,17 +981,9 @@ impl NavStore {
         true
     }
 
-    /// Remove one bookmark AND tombstone its canonical
-    /// key at `now_ms` (the
-    /// `now_ms` parameter follows this module's standing
-    /// pattern: no clock of its own, callers inject time
-    /// exactly as `record_visit`/`toggle_bookmark`
-    /// already did; the remove/clear verbs were the only
-    /// ones taking no time, because through 0.41.2 a
-    /// deletion needed no timestamp). A tombstone is
-    /// pushed only when an entry was actually removed:
-    /// a remove that matched nothing (a toggle's probe,
-    /// a stale UI row) must not suppress another
+    /// A tombstone is pushed only when an entry was actually
+    /// removed: a remove that matched nothing (a toggle's
+    /// probe, a stale UI row) must not suppress another
     /// process's live entry.
     pub fn remove_bookmark(&mut self, url: &str, now_ms: u64) -> bool {
         let key = canonical_nav_key(url);
@@ -1182,30 +1008,20 @@ impl NavStore {
 
     // -- history ---------------------------------------------------
 
-    /// Record one visit. Returns `true` when the store
-    /// changed (a new entry, or an in-place update).
-    /// Unrecordable URLs change nothing. This plain
-    /// shape is a proven, untyped visit (the shape every
-    /// pre-revamp caller and test uses); the verdict
-    /// path records through [`NavStore::record_visit_full`].
+    /// Record one visit. Returns `true` when the store changed
+    /// (a new entry, or an in-place update). Unrecordable URLs
+    /// change nothing.
     pub fn record_visit(&mut self, url: &str, title: &str, now_ms: u64) -> bool {
         self.record_visit_full(url, title, now_ms, false, None)
     }
 
-    /// Record one visit with its revamp-03 signals:
-    /// `typed` (the navigation was submitted from the
-    /// address bar / a suggestion pick, R2) and
-    /// `verdict` — `Some((success, http_status))` from
-    /// the navigation's own completion verdict, or
-    /// `None` for a verdict-less flush record (tab/app
-    /// close, queue eviction). The hidden rule (R3): an
-    /// entry whose visits ALL carried an HTTP error
-    /// status is `unproven` — shown in history, skipped
-    /// by suggestions; the first non-error visit proves
+    /// The hidden rule (R3): an entry whose visits ALL carried
+    /// an HTTP error status is `unproven` — shown in history,
+    /// skipped by suggestions; the first non-error visit proves
     /// it. A `None` verdict counts as proven (the
-    /// degrade-to-record doctrine: flush records must
-    /// never hide a dev-server page that merely closed
-    /// before its verdict landed).
+    /// degrade-to-record doctrine: flush records must never
+    /// hide a dev-server page that merely closed before its
+    /// verdict landed).
     pub fn record_visit_full(
         &mut self,
         url: &str,
@@ -1217,26 +1033,20 @@ impl NavStore {
         self.record_visit_inner(url, title, now_ms, typed, verdict, false)
     }
 
-    /// Polish F14 (flow B): a verdict-less FLUSH record (tab
-    /// close, app close, next-navigation CommitStart). Unlike a
+    /// (flow B): a verdict-less FLUSH record (tab close, app
+    /// close, next-navigation CommitStart). Unlike a
     /// verdict-confirmed record, a flush record must respect the
     /// `history_cleared_at` watermark: when the caller knows the
     /// visit began at or before the clear (`began_at_ms`), a
-    /// flush landing after the clear must not resurrect it. The
-    /// shell passes its flush watermark check through
-    /// [`NavStore::flush_record_allowed`]; this entry point
-    /// refuses when the store's watermark is newer than the
-    /// visit's own start stamp carried in `now_ms` semantics —
-    /// see the shell helper, which only calls this when the
-    /// pending visit predates the clear.
+    /// flush landing after the clear must not resurrect it.
     pub fn record_visit_flush(&mut self, url: &str, title: &str, now_ms: u64, typed: bool) -> bool {
         self.record_visit_inner(url, title, now_ms, typed, None, true)
     }
 
-    /// Polish F14: may a flush-originated record for a visit
-    /// that STARTED at `began_at_ms` be recorded, given the
-    /// clear watermark? A visit that began at or before the
-    /// last clear belongs to the cleared history.
+    /// May a flush-originated record for a visit that
+    /// STARTED at `began_at_ms` be recorded, given the clear
+    /// watermark? A visit that began at or before the last
+    /// clear belongs to the cleared history.
     pub fn flush_record_allowed(&self, began_at_ms: u64) -> bool {
         self.history_cleared_at == 0 || began_at_ms > self.history_cleared_at
     }
@@ -1253,10 +1063,10 @@ impl NavStore {
         if !is_recordable_url(url) {
             return false;
         }
-        // Polish F14: a flush-originated record whose visit
-        // stamp is at or before the clear watermark belongs to
-        // the history the user cleared — refuse it here, at the
-        // record layer, not only in `sanitized`/merge.
+        // A flush-originated record whose visit stamp is at or
+        // before the clear watermark belongs to the history the
+        // user cleared — refuse it here, at the record layer,
+        // not only in `sanitized`/merge.
         if flush_originated
             && self.history_cleared_at > 0
             && now_ms <= self.history_cleared_at
@@ -1264,25 +1074,13 @@ impl NavStore {
         {
             return false;
         }
-        let error_visit = verdict
-            .map(|(success, status)| verdict_is_error_visit(success, status))
-            .unwrap_or(false);
+        let error_visit =
+            verdict.is_some_and(|(success, status)| verdict_is_error_visit(success, status));
         let title = clean_title(title);
         let key = canonical_nav_key(url);
-        // a fresh visit supersedes a
+        // A fresh visit supersedes a
         // deletion of the same key (see drop_tombstone).
         self.drop_tombstone(&key, now_ms);
-        // Revamp 03 (G8, perf-amended): the position
-        // scan exits at the first canonical match — the
-        // store is most-recent-first, so a repeat visit
-        // finds its entry within the first few positions.
-        // (The first G8 shape computed every stored key
-        // up front; the coordinator's bench caught that
-        // making EVERY record pay a full-store pass —
-        // ~6 ms per call at the 2,000-entry cap against
-        // the early-exit scan's amortized ~50 µs. The
-        // prefilter survives where a scan is exhaustive
-        // by nature: `remove_history`'s retain.)
         if let Some(pos) = self
             .history
             .iter()
@@ -1392,7 +1190,7 @@ impl NavStore {
     /// most-recent-first.
     pub fn search_history(&self, query: &str) -> Vec<HistoryEntry> {
         let q = query.trim().to_lowercase();
-        // Perf (Lane D, F3): one scratch per entry per pass.
+        // One scratch per entry per pass.
         self.history
             .iter()
             .filter(|e| matches_scratch(&q, &query_scratch(&e.title, &e.url)))
@@ -1417,7 +1215,7 @@ impl NavStore {
             if out.len() >= limit {
                 return out;
             }
-            // Perf (Lane D, F3): scratch built once per entry.
+            // Scratch built once per entry.
             if matches_scratch(&q, &query_scratch(&b.title, &b.url)) {
                 out.push(Suggestion {
                     url: b.url.clone(),
@@ -1426,36 +1224,18 @@ impl NavStore {
                 });
             }
         }
-        // PERF (0.41.2): the bookmark/history dedupe used to
-        // recompute BOTH sides' canonical keys for every
-        // (bookmark × history-entry) comparison — O(B·H) key
-        // computations, each a URL parse plus allocations.
-        // The bookmark keys are now computed once into a set
-        // and each history entry's key once: membership in
-        // the set is exactly the old `any(==)` verdict. The
-        // empty-set short-circuit preserves the old cost
-        // profile when no bookmark matched (the old `any()`
-        // over an empty `out` computed no keys at all).
-        //
-        // Revamp 03 (G8 + R3 + R2, perf-amended):
-        // unproven entries (all visits so far were HTTP
-        // errors) are skipped here and ONLY here — the
-        // history page and Recent tiles still show them.
-        // Canonical keys are computed only for entries
-        // that pass the text filters, and only when a
-        // bookmark actually matched (the dedupe is their
-        // only consumer): canonicalizing the whole store
-        // on every keystroke cost ~2.7 ms at the cap for
-        // a filter that usually keeps a handful of rows.
+        // Canonical keys are computed only for entries that
+        // pass the text filters, and only when a bookmark
+        // actually matched (the dedupe is their only
+        // consumer): canonicalizing the whole store on every
+        // keystroke cost ~2.7 ms at the cap for a filter that
+        // usually keeps a handful of rows.
         let bookmark_keys: std::collections::HashSet<String> =
             out.iter().map(|s| canonical_nav_key(&s.url)).collect();
-        // Perf (Lane D, F3): the scratch pass runs once over
-        // the store; frecency scores are then precomputed
-        // ONCE per surviving entry and carried into the sort,
-        // instead of being recomputed on both sides of every
-        // comparison. The comparator below applies the exact
-        // original ordering keys in the exact original order,
-        // so the sorted result is byte-identical.
+        // The scratch pass runs once over the store; frecency
+        // scores are then precomputed ONCE per surviving entry
+        // and carried into the sort, instead of being
+        // recomputed on both sides of every comparison.
         let mut hist: Vec<(&HistoryEntry, u64)> = self
             .history
             .iter()
@@ -1508,12 +1288,6 @@ pub enum NavLoadOutcome {
     Corrupt(String),
 }
 
-/// Parse a nav file's text: strict first (the shape
-/// Pico writes), then the tolerant per-entry parse
-/// (through 0.41.0 the
-/// all-or-nothing struct parse let ONE malformed entry
-/// poison the whole file: every bookmark and every
-/// history entry gone for one bad row).
 fn parse_nav(text: &str) -> Option<NavStore> {
     if let Ok(store) = serde_json::from_str::<NavStore>(text) {
         return Some(store);
@@ -1521,8 +1295,10 @@ fn parse_nav(text: &str) -> Option<NavStore> {
     let value: serde_json::Value = serde_json::from_str(text).ok()?;
     let obj = value.as_object()?;
     let mut store = NavStore::default();
-    if let Some(v) = obj.get("version").and_then(|v| v.as_u64()) {
-        store.version = v as u32;
+    if let Some(v) = obj.get("version").and_then(serde_json::Value::as_u64) {
+        // A version past u32 is from no Pico; read it as the
+        // newest possible so it is never mistaken for an old one.
+        store.version = u32::try_from(v).unwrap_or(u32::MAX);
     }
     if let Some(arr) = obj.get("bookmarks").and_then(|v| v.as_array()) {
         store.bookmarks = arr
@@ -1536,11 +1312,14 @@ fn parse_nav(text: &str) -> Option<NavStore> {
             .filter_map(|e| serde_json::from_value::<HistoryEntry>(e.clone()).ok())
             .collect();
     }
-    // the deletion record rides the
+    // The deletion record rides the
     // tolerant parse too — a file whose strict parse
     // failed on one entry must not lose its tombstones
     // with it.
-    if let Some(v) = obj.get("history_cleared_at").and_then(|v| v.as_u64()) {
+    if let Some(v) = obj
+        .get("history_cleared_at")
+        .and_then(serde_json::Value::as_u64)
+    {
         store.history_cleared_at = v;
     }
     if let Some(arr) = obj.get("tombstones").and_then(|v| v.as_array()) {
@@ -1549,30 +1328,27 @@ fn parse_nav(text: &str) -> Option<NavStore> {
             .filter_map(|e| serde_json::from_value::<Tombstone>(e.clone()).ok())
             .collect();
     }
-    // REMASTER 04-F6: the prune floor rides the tolerant
-    // parse too, for the same reason as the tombstones.
-    if let Some(v) = obj.get("tombstone_floor_ms").and_then(|v| v.as_u64()) {
+    // The prune floor rides the tolerant parse too, for
+    // the same reason as the tombstones.
+    if let Some(v) = obj
+        .get("tombstone_floor_ms")
+        .and_then(serde_json::Value::as_u64)
+    {
         store.tombstone_floor_ms = v;
     }
     Some(store)
 }
 
-/// Move an unusable nav file aside:
-/// through 0.41.0 a corrupt file was left
-/// in place and the in-memory store started empty — so
-/// the FIRST save of the session (a window close saves
-/// unconditionally) silently overwrote the only copy of
-/// the user's record with near-empty defaults. The
-/// corrupt bytes now move to `nav.json.corrupt` at load
-/// time, before any save can happen; a previous
-/// quarantine is replaced (the newest corruption is the
-/// interesting one). Best-effort: a failed rename leaves
-/// the file where it was and changes nothing else.
+/// The corrupt bytes now move to `nav.json.corrupt` at load
+/// time, before any save can happen; a previous quarantine is
+/// replaced (the newest corruption is the interesting one).
+/// Best-effort: a failed rename leaves the file where it was
+/// and changes nothing else.
 fn quarantine_corrupt(path: &Path) {
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "nav.json".to_string());
+    let name = path.file_name().map_or_else(
+        || "nav.json".to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
     let target = path.with_file_name(format!("{name}.corrupt"));
     let _ = std::fs::remove_file(&target);
     let _ = std::fs::rename(path, &target);
@@ -1581,7 +1357,7 @@ fn quarantine_corrupt(path: &Path) {
 /// The save temps sitting next to the nav file
 /// (`nav.json.<pid>.tmp` — see `save_to`), newest first.
 /// the state loader has
-/// recovered interrupted saves from temps since v28;
+/// recovered interrupted saves from temps;
 /// the nav loader never looked, so a crash between the
 /// temp's fsync and its rename lost the newest store
 /// even though a complete copy sat beside the file.
@@ -1589,10 +1365,10 @@ fn temp_siblings(path: &Path) -> Vec<PathBuf> {
     let Some(dir) = path.parent() else {
         return Vec::new();
     };
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "nav.json".to_string());
+    let name = path.file_name().map_or_else(
+        || "nav.json".to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
     let prefix = format!("{name}.");
     let mut temps: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
     if let Ok(entries) = std::fs::read_dir(dir) {
@@ -1615,8 +1391,7 @@ fn temp_siblings(path: &Path) -> Vec<PathBuf> {
 fn temp_age_ms(mtime: std::time::SystemTime, now_ms: u64) -> u64 {
     let mtime_ms = mtime
         .duration_since(std::time::SystemTime::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
+        .map_or(0, |d| d.as_millis() as u64);
     now_ms.saturating_sub(mtime_ms)
 }
 
@@ -1628,19 +1403,16 @@ fn clean_stale_temps(path: &Path, now_ms: u64) {
     for temp in temp_siblings(path) {
         let stale = std::fs::metadata(&temp)
             .and_then(|m| m.modified())
-            .map(|t| temp_age_ms(t, now_ms) > STALE_TEMP_MS)
-            .unwrap_or(false);
+            .is_ok_and(|t| temp_age_ms(t, now_ms) > STALE_TEMP_MS);
         if stale {
             let _ = std::fs::remove_file(&temp);
         }
     }
 }
 
-/// Promote the newest COMPLETE save temp over a missing
-/// or corrupt main file (0.41.1, Front B F10). Returns
-/// the recovered store; the temp is renamed onto the
-/// real path (best-effort — the store is returned either
-/// way, and the next save rewrites the file properly).
+/// Returns the recovered store; the temp is renamed onto the
+/// real path (best-effort — the store is returned either way,
+/// and the next save rewrites the file properly).
 fn recover_from_temp(path: &Path, now_ms: u64) -> Option<NavStore> {
     for temp in temp_siblings(path) {
         let Ok(text) = std::fs::read_to_string(&temp) else {
@@ -1707,9 +1479,9 @@ fn load_main(path: &Path, now_ms: u64) -> NavLoadOutcome {
 /// would double-count the shared history on every save.
 /// The title follows the newer `last_visited`.
 pub fn merge_nav_stores(ours: &NavStore, disk: &NavStore) -> NavStore {
-    // REMASTER 04-F6: capture each side's key sets BEFORE
-    // the union — the floor filter below needs to know
-    // which entries exist in only one side.
+    // Capture each side's key sets BEFORE the union — the
+    // floor filter below needs to know which entries
+    // exist in only one side.
     let ours_bookmark_keys: std::collections::HashSet<String> = ours
         .bookmarks
         .iter()
@@ -1730,16 +1502,11 @@ pub fn merge_nav_stores(ours: &NavStore, disk: &NavStore) -> NavStore {
         .iter()
         .map(|x| canonical_nav_key(&x.url))
         .collect();
-    // PERF (0.41.2): same O(N²)-key trap as `sanitized` —
-    // the membership/find scans recomputed the canonical
-    // key of every entry already in `out` for every disk
-    // entry. Keys are now computed once per entry: a set
-    // for bookmarks (updated as disk extras land, exactly
-    // like the old scan over the growing `out`) and a
-    // first-index map for history (the old `find` returns
-    // the FIRST match; the map is built first-wins and
-    // extended as disk extras are pushed). Pinned by the
-    // differential tests in `tests/perf_equiv.rs`.
+    // PERF: same O(N²)-key trap as `sanitized` — the
+    // membership/find scans recomputed the canonical key of
+    // every entry already in `out` for every disk entry.
+    // Pinned by the differential tests in
+    // `tests/perf_equiv.rs`.
     let mut out = ours.clone();
     let mut bookmark_keys: std::collections::HashSet<String> = out
         .bookmarks
@@ -1766,12 +1533,6 @@ pub fn merge_nav_stores(ours: &NavStore, disk: &NavStore) -> NavStore {
                     existing.title = e.title.clone();
                 }
                 existing.visits = existing.visits.max(e.visits);
-                // Revamp 03: the new fields merge by the
-                // same shared-base rules — typed counts
-                // MAX (never sum, like visits), rings
-                // union, and an entry is unproven only
-                // when BOTH sides are (either side's
-                // successful visit proves it).
                 existing.typed_visits = existing.typed_visits.max(e.typed_visits);
                 existing.unproven = existing.unproven && e.unproven;
                 existing.recent_visits = ring_merged(&existing.recent_visits, &e.recent_visits);
@@ -1782,31 +1543,22 @@ pub fn merge_nav_stores(ours: &NavStore, disk: &NavStore) -> NavStore {
             }
         }
     }
-    // the union above is
-    // deletion-blind — a store that still holds an entry
-    // another process cleared or removed would resurrect
-    // it here. The merged deletion record is the max
-    // clear watermark plus the union of both sides'
-    // tombstones; the merged entries are then filtered
-    // by it: a history entry survives iff it was visited
-    // after the watermark AND after its key's tombstone
-    // (when one exists); a bookmark survives iff it was
-    // added after its key's tombstone. Causality within
-    // the SAME millisecond is not representable in these
-    // stamps — a delete and a re-visit stamped with the
-    // same `now_ms` resolve to the deletion (the strict
-    // `>` survival rule), which is the safe direction
-    // for a privacy record.
-    // REMASTER 04-F6: the floor filter. An entry present
-    // in only ONE side, whose newest activity is at or
-    // below the OTHER side's tombstone floor, falls in
-    // the horizon of tombstones that side pruned away —
-    // it is treated as deleted and dropped, instead of
-    // resurrecting through the union. An entry present
-    // in BOTH sides is untouched by this rule (both
-    // processes hold it live), and an entry newer than
-    // the other side's floor postdates every pruned
-    // deletion, so it survives as a genuine record.
+    // The union above is deletion-blind — a store that still
+    // holds an entry another process cleared or removed would
+    // resurrect it here. Causality within the SAME millisecond
+    // is not representable in these stamps — a delete and a
+    // re-visit stamped with the same `now_ms` resolve to the
+    // deletion (the strict `>` survival rule), which is the
+    // safe direction for a privacy record. the floor filter.
+    // An entry present in only ONE side, whose newest activity
+    // is at or below the OTHER side's tombstone floor, falls
+    // in the horizon of tombstones that side pruned away — it
+    // is treated as deleted and dropped, instead of
+    // resurrecting through the union. An entry present in BOTH
+    // sides is untouched by this rule (both processes hold it
+    // live), and an entry newer than the other side's floor
+    // postdates every pruned deletion, so it survives as a
+    // genuine record.
     out.bookmarks.retain(|b| {
         let key = canonical_nav_key(&b.url);
         let only_ours = ours_bookmark_keys.contains(&key) && !disk_bookmark_keys.contains(&key);
@@ -1868,35 +1620,27 @@ pub fn merge_nav_stores(ours: &NavStore, disk: &NavStore) -> NavStore {
     out
 }
 
-/// Save with the two-process merge:
-/// Move to New Window spawns a second
-/// Pico, and through 0.41.0 both processes saved their
-/// startup snapshot over the same file — whichever
-/// saved last silently erased the other's whole
-/// session of bookmarks and history. The save now
-/// re-reads the on-disk store under a lock file
-/// (`nav.lock`, the downloads SaveLock discipline) and
-/// merges before writing, so neither process's records
-/// are lost. (The in-memory store is not updated with
-/// the merged result; the other process's entries
-/// appear at next launch, and every later save merges
-/// again, so nothing is ever overwritten away.)
-/// Perf (Lane D, F1): the stat-guard fast path for
-/// `save_merged`. This process remembers, per nav file, the
-/// fingerprint of the bytes it last wrote there — length,
-/// mtime, and an FNV-1a hash of the serialized bytes — plus
-/// the sanitized store those bytes hold. On a later save,
-/// if the file on disk still matches that fingerprint
-/// exactly (stat first, then a hash of the bytes), the
-/// load + parse of the on-disk store is skipped: the disk
-/// store IS the remembered store. ANY mismatch or doubt —
-/// different length, different mtime, different hash, an
-/// unreadable file, no memory of writing it — takes the
-/// full load + merge path below, so a second process's
-/// records are never overwritten away (the two-process
-/// safety the merge exists for is the invariant; the fast
-/// path only ever fires on a file provably untouched since
-/// this process wrote it).
+/// The save now re-reads the on-disk store under a lock file
+/// (`nav.lock`, the downloads SaveLock discipline) and merges
+/// before writing, so neither process's records are lost. (The
+/// in-memory store is not updated with the merged result; the
+/// other process's entries appear at next launch, and every
+/// later save merges again, so nothing is ever overwritten
+/// away.) the stat-guard fast path for `save_merged`. This
+/// process remembers, per nav file, the fingerprint of the
+/// bytes it last wrote there — length, mtime, and an FNV-1a
+/// hash of the serialized bytes — plus the sanitized store
+/// those bytes hold. On a later save, if the file on disk still
+/// matches that fingerprint exactly (stat first, then a hash of
+/// the bytes), the load + parse of the on-disk store is
+/// skipped: the disk store IS the remembered store. ANY
+/// mismatch or doubt — different length, different mtime,
+/// different hash, an unreadable file, no memory of writing it
+/// — takes the full load + merge path below, so a second
+/// process's records are never overwritten away (the
+/// two-process safety the merge exists for is the invariant;
+/// the fast path only ever fires on a file provably untouched
+/// since this process wrote it).
 ///
 /// `pure` marks a remembered store written through
 /// [`save_merged_adopt`], whose caller REPLACED its
@@ -1921,7 +1665,7 @@ static LAST_WRITTEN: std::sync::Mutex<Option<std::collections::HashMap<PathBuf, 
     std::sync::Mutex::new(None);
 static FAST_PATH_SAVES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// How many saves have taken the F1 fast path in this
+/// How many saves have taken the fast path in this
 /// process (diagnostics / tests).
 pub fn nav_fast_path_saves() -> u64 {
     FAST_PATH_SAVES.load(std::sync::atomic::Ordering::Relaxed)
@@ -1969,10 +1713,10 @@ fn write_serialized(
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "nav.json".to_string());
+    let name = path.file_name().map_or_else(
+        || "nav.json".to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
     let tmp = path.with_file_name(format!("{name}.{}.tmp", std::process::id()));
     let text = serde_json::to_string(store)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
@@ -2003,20 +1747,17 @@ fn save_merged_impl(
     now_ms: u64,
     adopt: bool,
 ) -> std::io::Result<NavStore> {
-    let dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+    let dir = path.parent().map_or_default(std::path::Path::to_path_buf);
     let _lock = crate::core::download::SaveLock::acquire_named(&dir, "nav.lock");
-    // F1 fast path: the file is provably the one this
+    // Fast path: the file is provably the one this
     // process last wrote (length + mtime + content hash
     // all match the memory), so the disk store is the
     // remembered store — no load, no parse.
     if let Some((len, mtime, hash, remembered, pure)) = last_written_get(path) {
         let stat_matches = std::fs::metadata(path)
-            .map(|m| m.len() == len && m.modified().ok() == Some(mtime))
-            .unwrap_or(false);
+            .is_ok_and(|m| m.len() == len && m.modified().ok() == Some(mtime));
         if stat_matches {
-            let hash_matches = std::fs::read(path)
-                .map(|bytes| fnv1a(&bytes) == hash)
-                .unwrap_or(false);
+            let hash_matches = std::fs::read(path).is_ok_and(|bytes| fnv1a(&bytes) == hash);
             if hash_matches {
                 let merged = if pure && adopt {
                     // The adopting caller's store descends
@@ -2067,38 +1808,25 @@ pub fn save_merged(path: &Path, ours: &NavStore, now_ms: u64) -> std::io::Result
     save_merged_impl(path, ours, now_ms, false).map(|_| ())
 }
 
-/// `save_merged` for a caller that ADOPTS the result
-/// (Lane D, F1): on success `ours` is replaced with the
-/// merged, sanitized store that was actually written, so
-/// this process's in-memory store and the file it last
-/// wrote are the same lineage — the precondition for the
-/// fast path's direct write on later saves. On error
-/// `ours` is untouched.
+/// `save_merged` for a caller that ADOPTS the result: on
+/// success `ours` is replaced with the merged, sanitized
+/// store that was actually written, so this process's
+/// in-memory store and the file it last wrote are the
+/// same lineage — the precondition for the fast path's
+/// direct write on later saves. On error `ours` is
+/// untouched.
 pub fn save_merged_adopt(path: &Path, ours: &mut NavStore, now_ms: u64) -> std::io::Result<()> {
     let written = save_merged_impl(path, ours, now_ms, true)?;
     *ours = written;
     Ok(())
 }
 
-/// Write the store as JSON via a per-process temp
-/// sibling, an fsync, and a durable replace — the house
-/// discipline (`core::persist::durable_replace`): a
-/// crash mid-write can never leave a torn file at the
-/// real path. Revamp 03 (09 G2b): the temp is removed
-/// ONLY when the WRITE phase failed (a torn temp must
-/// never be promoted); when the write completed and
-/// fsynced but the REPLACE phase failed — the AV-scanner
-/// race the retry in `durable_replace` exists for — the
-/// temp is LEFT in place, because it is exactly the
-/// complete copy `recover_from_temp` promotes on the
-/// next load. (Through the revamp this writer deleted
-/// the temp on ANY failure, destroying its own recovery
-/// copy; the state writer never did.) Revamp 03 (R4):
-/// the serialization is compact, not pretty — at the
-/// caps the pretty form roughly doubled the bytes every
-/// save rewrote, for a file no human reads.
+/// Write the store as JSON via a per-process temp sibling, an
+/// fsync, and a durable replace — the house discipline
+/// (`core::persist::durable_replace`): a crash mid-write can
+/// never leave a torn file at the real path.
 pub fn save_to(path: &Path, store: &NavStore) -> std::io::Result<()> {
-    // Lane D (F1): a direct `save_to` write is not a
+    // A direct `save_to` write is not a
     // `save_merged` write the stat guard may trust — it is
     // exactly how another writer's save would look — so it
     // invalidates the guard for this path and the next
@@ -2171,9 +1899,6 @@ mod tests {
 
     #[test]
     fn persisted_secret_gate_keeps_benign_and_refuses_true_secrets() {
-        // Round 3 (audit 02 F2): the recording gate uses
-        // the STRICT persisted-secret predicate, not the
-        // loose ephemeral screen.
         for u in [
             "https://example.com/?country_code=US",
             "https://example.com/?promo_code=SAVE10",
@@ -2196,10 +1921,6 @@ mod tests {
 
     #[test]
     fn sanitized_keeps_benign_params_and_drops_true_secrets() {
-        // Round 3 (audit 02 F2): `sanitized` routes both
-        // bookmarks and history through `is_recordable_url`,
-        // so on load a benign-param entry survives and a
-        // true-secret entry is scrubbed, in both lists.
         let entry = |url: &str, last_visited: u64| HistoryEntry {
             url: url.into(),
             title: "T".into(),
@@ -2355,9 +2076,6 @@ mod tests {
         );
         // Deterministic: the same call twice agrees exactly.
         assert_eq!(s.suggestions("", NOW, 10), sug);
-        // Score function itself, at the bucket edges
-        // (empty ring = the pre-v2 single-sample shape:
-        // visits * bucket_weight(age of last_visited)).
         let e = |visits, age| HistoryEntry {
             url: "https://x.example/".into(),
             title: "X".into(),
@@ -2377,11 +2095,6 @@ mod tests {
         assert_eq!(frecency_score(&e(3, 31 * DAY + 1), NOW), 90);
         assert_eq!(frecency_score(&e(3, 90 * DAY), NOW), 90);
         assert_eq!(frecency_score(&e(3, 90 * DAY + 1), NOW), 30);
-        // The sampled model (R1): 101 visits whose last
-        // 10 sample as 1 fresh + 9 ancient score
-        // ceil(101 * 190 / 10) = 1919 — NOT the old
-        // formula's 101 * 100 = 10100, where the single
-        // fresh visit weighted the whole count.
         let mut sampled = e(101, 0);
         sampled.recent_visits = std::iter::once(NOW - 400 * DAY)
             .cycle()
@@ -2461,7 +2174,7 @@ mod tests {
     fn sanitized_drops_internal_and_merges_dupes() {
         let raw = NavStore {
             version: 99,
-            // the F3 fields ride along at
+            // The extra fields ride along at
             // their defaults (never cleared, no deletions).
             history_cleared_at: 0,
             tombstones: Vec::new(),
@@ -2729,13 +2442,8 @@ mod tests {
         assert!(s.bookmarks.is_empty(), "added before its tombstone");
     }
 
-    // -------------------------------------------------
-    // REVAMP 03 — frecency ring / typed / hidden rule /
-    // bookmark protection / value pruning; 09 G2b
-    // -------------------------------------------------
-
     #[test]
-    fn revamp_ring_is_bounded_and_typed_visits_count() {
+    fn ring_is_bounded_and_typed_visits_count() {
         let mut s = NavStore::default();
         for i in 0..15u64 {
             assert!(s.record_visit_full(
@@ -2763,10 +2471,8 @@ mod tests {
     }
 
     #[test]
-    fn revamp_unproven_entries_hide_from_suggestions_until_a_success() {
+    fn unproven_entries_hide_from_suggestions_until_a_success() {
         let mut s = NavStore::default();
-        // A 404-only entry: recorded (the user saw the
-        // server's error page) but unproven.
         assert!(s.record_visit_full(
             "https://dead.example/",
             "Dead",
@@ -2816,7 +2522,7 @@ mod tests {
     }
 
     #[test]
-    fn revamp_typed_entries_rank_ahead_within_the_history_tier() {
+    fn typed_entries_rank_ahead_within_the_history_tier() {
         let mut s = NavStore::default();
         // A heavily visited untyped page…
         for _ in 0..50 {
@@ -2837,7 +2543,7 @@ mod tests {
     }
 
     #[test]
-    fn revamp_bookmark_cap_refuses_new_and_never_prunes_existing() {
+    fn bookmark_cap_refuses_new_and_never_prunes_existing() {
         let mut s = NavStore::default();
         for i in 0..MAX_BOOKMARKS {
             assert!(
@@ -2869,7 +2575,7 @@ mod tests {
     }
 
     #[test]
-    fn revamp_history_pruning_is_by_value_with_a_recency_protection() {
+    fn history_pruning_is_by_value_with_a_recency_protection() {
         let mut s = NavStore::default();
         // One high-value old entry: 500 visits, 30 days
         // out — a blind tail truncate would kill it
@@ -2919,10 +2625,8 @@ mod tests {
     }
 
     #[test]
-    fn revamp_v1_nav_file_loads_losslessly() {
-        // A v1-shaped file: no ring / typed / unproven
-        // fields anywhere, version 1.
-        let dir = std::env::temp_dir().join(format!("pico-navstore-v1-{}", std::process::id()));
+    fn v1_nav_file_loads_losslessly() {
+        let dir = std::env::temp_dir().join(format!("pico-navstore-legacy-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("nav.json");
@@ -2946,7 +2650,7 @@ mod tests {
     }
 
     #[test]
-    fn revamp_replace_failure_keeps_the_complete_temp() {
+    fn replace_failure_keeps_the_complete_temp() {
         // 09 G2b: when the write phase succeeded but the
         // replace fails, the fsynced temp is the loader's
         // recovery copy and must NOT be deleted. Force a
@@ -2984,12 +2688,8 @@ mod tests {
 
     #[test]
     fn remaster_pruned_tombstone_floor_blocks_resurrection() {
-        // REMASTER 04-F6, the audit scenario: a stale
-        // process still holds an entry; the live process
-        // deleted it, then >MAX_TOMBSTONES further
-        // deletions scrolled its tombstone out of the
-        // cap. The persisted floor must still stop the
-        // merge from resurrecting the entry.
+        // The persisted floor must still stop the merge from
+        // resurrecting the entry.
         let victim = "https://victim.example/";
         let mut stale = NavStore::default();
         stale.record_visit(victim, "Victim", 1_000);

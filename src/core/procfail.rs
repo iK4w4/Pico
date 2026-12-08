@@ -1,4 +1,4 @@
-//! WebView2 process-failure policy (revamp 01 G1/R1) — the
+//! WebView2 process-failure policy — the
 //! pure decision behind the shell's `ProcessFailed` /
 //! `BrowserProcessExited` handling.
 //!
@@ -69,9 +69,6 @@ pub enum ProcRecovery {
     /// Reload the affected view (renderer exits land on
     /// the runtime's error page; a reload re-navigates).
     ReloadView,
-    /// Drop the affected content view and rebuild it
-    /// (the only recovery from a browser-process exit:
-    /// the old controller is Closed for good).
     RecreateView,
     /// Rebuild the chrome view (a browser-process exit
     /// closes the chrome's controller too).
@@ -85,15 +82,11 @@ pub enum ProcRecovery {
 pub const RECOVERY_WINDOW_SECS: u64 = 60;
 pub const RECOVERY_BUDGET: u32 = 2;
 
-/// Polish F5: does a failure of this kind CONSUME the
-/// per-view recovery budget? Only kinds whose recovery the
-/// budget actually gates do. Benign `Other` failures
-/// (utility/GPU exits the runtime auto-recreates, answered
-/// `LogOnly`) must not increment the attempt slot — two
-/// harmless GPU exits in a window used to leave a genuine
-/// renderer death unrecovered. Unresponsive strikes DO
-/// count: the reload-on-third-strike policy is defined over
-/// the strike count, exactly as documented below.
+/// Does a failure of this kind CONSUME the per-view recovery
+/// budget? Only kinds whose recovery the budget actually gates
+/// do. Unresponsive strikes DO count: the
+/// reload-on-third-strike policy is defined over the strike
+/// count, exactly as documented below.
 pub fn consumes_budget(kind: ProcKind) -> bool {
     !matches!(kind, ProcKind::Other)
 }
@@ -218,9 +211,9 @@ mod tests {
 
     #[test]
     fn benign_other_failures_do_not_consume_the_budget() {
-        // Polish F5: Other is diagnostics-only and free;
-        // every budget-gated kind (and the unresponsive
-        // strike counter) still counts.
+        // Other is diagnostics-only and free; every
+        // budget-gated kind (and the unresponsive strike
+        // counter) still counts.
         assert!(!consumes_budget(ProcKind::Other));
         assert!(consumes_budget(ProcKind::BrowserExited));
         assert!(consumes_budget(ProcKind::RenderExited));

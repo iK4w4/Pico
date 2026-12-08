@@ -1,27 +1,22 @@
 //! Dump the FINAL assembled chrome and start pages (the exact bytes
-//! the runtime serves) for the jsdom DOM test in scripts/dom_test.mjs
-//! and for manual inspection.
+//! the runtime serves) for inspection in a regular browser.
 //!
-//! Usage: cargo run --example dump_pages -- <out-dir>
-//! Writes <out-dir>/chrome.html and <out-dir>/start.html. The start
-//! page is rendered with a small representative init object — one
-//! service, two recent files (AUDIT V17-1: the DOM test clicks real
-//! rendered items and asserts the exact IPC request each click
-//! emits, so the fixture must contain clickable items).
+//! Usage: `cargo run --no-default-features --example dump_pages -- <out-dir>`.
+//! Writes
+//! <out-dir>/chrome.html and <out-dir>/start.html.
 
 use std::path::PathBuf;
 
 fn main() {
     let dir = std::env::args()
         .nth(1)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
+        .map_or_else(|| PathBuf::from("."), PathBuf::from);
     std::fs::create_dir_all(&dir).expect("create out dir");
     let chrome = pico_core::core::assets::assemble_chrome_html();
-    // 0.35.1 fixture theme: NON-default ember/dark (the default
+    // NON-default ember/dark (the default
     // is forest/light), so the DOM suite proves boot-applied INIT
     // theming instead of passing on the pages' static defaults.
-    // INIT.downloads carries the 0.35.1 card contract model
+    // INIT.downloads carries the card contract model
     // (state/count/speed_bps/paused/queued/newest_name/unseen),
     // active with the humanizer-pinned speed 1258291 ("1.26 MB").
     let start = pico_core::core::assets::assemble_start_html(
@@ -35,7 +30,7 @@ fn main() {
         start.len()
     );
 
-    // The Downloads page (0.34): THE snapshot shape the
+    // The Downloads page: THE snapshot shape the
     // runtime pushes (page init JSON == __picoSetDownloads
     // payload) — one task per status, the failed one carrying
     // its hint + retry_text, the done one its SHA-256, plus
@@ -48,19 +43,13 @@ fn main() {
     std::fs::write(dir.join("downloads.html"), &downloads).expect("write downloads");
     println!("downloads.html {} bytes", downloads.len());
 
-    // The History page (0.41.0): the page-data shape the
-    // runtime pushes ({entries} — the same shape as the
-    // page's init JSON and every full __picoSetHistory
-    // push), two entries with distinct visit counts, so
-    // the DOM test can assert row rendering, the search
-    // round-trip and the remove/clear emissions.
     let history = pico_core::core::assets::assemble_history_html(
         "{\"theme\":\"dark\",\"palette\":\"ember\",\"entries\":[{\"url\":\"https://example.org/beta\",\"title\":\"Beta Page\",\"lastVisited\":1730000200000,\"visits\":3},{\"url\":\"https://example.com/docs\",\"title\":\"Example Docs\",\"lastVisited\":1730000100000,\"visits\":1,\"icon\":\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=\"}]}",
     );
     std::fs::write(dir.join("history.html"), &history).expect("write history");
     println!("history.html {} bytes", history.len());
 
-    // The Shield fixture (AUDIT V23): a minimal page whose head
+    // The Shield fixture: a minimal page whose head
     // installs page-environment stubs FIRST (the "native" fetch /
     // XHR / Response the payload will find) and then the REAL
     // document script built from the synthetic corpus in
@@ -71,9 +60,9 @@ fn main() {
     // localhost) and drives fetch/XHR/JSON.parse/initial-data
     // through the payload exactly as a page would.
     let lists = synthetic_lists();
-    let refs: Vec<&str> = lists.iter().map(|s| s.as_str()).collect();
+    let refs: Vec<&str> = lists.iter().map(std::string::String::as_str).collect();
     let engine = pico_core::core::shield::ShieldEngine::compile(&refs);
-    // AUDIT V26: budgets from core::shield — one definition
+    // Budgets from core::shield — one definition
     // for the app, this dump and the tests, so the DOM proofs
     // run against the shipped payload.
     let (doc_script, info) = engine.build_document_script(
@@ -91,7 +80,7 @@ fn main() {
         info.scriptlet_entries
     );
 
-    // The Lite gate fixture (AUDIT V28, semantics v2 in V29):
+    // The Lite gate fixture:
     // a media stub installed FIRST (the "native" play/pause the
     // gate will wrap, with a call counter, plus the ipc
     // recorder the chosen report lands in), then the REAL gate
@@ -111,13 +100,13 @@ fn main() {
     std::fs::write(dir.join("lite-gate.js"), gate).expect("write lite gate");
     println!("lite-fixture.html {} bytes", lite_fixture.len());
 
-    // The cosmetic/scriptlet LAB fixture (AUDIT V28): a tiny
+    // The cosmetic/scriptlet LAB fixture: a tiny
     // hand-written list compiled by the REAL engine, pinning the
     // behaviors the shipped lists exercise only implicitly —
-    // a generic cosmetic + a scoped exception against it
-    // (A2-M4), an entity-scoped cosmetic (A2-M3), a `set`
-    // scriptlet whose pin must yield while the Shield is off
-    // (A2-H1), and a scoped generichide flag.
+    // a generic cosmetic + a scoped exception against it,
+    // an entity-scoped cosmetic, a `set`
+    // scriptlet whose pin must yield while the Shield is off,
+    // and a scoped generichide flag.
     let lab_list = "\
 ##.ad-generic
 example.com#@#.ad-generic
@@ -160,7 +149,7 @@ fn synthetic_lists() -> Vec<String> {
 /// a counting play() (the "native" implementation the gate
 /// wraps) and a silent pause(). `window.__origPlay` keeps the
 /// exact function identity for the restoration proof.
-const MEDIA_STUB: &str = r#"
+const MEDIA_STUB: &str = r"
 window.__playCalls = 0;
 window.__ipcSent = [];
 window.ipc = { postMessage: function (s) { window.__ipcSent.push(String(s)); } };
@@ -171,7 +160,7 @@ window.__origPlay = function () {
 };
 window.HTMLMediaElement.prototype.play = window.__origPlay;
 window.HTMLMediaElement.prototype.pause = function () { this.__picoPlaying = false; };
-"#;
+";
 
 /// The page-environment stub installed before the payload in
 /// the Shield fixture. Everything the payload might wrap is
@@ -242,12 +231,6 @@ FakeXHR.prototype.send = function () {
 window.__nativeXhrOpen = FakeXHR.prototype.open;
 window.__nativeXhrSend = FakeXHR.prototype.send;
 window.XMLHttpRequest = FakeXHR;
-// AUDIT V28: responseText/response are ACCESSORS on the
-// prototype, as WebIDL defines them on a real browser — the
-// payload's getter-first XHR transform (A2-M6) can only shadow
-// prototype accessors, and with plain data properties the
-// fixture silently exercised only the fallback event hook,
-// which is exactly the ordering hole the fix closed.
 Object.defineProperty(FakeXHR.prototype, "responseText", {
   configurable: true,
   get: function () { return this._responseText || ""; },

@@ -10,15 +10,6 @@
    where this runtime never loads, and its formatters return ""
    for invalid input where the ones below assume valid numbers. */
 
-/* Action transport: every internal-page gesture is posted to
-   Rust as a typed IPC message ({kind: <kind>, ...payload}) —
-   the same channel the chrome's commands and the navigation
-   observer already use. Rust decides each one in ONE dispatch
-   per kind. If window.ipc is somehow unavailable the post is a
-   no-op: on the start page the click is NOT intercepted, so the
-   anchor's own navigation proceeds and the legacy pico://
-   transport lands in exactly the same dispatch. `ev`, when
-   given, is preventDefaulted only when the post will happen. */
 function post(kind, payload, ev) {
   if (window.ipc && typeof window.ipc.postMessage === "function") {
     if (ev) ev.preventDefault();
@@ -48,12 +39,6 @@ function applyTheme(t, p) {
   if (p) document.documentElement.setAttribute("data-palette", p);
 }
 
-/* The ONE theme entry point. The app pushes only
-   window.__picoTheme(payload) with payload =
-   {"v":1,"mode":"dark"|"light","palette":"<id>"}; every other
-   theme input was removed. The hook is defensive: any invalid
-   payload changes nothing, logs one console.warn line, returns
-   false, and never throws. Extra fields are ignored. */
 var _knownPalettes = null;
 var _paletteScanFailed = false;
 function probeKnownPalettes() {

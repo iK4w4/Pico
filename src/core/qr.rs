@@ -2,9 +2,7 @@
 //!
 //! Profile: QR Code Model 2, a single **byte-mode** segment,
 //! error-correction level **M**, automatic smallest-version
-//! selection over versions **1–12**. Input longer than the v12-M
-//! byte capacity (287 bytes) is an error, never a truncated
-//! symbol — a QR that scans wrong is worse than none.
+//! selection over versions **1–12**.
 //!
 //! The encoder is written from the specification's construction:
 //! GF(256) Reed–Solomon (primitive polynomial 0x11D, generator 2),
@@ -20,7 +18,6 @@
 /// Largest version this encoder emits (design target 1–12).
 pub const MAX_VERSION: usize = 12;
 
-/// Byte capacity of the largest supported symbol (v12, level M).
 pub const MAX_PAYLOAD_BYTES: usize = 287;
 
 /// ECC codewords per block, level M, indexed by version (index 0
@@ -106,8 +103,6 @@ fn remainder_bits(version: usize) -> usize {
     }
 }
 
-/// Alignment-pattern center coordinates for `version` (the
-/// standard step computation; v1 has none).
 fn alignment_positions(version: usize, size: usize) -> Vec<usize> {
     if version == 1 {
         return Vec::new();
@@ -133,7 +128,7 @@ fn gf_mul(x: u8, y: u8) -> u8 {
     for i in (0..8).rev() {
         z = (z << 1) ^ if z & 0x80 != 0 { 0x11D } else { 0 };
         if (y >> i) & 1 != 0 {
-            z ^= x as u16;
+            z ^= u16::from(x);
         }
     }
     debug_assert!(z >> 8 == 0);
@@ -194,7 +189,7 @@ impl BitBuf {
     }
     fn push_bytes(&mut self, data: &[u8]) {
         for &b in data {
-            self.push(b as u32, 8);
+            self.push(u32::from(b), 8);
         }
     }
     fn len(&self) -> usize {
@@ -204,7 +199,7 @@ impl BitBuf {
         debug_assert_eq!(self.bits.len() % 8, 0);
         self.bits
             .chunks(8)
-            .map(|c| c.iter().fold(0u8, |acc, &b| (acc << 1) | b as u8))
+            .map(|c| c.iter().fold(0u8, |acc, &b| (acc << 1) | u8::from(b)))
             .collect()
     }
 }
@@ -228,7 +223,7 @@ fn build_data_codewords(data: &[u8], version: usize) -> Vec<u8> {
     let pads = [0xECu8, 0x11u8];
     let mut k = 0;
     while buf.len() < capacity_bits {
-        buf.push(pads[k % 2] as u32, 8);
+        buf.push(u32::from(pads[k % 2]), 8);
         k += 1;
     }
     buf.into_bytes()
@@ -287,9 +282,9 @@ struct Canvas {
 }
 
 impl Canvas {
-    fn new(version: usize) -> Canvas {
+    fn new(version: usize) -> Self {
         let size = version * 4 + 17;
-        Canvas {
+        Self {
             size,
             modules: vec![vec![false; size]; size],
             is_function: vec![vec![false; size]; size],
@@ -325,7 +320,7 @@ impl Canvas {
     /// the (15,5) BCH code with generator 0x537 and XOR mask
     /// 0x5412. Level M's format indicator bits are 0b00.
     fn format_bits(mask: u8) -> u32 {
-        let data: u32 = (mask as u32) & 0x7; // (0b00 << 3) | mask
+        let data: u32 = u32::from(mask) & 0x7; // (0b00 << 3) | mask
         let mut rem = data;
         for _ in 0..10 {
             rem = (rem << 1) ^ if rem >> 9 != 0 { 0x537 } else { 0 };
@@ -600,7 +595,7 @@ pub fn encode(data: &[u8]) -> Result<QrMatrix, QrError> {
         canvas.apply_mask(mask);
         canvas.draw_format_bits(mask);
         let score = penalty_score(&canvas.modules, canvas.size);
-        if best.as_ref().map(|(s, _, _)| score < *s).unwrap_or(true) {
+        if best.as_ref().is_none_or(|(s, _, _)| score < *s) {
             best = Some((score, mask, canvas.modules));
         }
     }

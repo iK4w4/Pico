@@ -1,10 +1,6 @@
-//! Log-redaction tests (AUDIT M5): pico.log must never carry query
-//! strings, fragments, or userinfo — while still being useful to
-//! debug with. (AUDIT V29, A5-9: the path — including a server
-//! root token inside it — is KEPT by deliberate, documented
-//! decision; see core::redact's module docs. An earlier header
-//! here claimed the opposite and invited a future "fix" that
-//! would have re-broken debuggability.)
+//! Log-redaction tests: pico.log must never carry query strings,
+//! fragments, or userinfo — while still being useful to debug
+//! with.
 
 use pico_core::core::redact::{cap_and_clean, is_invisible_format, redact_url};
 
@@ -69,7 +65,7 @@ fn cap_and_clean_strips_controls_and_bounds_length() {
 
 #[test]
 fn tags_range_and_u2065_are_invisible_format() {
-    // AUDIT 0.31 (A5-L5): U+2065 and the Unicode Tags range
+    // U+2065 and the Unicode Tags range
     // (U+E0001, U+E0020..=U+E007F) join the invisible-format
     // set; the neighbours just outside the ranges do not.
     assert!(is_invisible_format('\u{2065}'));
@@ -97,14 +93,9 @@ fn redaction_output_is_bounded_for_monster_urls() {
 
 #[test]
 fn embedded_userinfo_in_a_raw_body_is_stripped() {
-    // AUDIT 0.32.1 (P2-6): a rejected chrome command is
-    // logged through redact_url with its RAW JSON body. The
-    // schemed-URL branch never fires for a body (the text
-    // before "://" is the JSON prefix), and the fallback used
-    // to cut only at '?'/'#' — so a download_add URL's
-    // user:pass@, sitting before any '?', reached pico.log
-    // verbatim. The fallback now strips userinfo from any
-    // embedded URL too.
+    // A rejected chrome command is logged through redact_url
+    // with its RAW JSON body. The fallback now strips userinfo
+    // from any embedded URL too.
     let body = r#"{"t":"download_add","url":"https://user:hunter2@files.example.com/x.zip"}"#;
     let out = redact_url(body);
     assert!(!out.contains("hunter2"), "password leaked: {out}");
@@ -122,9 +113,9 @@ fn embedded_userinfo_in_a_raw_body_is_stripped() {
 
 #[test]
 fn schemeless_authority_userinfo_is_stripped() {
-    // AUDIT 0.41.3 (Front C F3 / D-S1): `//user:pass@host`
-    // has no scheme, so the `://` scan never saw it and
-    // the password survived into the log.
+    // `//user:pass@host` has no scheme, so the `://`
+    // scan never saw it and the password survived into
+    // the log.
     let out = redact_url("//user:pass@evil.example/x?y=1");
     assert!(!out.contains("pass"), "password leaked: {out}");
     assert!(!out.contains("user:"), "userinfo leaked: {out}");
@@ -148,7 +139,7 @@ fn schemeless_authority_userinfo_is_stripped() {
 
 #[test]
 fn schemeless_non_authorities_and_schemed_urls_are_unchanged() {
-    // AUDIT 0.41.3 (F3): shapes that must NOT change —
+    // Shapes that must NOT change —
     // `a//b` (the `//` follows a letter: no authority
     // begins), ordinary paths, and the schemed URL the
     // original branch already stripped (proving the

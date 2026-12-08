@@ -1,52 +1,24 @@
 //! Filter-list acquisition.
 //!
-//! The private 0.31 embedded the four Shield lists in the
-//! executable (`include_bytes!` of gzip assets). The public
-//! edition carries NO list content: the lists are downloaded
-//! on first run from their canonical sources — the same way
-//! uBlock Origin fetches them — and cached as plain text in
-//! `<data dir>/lists/`. This module is the whole policy:
-//! the closed source table, cache resolution, download
-//! orchestration, and the validation every byte passes
-//! before the Shield compiler may see it. The transport
-//! itself is injected (the app passes a WinHTTP getter);
-//! everything here is pure and host-testable.
+//! The public edition carries NO list content: the lists are
+//! downloaded on first run from their canonical sources — the
+//! same way uBlock Origin fetches them — and cached as plain
+//! text in `<data dir>/lists/`. This module is the whole
+//! policy: the closed source table, cache resolution, download
+//! orchestration, and the validation every byte passes before
+//! the Shield compiler may see it. The transport itself is
+//! injected (the app passes a WinHTTP getter); everything here
+//! is pure and host-testable.
 //!
-//! Resolution order (per launch, on the Shield's background
-//! thread):
-//! 1. A complete, valid cache in `lists/` wins — no network,
-//!    UNLESS a list is older than its own `! Expires:` header
-//!    allows (revamp 05, G2): then only the stale lists are
-//!    re-downloaded, and the refreshed set replaces the cache
-//!    only after it validates and compiles sane. A failed or
-//!    degenerate refresh changes nothing — the standing cache
-//!    serves, exactly as before.
-//! 2. Otherwise the four lists are downloaded in table
-//!    order. All four must arrive and validate; the set is
-//!    all-or-nothing, so a half-fetched Shield never runs.
-//! 3. A downloaded set is compiled as a final sanity gate
-//!    and only then written to the cache (atomically, the
-//!    pstore temp+rename discipline), so a failed validation
-//!    is never cached and a corrupt page can never become
-//!    the standing lists.
-//!
-//! Downloads are EXPANDED before any of that (revamp 05,
-//! G1): a list's `!#include` directives are resolved against
-//! sibling files in the SAME directory as the list's
-//! canonical URL — the closed source table grows by directory
-//! rule, never into a general fetcher — and the expanded text
-//! is what validates, compiles and is cached. A sublist that
-//! cannot be fetched fails its parent list whole.
+//! A sublist that cannot be fetched fails its parent list
+//! whole.
 //!
 //! Failure is fail-open by the Shield's standing law: the
-//! caller logs `shield: lists unavailable (…); retrying in
-//! …s` and keeps retrying acquisition on a backoff
-//! (60 s, 2 m, 5 m, then every 10 m) until an engine
-//! installs — while Pico works normally with the Shield's
-//! network/cosmetic/scriptlet layers idle. (ROUND 3 SH-7:
-//! this header used to claim the Shield "stays idle until
-//! the next launch"; that has not been true since the
-//! in-session retry landed.)
+//! caller logs `shield: lists unavailable (…); retrying in …s`
+//! and keeps retrying acquisition on a backoff (60 s, 2 m, 5 m,
+//! then every 10 m) until an engine installs — while Pico works
+//! normally with the Shield's network/cosmetic/scriptlet layers
+//! idle.
 
 use std::path::Path;
 use std::time::{Duration, SystemTime};
@@ -193,7 +165,7 @@ pub fn validate_list_text(text: &str) -> bool {
 /// only garbage — an HTML page that slipped the shape
 /// check, a truncated set — can fail them.
 fn compile_sane(texts: &[String]) -> Option<ShieldEngine> {
-    let refs: Vec<&str> = texts.iter().map(|s| s.as_str()).collect();
+    let refs: Vec<&str> = texts.iter().map(std::string::String::as_str).collect();
     let engine = ShieldEngine::compile(&refs);
     let r = engine.report();
     if r.total_lines >= 10_000
@@ -206,10 +178,8 @@ fn compile_sane(texts: &[String]) -> Option<ShieldEngine> {
     }
 }
 
-/// One cached list: its validated text and the cache file's
-/// modification time (the refresh clock's start, revamp 05
-/// G2). `modified` is `None` when the platform cannot say —
-/// treated as stale, so the refresh path gets its chance.
+/// `modified` is `None` when the platform cannot say — treated
+/// as stale, so the refresh path gets its chance.
 struct CachedList {
     text: String,
     modified: Option<SystemTime>,
@@ -312,10 +282,10 @@ fn store_cache(dir: &Path, texts: &[String]) {
 }
 
 /// The TTL a list asks for in its own header
-/// (`! Expires: 4 days`), parsed from the first lines
-/// (revamp 05, G2). The shipped lists declare 4/5/7 days.
+/// (`! Expires: 4 days`), parsed from the first lines.
+/// The shipped lists declare 4/5/7 days.
 /// An absent or unparseable header falls back to
-/// [`DEFAULT_EXPIRES`] at the call site.
+/// `DEFAULT_EXPIRES` at the call site.
 pub fn parse_expires(text: &str) -> Option<Duration> {
     for line in text.lines().take(24) {
         let Some(rest) = line.trim().strip_prefix('!') else {
@@ -349,8 +319,8 @@ const DEFAULT_EXPIRES: Duration = Duration::from_secs(4 * 86_400);
 /// cap it returns the response body or a short error string.
 type ListFetch<'a> = dyn Fn(&str, usize) -> Result<Vec<u8>, String> + 'a;
 
-/// Resolve a downloaded list's `!#include` directives
-/// (revamp 05, G1): siblings come from the SAME directory as
+/// Resolve a downloaded list's `!#include` directives:
+/// siblings come from the SAME directory as
 /// the list's canonical URL, pass the sublist byte
 /// validation under the parent's size cap (UTF-8 + cap +
 /// not-an-HTML-page, with no top-level line-count or
@@ -368,13 +338,9 @@ fn expand_downloaded(src: &ListSource, text: &str, fetch: &ListFetch<'_>) -> Opt
         let bytes = fetch(&url, src.max_bytes).ok()?;
         validate_sublist_bytes(&bytes, src.max_bytes)
     })?;
-    // ROUND 3 SH-5: guard-dropped include lines (cycle,
-    // depth, invalid name) used to vanish silently — the
-    // expanded list still serves, but it is a PARTIAL
-    // engine and that must not be silent. Core has no log
-    // facade (the `log` module is binary-side and no new
-    // crates may be added), so the warning goes to stderr
-    // in the same shape the app logs Shield lines.
+    // Core has no log facade (the `log` module is binary-side
+    // and no new crates may be added), so the warning goes to
+    // stderr in the same shape the app logs Shield lines.
     if outcome.dropped > 0 {
         eprintln!(
             "shield lists: warning: {} include line(s) dropped by the expansion guards ({} sublist(s) resolved) in {}; the engine built from this list is partial",
@@ -428,15 +394,12 @@ pub fn acquire_lists(cache_dir: &Path, fetch: &ListFetch<'_>) -> AcquireOutcome 
     acquire_lists_at(cache_dir, fetch, SystemTime::now())
 }
 
-/// ROUND 3 SH-4: compile an engine from the standing cache
-/// ONLY — no network, no staleness check, no refresh, no
-/// store. `Some` when a complete, valid cache exists and
-/// compiles sane (exactly the `load_cache` + `compile_sane`
-/// pair the full acquisition runs first). The app uses
-/// this to put protection live from the cached lists
-/// immediately at launch, before the first full
-/// acquisition attempt (which may refresh stale lists over
-/// the network) replaces it with its own result.
+/// `Some` when a complete, valid cache exists and compiles sane
+/// (exactly the `load_cache` + `compile_sane` pair the full
+/// acquisition runs first). The app uses this to put protection
+/// live from the cached lists immediately at launch, before the
+/// first full acquisition attempt (which may refresh stale
+/// lists over the network) replaces it with its own result.
 pub fn compile_from_cache(cache_dir: &Path) -> Option<ShieldEngine> {
     let cached = load_cache(cache_dir)?;
     let texts: Vec<String> = cached.iter().map(|c| c.text.clone()).collect();
@@ -448,7 +411,7 @@ pub fn compile_from_cache(cache_dir: &Path) -> Option<ShieldEngine> {
 fn acquire_lists_at(cache_dir: &Path, fetch: &ListFetch<'_>, now: SystemTime) -> AcquireOutcome {
     if let Some(cached) = load_cache(cache_dir) {
         let texts: Vec<String> = cached.iter().map(|c| c.text.clone()).collect();
-        // Per-list staleness (revamp 05, G2): each list ages
+        // Per-list staleness: each list ages
         // against its OWN `! Expires:` cadence, measured from
         // its cache file's mtime.
         let stale: Vec<bool> = cached
@@ -456,7 +419,7 @@ fn acquire_lists_at(cache_dir: &Path, fetch: &ListFetch<'_>, now: SystemTime) ->
             .map(|c| {
                 let ttl = parse_expires(&c.text).unwrap_or(DEFAULT_EXPIRES);
                 match c.modified {
-                    Some(m) => now.duration_since(m).map(|age| age > ttl).unwrap_or(false),
+                    Some(m) => now.duration_since(m).is_ok_and(|age| age > ttl),
                     None => true,
                 }
             })
@@ -596,8 +559,6 @@ mod tests {
         assert!(validate_list_bytes(&[], MIB).is_none(), "empty");
     }
 
-    /// Map a fetch URL back to its source-table index (the
-    /// revamp-05 fetch seam is URL + cap, not the source row).
     fn idx_of(url: &str) -> usize {
         LIST_SOURCES
             .iter()
@@ -697,8 +658,6 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
-
-    // -- revamp 05: G2 refresh + G1 includes -------------------
 
     #[test]
     fn expires_header_parses_days_and_hours() {

@@ -1,4 +1,4 @@
-//! Tests for the v18 media environment (AUDIT V18-1..V18-3):
+//! Tests for the media environment:
 //! the user-agent composer, the pinned browser-argument string
 //! and its media-safety predicate, the media-probe target /
 //! classification / budget logic, the profile-folder derivation
@@ -12,14 +12,11 @@ use pico_core::core::media::{
 use pico_core::core::state::{pico_dir, webview_data_dir};
 
 // ---------------------------------------------------------------------------
-// User agent (AUDIT V18-1)
+// User agent
 // ---------------------------------------------------------------------------
 
 #[test]
 fn ua_is_the_desktop_chrome_form_with_the_runtime_major() {
-    // AUDIT V22-14: the v18–v21 Edge-token form
-    // (`… Chrome/<v> Safari/537.36 Edg/<v>`) is one of the
-    // signals Google sign-in uses to refuse embedded contexts.
     // The composed UA is the standard reduced desktop-Chrome
     // form: runtime major, `.0.0.0` tail, no Edg token, no app
     // token.
@@ -67,7 +64,7 @@ fn ua_never_carries_an_app_token_or_header_shaped_bytes() {
         "UA must not name the app: {ua}"
     );
     assert!(
-        !ua.chars().any(|c| c.is_control()),
+        !ua.chars().any(char::is_control),
         "UA must stay a single header-safe line: {ua:?}"
     );
     assert!(
@@ -77,14 +74,12 @@ fn ua_never_carries_an_app_token_or_header_shaped_bytes() {
 }
 
 // ---------------------------------------------------------------------------
-// Browser arguments (AUDIT V18-2)
+// Browser arguments
 // ---------------------------------------------------------------------------
 
 #[test]
 fn the_pinned_args_are_media_safe_and_match_wrys_former_default() {
     assert!(args_are_media_safe(PICO_BROWSER_ARGS));
-    // The two halves wry 0.53.5 substituted in v17: the explicit
-    // disable list and the autoplay policy from `autoplay = true`.
     assert!(PICO_BROWSER_ARGS
         .contains("--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection"));
     assert!(PICO_BROWSER_ARGS.contains("--autoplay-policy=no-user-gesture-required"));
@@ -116,7 +111,7 @@ fn media_hostile_args_are_refused() {
 }
 
 // ---------------------------------------------------------------------------
-// Media probe (AUDIT V18-3)
+// Media probe
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -149,15 +144,9 @@ fn probe_targets_googlevideo_hosts_and_videoplayback_paths() {
 
 #[test]
 fn probe_uses_the_one_lite_stream_definition() {
-    // AUDIT 0.41.3 (Front D D-2) — CHANGED EXPECTATIONS,
-    // enumerated: these shapes were NOT probe targets
-    // through 0.41.2 (the probe's hand-rolled matcher was
-    // case-sensitive, never percent-decoded, and knew no
-    // extensions) even though Lite's stream definition —
-    // the one that decides what may play — recognized
-    // every one. They encoded the drift, not a contract;
-    // probe_target is now lite::is_media_stream_url OR
-    // the googlevideo host rule.
+    // They encoded the drift, not a contract; probe_target is
+    // now lite::is_media_stream_url OR the googlevideo host
+    // rule.
     for uri in [
         "https://cdn.example/media/VIDEO.MP4",
         "https://cdn.example/media/clip.m3u8",
@@ -171,8 +160,6 @@ fn probe_uses_the_one_lite_stream_definition() {
             "stream shape must probe: {uri}"
         );
     }
-    // The googlevideo host rule is unchanged and stands
-    // alone: a non-stream path on the CDN still probes.
     assert!(probe_target("https://rr1.googlevideo.com/generate_204").is_some());
 }
 
@@ -223,7 +210,7 @@ fn probe_budget_caps_per_tab_and_is_per_tab_independent() {
 }
 
 // ---------------------------------------------------------------------------
-// Profile folder (AUDIT V18-3)
+// Profile folder
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -309,7 +296,7 @@ fn source_scan_user_agent_and_probe_are_wired() {
         app.contains(
             "attach_media_probe(&view, id, self.probe_budget.clone(), self.stats.clone())"
         ),
-        "every content view must get the probe (and the 0.30 ledger observer)"
+        "every content view must get the probe and the ledger observer"
     );
     assert!(
         app.contains("pstore::webview_data_dir()"),
@@ -322,27 +309,18 @@ fn source_scan_user_agent_and_probe_are_wired() {
 }
 
 // ---------------------------------------------------------------------------
-// Remember-me pins (AUDIT V22-12/V22-16)
+// Remember-me pins
 // ---------------------------------------------------------------------------
 
 #[test]
 fn source_scan_no_cookie_or_storage_restriction_apis_anywhere_in_the_shell() {
     // The remember-me guarantee is an ABSENCE: no code path may
-    // restrict, clear, or rewrite cookies/storage/cache. Scan
-    // the shell sources for the WebView2 API names that could
-    // do it — a future edit that introduces one fails here
-    // before it can silently break sign-in persistence.
-    //
-    // 0.32 AMENDMENT (coordinator, on the user's download-manager
-    // order): the download capture READS the profile's cookies
-    // for the exact download target via the cookie manager's
-    // GetCookies — a read-only call that restricts, clears, and
-    // rewrites nothing, so the guarantee's intent is untouched.
-    // The pin therefore narrows from the manager's NAME to its
-    // MUTATION surface: every cookie-mutating method name stays
-    // banned in EVERY shell source (app.rs included), and
-    // "cookiemanager" itself stays banned everywhere except
-    // src/app.rs, where the single GetCookies call site lives.
+    // restrict, clear, or rewrite cookies/storage/cache. The pin
+    // therefore narrows from the manager's NAME to its MUTATION
+    // surface: every cookie-mutating method name stays banned in
+    // EVERY shell source (app.rs included), and "cookiemanager"
+    // itself stays banned everywhere except src/app.rs, where the
+    // single GetCookies call site lives.
     let root = env!("CARGO_MANIFEST_DIR");
     for rel in [
         "src/app.rs",
@@ -367,14 +345,14 @@ fn source_scan_no_cookie_or_storage_restriction_apis_anywhere_in_the_shell() {
         ] {
             assert!(
                 !lower.contains(banned),
-                "{rel} must never reference {banned} (remember-me pin, AUDIT V22-12)"
+                "{rel} must never reference {banned} (remember-me pin)"
             );
         }
         if rel != "src/app.rs" {
             assert!(
                 !lower.contains("cookiemanager"),
                 "{rel} must never reference cookiemanager (remember-me pin, \
-                 AUDIT V22-12; the 0.32 read-only GetCookies exception \
+                 the read-only GetCookies exception \
                  lives in src/app.rs only)"
             );
         }
@@ -383,8 +361,6 @@ fn source_scan_no_cookie_or_storage_restriction_apis_anywhere_in_the_shell() {
 
 #[test]
 fn profile_path_is_stable_across_simulated_launches() {
-    // A relaunch must land on the SAME profile folder, or
-    // cookies (and every sign-in) would strand in the old one.
     // The derivation is a pure function of the environment bases
     // — evaluate it repeatedly, as consecutive launches would.
     let first = webview_data_dir();
@@ -400,7 +376,7 @@ fn profile_path_is_stable_across_simulated_launches() {
 #[test]
 fn cookies_db_witness_recognizes_both_webview2_layouts() {
     use pico_core::core::media::cookies_db_present;
-    let base = std::env::temp_dir().join(format!("pico-v22-cookies-{}", std::process::id()));
+    let base = std::env::temp_dir().join(format!("pico-cookies-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).expect("create temp profile");
     assert!(
@@ -417,7 +393,6 @@ fn cookies_db_witness_recognizes_both_webview2_layouts() {
         "Default/Network/Cookies must be seen"
     );
 
-    // Legacy layout: Default/Cookies.
     let base2 = base.join("legacy");
     std::fs::create_dir_all(base2.join("Default")).expect("create Default dir");
     std::fs::write(base2.join("Default").join("Cookies"), b"").expect("write legacy Cookies");
@@ -428,12 +403,10 @@ fn cookies_db_witness_recognizes_both_webview2_layouts() {
 
 #[test]
 fn startup_logs_the_ua_form_and_the_profile_witness() {
-    // Source pins for the two v22 startup lines pico.log must be
-    // able to answer sign-in questions with.
     let app = app_source();
     assert!(
         app.contains("content user-agent ("),
-        "the UA startup line must name its form (AUDIT V22-14)"
+        "the UA startup line must name its form"
     );
     assert!(
         app.contains("UA_FORM"),
@@ -441,7 +414,7 @@ fn startup_logs_the_ua_form_and_the_profile_witness() {
     );
     assert!(
         app.contains("profile: persistent, cookies db present="),
-        "the remember-me witness line must be logged at startup (AUDIT V22-16)"
+        "the remember-me witness line must be logged at startup"
     );
     assert!(
         app.contains("cookies_db_present(&data_dir)"),
@@ -451,7 +424,7 @@ fn startup_logs_the_ua_form_and_the_profile_witness() {
 
 #[test]
 fn probe_budget_forget_tab_releases_the_entry() {
-    // AUDIT 0.32.1 (P3-5): the per-tab probe budget was never
+    // The per-tab probe budget was never
     // forgotten on tab close — the map grew by one entry per
     // tab ever opened, for the whole session.
     let mut budget = MediaProbeBudget::new();
@@ -469,7 +442,7 @@ fn probe_budget_forget_tab_releases_the_entry() {
 
 #[test]
 fn source_scan_download_handler_lives_only_in_the_two_builders() {
-    // AUDIT 0.32.2 (Fix 1 pin): download interception has ONE
+    // Download interception has ONE
     // choke point — every content view is built by
     // build_content_view (which routes the attempt to the
     // download manager) and the chrome by build_chrome (which
@@ -513,16 +486,13 @@ fn source_scan_download_handler_lives_only_in_the_two_builders() {
 
 #[test]
 fn source_scan_capture_facts_in_on_download_starting_nav_guard_gone() {
-    // AUDIT 0.34 (WS1 pin, re-pointed): the 0.33 pin locked
-    // the load-start navigation guard (`NavGuard` snapshot +
-    // `drop_top_entry` repair). The 0.34 coordinator rebuild
-    // deleted that machinery: capture facts are now taken in
-    // `on_download_starting` — from the tab's current state at
-    // capture — and handed straight to the coordinator's
-    // `capture_started`, which decides the tab's fate ONCE
-    // from them. This pin locks the new shape: the facts are
-    // assembled and handed over in that one handler, and the
-    // old guard machinery is gone from the shell entirely.
+    // The pin locked the load-start navigation guard
+    // (`NavGuard` snapshot + `drop_top_entry` repair). The
+    // coordinator rebuild deleted that machinery: capture
+    // facts are now taken in `on_download_starting` — from the
+    // tab's current state at capture — and handed straight to
+    // the coordinator's `capture_started`, which decides the
+    // tab's fate ONCE from them.
     let app = app_source();
     let start = app
         .find("fn on_download_starting")
@@ -546,25 +516,21 @@ fn source_scan_capture_facts_in_on_download_starting_nav_guard_gone() {
     );
     assert!(
         !app.contains("nav_guard"),
-        "the 0.33 navigation guard state must be gone (0.34)"
+        "the navigation guard state must stay removed"
     );
     assert!(
         !app.contains("NavGuard"),
-        "the 0.33 NavGuard type must be gone (0.34)"
+        "the NavGuard type must stay removed"
     );
 }
 
 #[test]
 fn source_scan_exec_dl_fate_logs_every_executed_fate() {
-    // AUDIT 0.34.1 (field addition pin): `exec_dl_fate` used
-    // to execute a landed capture's tab fate with NO log
-    // line, so a field log could not say what happened to
-    // the capturing tab. Each arm now logs exactly one
-    // `download tab fate: …` line at its point of
-    // commitment. This pin locks the four exact format
-    // strings inside exec_dl_fate's own body span (the
-    // restore line's URL placeholder is the redacted value
-    // bound just above it).
+    // Each arm now logs exactly one `download tab fate: …`
+    // line at its point of commitment. This pin locks the four
+    // exact format strings inside exec_dl_fate's own body span
+    // (the restore line's URL placeholder is the redacted
+    // value bound just above it).
     let app = app_source();
     let start = app.find("fn exec_dl_fate").expect("exec_dl_fate exists");
     let end = app[start..]
@@ -591,21 +557,21 @@ fn source_scan_exec_dl_fate_logs_every_executed_fate() {
 
 #[test]
 fn source_scan_chrome_dl_body_dedupe_polarity() {
-    // AUDIT 0.34.2 (the field failure): `on_chrome_dl_body`
-    // guarded its dispatch with `if deduped { return; }`
-    // where the variable held `Dedupe::check`'s return —
-    // and `check` returns TRUE for a first delivery (the
-    // pair was unseen and is now recorded; see
-    // core::ipc::Dedupe and the addr_ipc tests). The guard
-    // therefore dropped every chrome-surface downloads verb
-    // on its normal single delivery (toolbar button,
-    // popover rows, Add URL, toast dismiss — all dead in
-    // the field) while re-deliveries and stale-boot bodies,
-    // for which `check` returns false, were dispatched.
-    // The command path (`on_chrome_cmd`) has always used
-    // the correct polarity; this pin locks the dl handler
-    // to the same shape: drop exactly when the check FAILS,
-    // with the drop logged, never silent.
+    // `on_chrome_dl_body` guarded its dispatch with `if
+    // deduped { return; }` where the variable held
+    // `Dedupe::check`'s return — and `check` returns TRUE
+    // for a first delivery (the pair was unseen and is now
+    // recorded; see core::ipc::Dedupe and the addr_ipc
+    // tests). The guard therefore dropped every
+    // chrome-surface downloads verb on its normal single
+    // delivery (toolbar button, popover rows, Add URL,
+    // toast dismiss — all dead in the field) while
+    // re-deliveries and stale-boot bodies, for which
+    // `check` returns false, were dispatched. The command
+    // path (`on_chrome_cmd`) has always used the correct
+    // polarity; this pin locks the dl handler to the same
+    // shape: drop exactly when the check FAILS, with the
+    // drop logged, never silent.
     let app = app_source();
     let start = app
         .find("fn on_chrome_dl_body")
@@ -621,7 +587,7 @@ fn source_scan_chrome_dl_body_dedupe_polarity() {
     );
     assert!(
         !span.contains("if deduped"),
-        "the inverted 0.34-0.34.1 guard must never return"
+        "the inverted dedupe guard must never return"
     );
     assert!(
         span.contains("downloads command dropped (duplicate or stale boot, req {req})"),
@@ -631,16 +597,11 @@ fn source_scan_chrome_dl_body_dedupe_polarity() {
 
 #[test]
 fn source_scan_download_finish_swallow_precedes_commit_finish() {
-    // AUDIT 0.33 (WS1 pin), re-pointed 0.34: the swallowed
-    // download finish must be consulted BEFORE the
-    // CommitFinish application in `on_page_load` — after it,
-    // the file URL is already committed into the tab's
-    // history and the swallow is meaningless. In 0.33 the
-    // check read a per-tab `dl_swallow` marker; in 0.34 the
-    // coordinator owns the capture records, so the check is
-    // `navigation_finished(` — same position, same law.
-    // Ordering is checked by byte offsets, like the decision
-    // itself.
+    // The swallowed download finish must be consulted BEFORE
+    // the CommitFinish application in `on_page_load` — after
+    // it, the file URL is already committed into the tab's
+    // history and the swallow is meaningless. Ordering is
+    // checked by byte offsets, like the decision itself.
     let app = app_source();
     let start = app.find("fn on_page_load").expect("on_page_load exists");
     let end = app[start..]
@@ -666,17 +627,8 @@ fn source_scan_download_finish_swallow_precedes_commit_finish() {
 
 #[test]
 fn source_scan_adopted_clears_only_on_commit() {
-    // AUDIT 0.33 (WS1 pin), re-pointed 0.34: `apply_url_event`
-    // must clear `Tab.adopted` ONLY on a HistEffect::Commit —
-    // the pre-0.33 unconditional landed-clear let a download
-    // file's same-document Push clear it before the capture
-    // decided, and the deferred close re-judged wrongly. In
-    // 0.34 the same Commit block also bumps the tab's
-    // NAVIGATION EPOCH (`nav_epoch += 1`) — the counter the
-    // coordinator's landing revalidation compares against
-    // the capture epoch (it replaces 0.33's `commits`
-    // counter). Both writes must live inside the one
-    // HistEffect::Commit outcome block.
+    // Both writes must live inside the one HistEffect::Commit
+    // outcome block.
     let app = app_source();
     let start = app
         .find("fn apply_url_event")
@@ -715,7 +667,7 @@ fn source_scan_adopted_clears_only_on_commit() {
 
 #[test]
 fn source_scan_got_focus_registration_lives_in_build_content_view() {
-    // AUDIT 0.32.4 (Fix A pin): outside-click panel dismissal
+    // Outside-click panel dismissal
     // rides ONE registration — the GotFocus hook attached in
     // build_content_view beside the download handler. A plain
     // click into the page goes to the CONTENT webview (a
@@ -768,9 +720,9 @@ fn source_scan_got_focus_registration_lives_in_build_content_view() {
     // sites — the definition is `fn close_all_panels(&mut
     // self)`, which does not contain that pattern. Exactly
     // four call sites: the ContentFocus arm, the window's
-    // Focused(false) arm, (0.34.1) `on_context_menu` — an
+    // Focused(false) arm, `on_context_menu` — an
     // opening context menu closes every panel first,
-    // through the same funnel — and (0.41.0)
+    // through the same funnel — and
     // `open_tab_menu`, the tab strip's menu, which follows
     // the identical law.
     assert_eq!(
@@ -783,12 +735,12 @@ fn source_scan_got_focus_registration_lives_in_build_content_view() {
 
 #[test]
 fn source_scan_context_menu_registration_lives_in_build_content_view() {
-    // AUDIT 0.34.1 (context-menu pin): Pico's own menu rides
-    // ONE registration — the ContextMenuRequested hook
-    // attached in build_content_view beside the GotFocus
-    // hook. That hook is what suppresses WebView2's stock
-    // menu (SetHandled first, unconditionally) and forwards
-    // the target facts to the event loop; a second
+    // Pico's own menu rides ONE registration — the
+    // ContextMenuRequested hook attached in
+    // build_content_view beside the GotFocus hook. That
+    // hook is what suppresses WebView2's stock menu
+    // (SetHandled first, unconditionally) and forwards the
+    // target facts to the event loop; a second
     // registration, or one living anywhere else, breaks the
     // law this pin exists to hold (the stock menu would
     // render for some views, or facts would double-arrive).
@@ -826,14 +778,6 @@ fn source_scan_context_menu_registration_lives_in_build_content_view() {
 
 #[test]
 fn source_scan_accelerator_key_registration_lives_in_build_content_view() {
-    // 0.35, WS5 (Ctrl+J from content focus): the downloads
-    // shortcut rides ONE registration — the
-    // AcceleratorKeyPressed hook attached in
-    // build_content_view beside the GotFocus hook. Through
-    // 0.34 the chord lived only in the chrome document, so
-    // it did nothing while the page held focus; a second
-    // registration, or one living anywhere else (the chrome
-    // builder included), would double-fire or miss views.
     let app = app_source();
     assert_eq!(
         app.matches("add_AcceleratorKeyPressed").count(),
@@ -883,16 +827,11 @@ fn source_scan_accelerator_key_registration_lives_in_build_content_view() {
 
 #[test]
 fn source_scan_dl_surface_gates_enforced() {
-    // AUDIT 0.40.1: the dlcmd per-verb surface table was
-    // documentation through 0.35.1 — both transports parsed
-    // and dispatched every verb, so a downloads-page context
-    // could invoke chrome-only verbs (set-connections,
-    // set-default-connections) and a chrome context page-only
-    // ones (delete-file, refresh, clear-all). Both handlers
-    // are Windows-gated shell code (host-untestable), so the
-    // enforcement is pinned here like the dedupe polarity:
-    // each handler must consult `spec_for(...).allows(...)`
-    // for ITS surface and deny with the surface reason.
+    // Both handlers are Windows-gated shell code
+    // (host-untestable), so the enforcement is pinned here
+    // like the dedupe polarity: each handler must consult
+    // `spec_for(...).allows(...)` for ITS surface and deny
+    // with the surface reason.
     let app = app_source();
     let start = app
         .find("fn on_chrome_dl_body")
@@ -912,7 +851,7 @@ fn source_scan_dl_surface_gates_enforced() {
     );
     assert!(
         span.contains("missing chrome envelope"),
-        "an envelope-less chrome dl body must be dropped, not dispatched (AUDIT 0.40.1)"
+        "an envelope-less chrome dl body must be dropped, not dispatched"
     );
     let start = app
         .find("fn on_downloads_page_body")
@@ -934,7 +873,7 @@ fn source_scan_dl_surface_gates_enforced() {
 
 #[test]
 fn source_scan_ctx_pick_must_be_offered_and_enabled() {
-    // AUDIT 0.40.1: the IPC gate checks a ctx pick against
+    // The IPC gate checks a ctx pick against
     // the global whitelist only; the EXECUTION must also
     // require the item to have been offered, enabled, by the
     // menu that is actually open — otherwise a pick naming a

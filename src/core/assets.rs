@@ -1,27 +1,12 @@
 //! Embedded page assembly — the ONLY way chrome/start HTML is
 //! built.
-//!
-//! v14 moved assembly out of the GUI layer (where v13 did runtime
-//! `replacen` surgery in `app.rs` and nothing asserted on the
-//! bytes actually served) into pure core functions of the
-//! embedded templates. The asset-integrity tests therefore
-//! exercise the exact strings the runtime serves: a template
-//! edit that drops the shared CSS, loses a control id, or leaves
-//! a placeholder behind fails `cargo test`, not the user's first
-//! launch. v22 keeps that discipline verbatim.
 
 /// The raw chrome template (assets/chrome.html).
 pub const CHROME_TEMPLATE: &str = include_str!("../../assets/chrome.html");
 /// The raw start-page template (assets/start.html).
 pub const START_TEMPLATE: &str = include_str!("../../assets/start.html");
-/// The raw downloads-page template (assets/downloads.html, 0.33).
 pub const DOWNLOADS_TEMPLATE: &str = include_str!("../../assets/downloads.html");
-/// The raw history-page template (assets/history.html, 0.41.0):
-/// the downloads page's sibling in the internal-page family.
 pub const HISTORY_TEMPLATE: &str = include_str!("../../assets/history.html");
-/// The shared downloads row renderer (assets/dlrows.js, 0.34):
-/// ONE implementation spliced into BOTH the chrome document
-/// and the downloads page — never duplicated in a template.
 pub const DLROWS: &str = include_str!("../../assets/dlrows.js");
 /// The page runtime shared by the three internal pages
 /// (assets/pageruntime.js): the IPC post helper, the theme
@@ -38,8 +23,8 @@ pub const PAGERUNTIME: &str = include_str!("../../assets/pageruntime.js");
 pub const SHARED_CSS: &str = include_str!("../../assets/style.css");
 
 /// The runtime window icon: raw 64×64 RGBA resampled from
-/// the master artwork (`assets/icon-master.png`) by
-/// `scripts/gen_icon.py` — the same artwork the exe's
+/// the master artwork (`assets/icon-master.png`) — the same
+/// artwork the exe's
 /// compiler-built `.ico` carries. The app hands these
 /// bytes to tao at window creation, so the taskbar mark does
 /// not depend on the resource section at all.
@@ -62,8 +47,8 @@ pub const DLROWS_TOKEN: &str = "/*__DLROWS__*/";
 /// functions.
 pub const PAGERUNTIME_TOKEN: &str = "/*__SHARED_JS__*/";
 /// Token in all four templates where the assemble functions
-/// substitute the display version (REMASTER 03-F6: the version
-/// is single-sourced from `core::DISPLAY_VERSION`; a template
+/// substitute the display version (the version is
+/// single-sourced from `core::DISPLAY_VERSION`; a template
 /// never carries the literal, so a bump cannot leave a stale
 /// version painted on any page).
 pub const VERSION_TOKEN: &str = "__PICO_VERSION__";
@@ -101,7 +86,6 @@ pub const REQUIRED_CHROME_IDS: &[&str] = &[
     // The Shield toggle + its blocked-count chip.
     "shield",
     "shield-badge",
-    // Lite toggle + chip (v25), Teleport button + panel (v25/v26).
     "lite",
     "lite-badge",
     "teleport",
@@ -114,13 +98,13 @@ pub const REQUIRED_CHROME_IDS: &[&str] = &[
     "tp-qr",
     "tp-note",
     "tp-copy",
-    // Theme picker button + panel (v27).
+    // Theme picker button + panel.
     "palette",
     "ppanel",
     "pp-grid",
     "pp-close",
     "pp-backdrop",
-    // Downloads button + count badge + panel (0.32).
+    // Downloads button + count badge + panel.
     "downloads",
     "dl-count",
     "dpanel",
@@ -130,26 +114,24 @@ pub const REQUIRED_CHROME_IDS: &[&str] = &[
     "dl-default-conn",
     "dl-list",
     "dl-empty",
-    // Download toast (0.32.3): the pill + its two text spans.
+    // Download toast: the pill + its two text spans.
     "dl-toast",
     "dl-toast-lead",
     "dl-toast-name",
-    // Downloads popover footer (0.33): the All-downloads
+    // Downloads popover footer: the All-downloads
     // button that opens the full downloads page.
     "dl-all",
-    // Bookmarks + suggestions (0.41.0): the star toggle in
+    // Bookmarks + suggestions: the star toggle in
     // the address-bar well and the suggestions dropdown
     // under it.
     "bookmark-star",
     "suggest",
     "suggest-list",
-    // Movable tabs (0.41.0, Workstream C): the tab strip's
-    // context menu card and the drag insertion indicator.
     "tabmenu",
     "tab-drop",
 ];
 
-/// Control ids the downloads page must contain (0.33). The
+/// Control ids the downloads page must contain. The
 /// asset tests assert every one survives assembly.
 pub const REQUIRED_DOWNLOADS_IDS: &[&str] = &[
     "dl-search",
@@ -167,7 +149,7 @@ pub const REQUIRED_DOWNLOADS_IDS: &[&str] = &[
     "dl-ver",
 ];
 
-/// Control ids the history page must contain (0.41.0). The
+/// Control ids the history page must contain. The
 /// asset tests assert every one survives assembly.
 pub const REQUIRED_HISTORY_IDS: &[&str] = &[
     "hist-search",
@@ -214,7 +196,7 @@ pub fn assemble_start_html(init_json: &str) -> String {
         .replace(VERSION_TOKEN, super::DISPLAY_VERSION)
 }
 
-/// Build the downloads-page document (0.33): template +
+/// Build the downloads-page document: template +
 /// shared CSS + initial data, exactly like
 /// [`assemble_start_html`] — including the `</`
 /// neutralization of the init JSON.
@@ -228,7 +210,7 @@ pub fn assemble_downloads_html(init_json: &str) -> String {
         .replace(VERSION_TOKEN, super::DISPLAY_VERSION)
 }
 
-/// Build the history-page document (0.41.0): template +
+/// Build the history-page document: template +
 /// shared CSS + initial data, exactly like
 /// [`assemble_downloads_html`] — including the `</`
 /// neutralization of the init JSON. (No DlRows splice:

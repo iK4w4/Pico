@@ -1,4 +1,4 @@
-//! The download manager (0.32): owns every download task and
+//! The download manager: owns every download task and
 //! the threads that move its bytes.
 //!
 //! Shape: [`DownloadManager`] is a cheap `Clone` handle over
@@ -6,37 +6,6 @@
 //! All task state lives behind one `Mutex`; no lock is ever held
 //! across a network read or a sleep, so the UI thread's calls
 //! (`views`, `pause`, …) never wait on the network.
-//!
-//! - **Scheduler:** at most the configured `max_concurrent`
-//!   tasks (0.33; the core's `MAX_ACTIVE_TASKS` is only the
-//!   construction fallback) are Downloading at once. After
-//!   every mutation, queued tasks are started oldest-first
-//!   while slots remain.
-//! - **One supervisor thread per running task:** it probes
-//!   (`crate::winhttp::probe`), applies the core's
-//!   `resume_decision` against the persisted state, preallocates
-//!   the `.part` file, then spawns one worker thread per
-//!   connection; workers claim segments from the shared core
-//!   `Planner` (with stealing) until it is exhausted.
-//! - **Worker file writes:** each worker opens its OWN handle
-//!   to the `.part` file (write, never append), seeks to the
-//!   exact chunk offset, writes, and only then reports
-//!   `planner.progress`. Progress therefore never claims bytes
-//!   that are not on disk — a state/file tear can only
-//!   re-download, never splice.
-//! - **Events:** the manager emits exactly one kind of UI
-//!   notification — "downloads changed" — through the notifier
-//!   closure it was built with (see [`DownloadManager::new`]
-//!   for why it is a closure, and `new_with_proxy` for the
-//!   `EventLoopProxy` form). `version()` bumps in step with
-//!   every notification, and progress notifications are
-//!   throttled to at most one per 250 ms per task.
-//! - **Logging** (via `crate::log`): added / started / paused /
-//!   resumed / completed / failed / cancelled, host-only — a
-//!   download URL is reduced to its host by the core's
-//!   `url_host` before it can reach a log line, cookies are
-//!   never logged, and a completed task's name is logged only
-//!   because by then it is a local file name the user owns.
 //!
 //! CONNECTION-COUNT RULE (the implemented semantics): a task's
 //! connection count may be changed at any time. For a queued
@@ -95,23 +64,14 @@ const RETRY_SLICE_MS: u64 = 100;
 /// sampling cadence. Progress notifications are throttled to
 /// this same 250 ms (the brief's per-task progress cap).
 const TICK_MS: u64 = 250;
-/// Mid-phase progress persistence cadence (REMASTER
-/// 04-F2): while a task downloads, its state is persisted
-/// at most once per this interval per task, so a crash,
-/// kill or power loss mid-phase loses seconds of progress
-/// instead of the whole phase (progress used to persist
-/// only at phase boundaries).
 const MID_PHASE_PERSIST_MS: u64 = 5_000;
 /// Sink sentinel: a ranged response body ran past the end of
 /// its segment — the signature of a 200 answer to a ranged
 /// request (the server sent the whole file). The worker maps
 /// it to the supervisor's restart-as-single-stream path.
 const RANGE_OVERFLOW: &str = "pico-range-overflow";
-/// Sink sentinel: the segment was STOLEN from mid-flight and
-/// shrunk — this worker's remaining range now belongs to the
-/// thief. The worker stops writing at the segment's live end
-/// and retires from the segment without an error (through 0.32 it kept writing to the OLD
-/// end, through the stolen half, racing the thief's writes).
+/// Sink sentinel: the segment was STOLEN from mid-flight and shrunk — this worker's
+/// remaining range now belongs to the thief.
 const SEGMENT_SHRUNK: &str = "pico-segment-shrunk";
 /// Sink sentinel: the worker's run
 /// generation went stale mid-flight — a pause/cancel (or a
@@ -121,35 +81,23 @@ const SEGMENT_SHRUNK: &str = "pico-segment-shrunk";
 /// manager's snapshot are simply not in the persisted map
 /// and are re-fetched on resume.
 const STALE_RUN: &str = "pico-stale-run";
-/// Sink sentinel (0.33): the shared speed-limit bucket made
-/// this worker wait, and while it waited its run went stale
-/// (or the control stopped). Treated EXACTLY like
-/// [`STALE_RUN`] by `fetch_segment`: release the segment and
-/// retire quietly — the manager's snapshot is the final word.
+/// Sink sentinel: the shared speed-limit bucket made this
+/// worker wait, and while it waited its run went stale (or the
+/// control stopped).
 const THROTTLE_STOP: &str = "pico-throttle-stop";
-/// Sink error (revamp 04, R7): the straggler watchdog fired
-/// — this segment crawled at under a quarter of its fair
-/// share of the task rate for a full window. Deliberately
-/// NOT a sentinel: `fetch_segment`'s ordinary transport-
-/// error arm handles it (resume the attempt from the
-/// planner's honest count on a fresh connection), and if
-/// every attempt crawls the task fails with this message,
-/// which classifies as Network and takes the auto-retry
-/// ladder — either way the segment no longer gates the
-/// task's completion indefinitely.
+/// Sink error: the straggler watchdog fired — this segment
+/// crawled at under a quarter of its fair share of the task
+/// rate for a full window.
 const STRAGGLER_ERROR: &str = "segment crawled below its fair share — connection restarted";
-/// Orphan `.part` sweep grace (revamp 09, R7): a `.part`
+/// Orphan `.part` sweep grace: a `.part`
 /// whose task record is gone is deleted at startup only
 /// when it has sat untouched this long, so a second Pico
 /// process starting alongside (or a record being rewritten
 /// this instant) is never swept mid-flight.
 const ORPHAN_PART_GRACE_MS: u64 = 24 * 60 * 60 * 1000;
-/// Task-record caps: through 0.32 any
-/// web page could mint download tasks without limit — three
-/// writers fill the disk while thousands of state files and
-/// queued records pile up. Unfinished tasks (queued,
-/// downloading, paused, failed — everything holding or
-/// awaiting disk) cap at 100; total records at 1,000.
+/// Unfinished tasks (queued, downloading, paused, failed —
+/// everything holding or awaiting disk) cap at 100; total
+/// records at 1,000.
 const MAX_UNFINISHED_TASKS: usize = 100;
 const MAX_TASK_RECORDS: usize = 1000;
 /// Unknown-total growth guard: the sink
@@ -167,22 +115,19 @@ const DISK_RESERVE_BYTES: u64 = 256 * 1024 * 1024;
 const CLAIM_STALE_MS: u64 = 10_000;
 const CLAIM_HEARTBEAT_MS: u64 = 1_000;
 
-/// Wall-clock unix milliseconds: the shared core helper
-/// (`pico_core::core::now_ms`), imported under its own name
-/// so every call site in this module reads unchanged.
 use pico_core::core::now_ms;
 
 /// Lock with poison recovery (a panicked worker must not wedge
 /// the manager for the rest of the session).
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|p| p.into_inner())
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn clamp_connections(n: u32) -> u32 {
     n.clamp(MIN_CONNECTIONS, MAX_CONNECTIONS)
 }
 
-/// Sanitize a caller-supplied referer (0.33): userinfo
+/// Sanitize a caller-supplied referer: userinfo
 /// stripped, http/https only, at most 2048 chars — anything
 /// else becomes `None`. Mirrors the core sanitizer's rule
 /// for the persisted field, applied at the manager's door.
@@ -213,7 +158,7 @@ struct WorkerReport {
     /// contradicts the task's: the file changed or ranges died.
     range_died: bool,
     /// The longest `Retry-After` any segment response in
-    /// this phase carried on a 429/503 (revamp 04, R5),
+    /// this phase carried on a 429/503,
     /// parsed to milliseconds: the task-level retry ladder
     /// floors its delay at this value.
     retry_after_ms: Option<u64>,
@@ -229,10 +174,10 @@ impl WorkerReport {
 struct WorkerCtx {
     url: String,
     cookies: Arc<Vec<CookiePair>>,
-    /// The page that handed Pico this download (0.33), sent
+    /// The page that handed Pico this download, sent
     /// as the `Referer` header on every segment request.
     referer: Option<String>,
-    /// The manager-wide speed-limit bucket (0.33): every
+    /// The manager-wide speed-limit bucket: every
     /// worker of every task draws from this one bucket.
     bucket: Arc<Mutex<TokenBucket>>,
     /// If-Range validator (etag preferred, else Last-Modified).
@@ -249,9 +194,6 @@ struct WorkerCtx {
     /// This run's generation token,
     /// minted by `schedule` from the task's gate.
     gen_token: u64,
-    /// The task's live generation, shared with the manager:
-    /// when it no longer equals `gen_token`, this run is
-    /// stale and the sink refuses every further write.
     live_gen: Arc<AtomicU64>,
 }
 
@@ -271,23 +213,18 @@ struct TaskRuntime {
     /// next tick (`Planner::replan_pending`).
     replan_request: Option<u32>,
     supervisor: Option<JoinHandle<()>>,
-    /// The run-generation gate: the
-    /// manager invalidates it the instant a pause/cancel
-    /// lands, so the retiring supervisor's gated writes and
-    /// its workers' sink all stop at once — pause no longer
-    /// waits for workers parked in a 30 s receive.
     gate: GenerationGate,
     /// Mirror of the gate's current generation, readable
     /// lock-free by worker sinks on the chunk path.
     live_gen: Arc<AtomicU64>,
-    /// Auto-retry deadline (0.33): wall-clock ms at which a
+    /// Auto-retry deadline: wall-clock ms at which a
     /// Failed task with a pending auto-retry becomes Queued
     /// again; 0 = no retry pending.
     retry_not_before: u64,
     /// The pending auto-retry is a from-zero restart (the
     /// `RestartOnce` policy), not a resume.
     retry_restart: bool,
-    /// A `refresh_link` probe is in flight for this task (0.33).
+    /// A `refresh_link` probe is in flight for this task.
     refreshing: bool,
     /// Cross-process ownership: true when another live
     /// process holds this task's claim. A foreign task is
@@ -304,21 +241,15 @@ struct Inner {
     default_connections: u32,
     version: u64,
     downloads_dir: PathBuf,
-    /// The legacy beside-exe downloads folder (0.41.0
-    /// WS-D, F-A1), persisted in the app state and handed
-    /// in via `set_legacy_downloads_dir` after
-    /// construction: task files that are not in
-    /// `downloads_dir` are looked for here (read-only
-    /// fallback — new downloads never land here).
     legacy_downloads_dir: Option<PathBuf>,
     state_dir: PathBuf,
-    /// How many tasks may Download at once (0.33): the
+    /// How many tasks may Download at once: the
     /// app-configured replacement for the core's
     /// `MAX_ACTIVE_TASKS` constant, which now only supplies
     /// the fallback when the configured value is 0.
     max_concurrent: u32,
     /// Mirror of the shared bucket's configured limit, for
-    /// the getter (0.33): `None` = off (a configured 0).
+    /// the getter: `None` = off (a configured 0).
     speed_limit_kbps: Option<u64>,
 }
 
@@ -330,8 +261,8 @@ struct Shared {
     /// holds. Unique per process, so a claim carrying it is
     /// unambiguously ours.
     process_token: String,
-    /// The one speed-limit bucket every worker draws from
-    /// (0.33). Rate is bytes/sec (kbps × 1024); 0 = off.
+    /// The one speed-limit bucket every worker draws from.
+    /// Rate is bytes/sec (kbps × 1024); 0 = off.
     bucket: Arc<Mutex<TokenBucket>>,
 }
 
@@ -349,27 +280,26 @@ pub struct DownloadView {
     pub detail_text: String,
     pub connections: u32,
     pub error: Option<String>,
-    /// The task's (userinfo-stripped) URL (0.33).
+    /// The task's (userinfo-stripped) URL.
     pub url: String,
-    /// Wall-clock ms when the task was added (0.33).
     pub added_ms: u64,
-    /// Hex SHA-256 of the finished file, once computed (0.33).
+    /// Hex SHA-256 of the finished file, once computed.
     pub sha256: Option<String>,
-    /// Plain-language hint for a finally-failed task (0.33).
+    /// Plain-language hint for a finally-failed task.
     pub hint: Option<String>,
     /// "Retrying in {n} · attempt {k} of 3" (or the
     /// "Restarting in …" form) while an auto-retry is
-    /// pending; replaces `detail_text` for such rows (0.33).
+    /// pending; replaces `detail_text` for such rows.
     pub retry_text: Option<String>,
-    /// An auto-retry is pending for this Failed task (0.33).
+    /// An auto-retry is pending for this Failed task.
     pub retry_pending: bool,
-    /// A `refresh_link` probe is in flight (0.33).
+    /// A `refresh_link` probe is in flight.
     pub refreshing: bool,
-    /// Live transfer rate in bytes/sec (0.35): `Some` only
+    /// Live transfer rate in bytes/sec: `Some` only
     /// while Downloading with a finite, positive meter rate
     /// — the popover's aggregate speed sums these itself.
     pub speed_bps: Option<u64>,
-    /// Seconds left at the current rate (0.35): the same
+    /// Seconds left at the current rate: the same
     /// `eta_seconds` value the Downloading `detail_text`
     /// renders; `None` for every other status.
     pub eta_secs: Option<u64>,
@@ -405,11 +335,11 @@ impl DownloadManager {
         default_connections: u32,
         max_concurrent: u32,
         speed_limit_kbps: u64,
-    ) -> DownloadManager {
+    ) -> Self {
         let _ = std::fs::create_dir_all(&downloads_dir);
         let _ = std::fs::create_dir_all(&state_dir);
         let loaded = load_tasks(&state_dir);
-        // the record cap was enforced on `add`
+        // The record cap was enforced on `add`
         // only — a state dir planted with more than
         // MAX_TASK_RECORDS task files loaded every one. Keep
         // the newest records, unfinished ahead of history.
@@ -521,13 +451,8 @@ impl DownloadManager {
         // only on disk (foreign claims, task files the
         // loader quarantined or capped away).
         max_id = max_id.max(scan_disk_max_id(&state_dir));
-        // Revamp 09, R7: with the live records known, reap
-        // `.part` files no record claims (their task file
-        // was corrupt and quarantined by `load_tasks`, or
-        // the record is otherwise gone) once they are older
-        // than the grace window.
         sweep_orphan_parts(&downloads_dir, &tasks, now_ms());
-        // 0.33: a configured max_concurrent of 0 falls back
+        // A configured max_concurrent of 0 falls back
         // to the core constant; anything else clamps to the
         // settings range 1..=5. A speed limit of 0 is off.
         let max_concurrent = if max_concurrent == 0 {
@@ -539,7 +464,7 @@ impl DownloadManager {
             speed_limit_kbps.saturating_mul(1024),
             now_ms(),
         )));
-        let manager = DownloadManager {
+        let manager = Self {
             shared: Arc::new(Shared {
                 process_token,
                 inner: Mutex::new(Inner {
@@ -587,7 +512,7 @@ impl DownloadManager {
         default_connections: u32,
         max_concurrent: u32,
         speed_limit_kbps: u64,
-    ) -> DownloadManager
+    ) -> Self
     where
         E: Send + 'static,
         F: Fn() -> E + Send + Sync + 'static,
@@ -595,7 +520,7 @@ impl DownloadManager {
         let notify: NotifyFn = Arc::new(move || {
             let _ = proxy.send_event(make_event());
         });
-        DownloadManager::new(
+        Self::new(
             notify,
             downloads_dir,
             state_dir,
@@ -624,16 +549,10 @@ impl DownloadManager {
             crate::log::info("download refused: not an http(s) URL");
             return None;
         }
-        // the stored URL drops any
-        // embedded credentials (the transport never forwards
-        // them anyway), and the captured cookies are
-        // sanitized HERE — through 0.32 only the disk-load
-        // path sanitized, so the live path stored them
-        // verbatim, header-injection shapes included.
         let url = strip_url_userinfo(url);
         let url = url.as_str();
         let cookies = sanitize_cookies(cookies);
-        // 0.33: the referer is sanitized at the door, like
+        // The referer is sanitized at the door, like
         // the URL and the cookies (never logged, either).
         let referer = sanitize_referer(referer);
         let raw_name = match suggested_name {
@@ -641,7 +560,7 @@ impl DownloadManager {
             _ => file_name_from_url(url),
         };
         let host = url_host(url).unwrap_or_else(|| "unknown host".to_string());
-        // task-count caps — a page
+        // Task-count caps — a page
         // looping download triggers must not be able to pile
         // up unbounded records, state files and queued work.
         // (Checked again after the claims below, in case a
@@ -761,19 +680,15 @@ impl DownloadManager {
         Some(id)
     }
 
-    /// Record a download Pico refused at the interception
-    /// boundary as a Failed task the user can SEE:
-    /// through 0.32.1 the refusal was one log
-    /// line and the click vanished silently. Mirrors `add`'s
-    /// bookkeeping — userinfo stripped, name from the
-    /// suggestion (sanitized) or the URL, deduped against
-    /// the folder and the other tasks, BOTH task caps — but
-    /// the task is born Failed with the triage reason as its
-    /// error, carries no cookies and no segments, and is
+    /// Mirrors `add`'s bookkeeping — userinfo stripped, name
+    /// from the suggestion (sanitized) or the URL, deduped
+    /// against the folder and the other tasks, BOTH task caps —
+    /// but the task is born Failed with the triage reason as
+    /// its error, carries no cookies and no segments, and is
     /// NEVER scheduled. It deliberately does NOT gate on
-    /// `is_downloadable_url`: a `blob:` URL is exactly the
-    /// kind of record this exists for. Returns `None` only
-    /// when a cap refuses the record.
+    /// `is_downloadable_url`: a `blob:` URL is exactly the kind
+    /// of record this exists for. Returns `None` only when a
+    /// cap refuses the record.
     pub fn add_failed(&self, url: &str, suggested_name: Option<&str>, reason: &str) -> Option<u64> {
         let url = strip_url_userinfo(url);
         let url = url.as_str();
@@ -888,7 +803,7 @@ impl DownloadManager {
         Some(id)
     }
 
-    /// The locked final file name of one task (0.32.3):
+    /// The locked final file name of one task:
     /// the app's "download started" toast speaks the name
     /// the manager actually deduped and locked at `add`
     /// time, never a second derivation of its own.
@@ -897,27 +812,22 @@ impl DownloadManager {
         inner.tasks.get(&id).map(|t| t.state.file_name.clone())
     }
 
-    /// Pause a task. A queued task parks immediately; a
-    /// running task parks HERE, in the manager, in this call
-    /// the run's generation is
-    /// invalidated (its supervisor's remaining writes are
-    /// gated out and its workers' sink refuses further
-    /// bytes), the live planner is folded into the state,
-    /// and the Paused snapshot is persisted before `pause`
-    /// returns. Through 0.32.1 pause only set a control flag
-    /// and the status flipped whenever the supervisor wound
-    /// down — workers parked in a 30 s receive made that
-    /// seconds away. Unconfirmed in-flight bytes are simply
-    /// not in the folded map and are re-fetched on resume:
-    /// that is the intended semantics (progress only ever
-    /// claims written, confirmed bytes).
+    /// Pause a task. A queued task parks immediately; a running
+    /// task parks HERE, in the manager, in this call the run's
+    /// generation is invalidated (its supervisor's remaining
+    /// writes are gated out and its workers' sink refuses
+    /// further bytes), the live planner is folded into the
+    /// state, and the Paused snapshot is persisted before
+    /// `pause` returns. Unconfirmed in-flight bytes are simply
+    /// not in the folded map and are re-fetched on resume: that
+    /// is the intended semantics (progress only ever claims
+    /// written, confirmed bytes).
     pub fn pause(&self, id: u64) {
         // F1: a foreign task is read-only in this process.
         if lock(&self.shared.inner)
             .tasks
             .get(&id)
-            .map(|rt| rt.foreign)
-            .unwrap_or(false)
+            .is_some_and(|rt| rt.foreign)
         {
             return;
         }
@@ -941,7 +851,7 @@ impl DownloadManager {
                         rt.live_downloaded = rt.state.downloaded();
                         park_now = Some(rt.state.clone());
                     }
-                    // 0.33: a Failed task with a pending
+                    // A Failed task with a pending
                     // auto-retry can be paused too — the retry
                     // is cancelled and the row shows as Paused,
                     // not Failed (its error is cleared with the
@@ -973,8 +883,7 @@ impl DownloadManager {
         if lock(&self.shared.inner)
             .tasks
             .get(&id)
-            .map(|rt| rt.foreign)
-            .unwrap_or(false)
+            .is_some_and(|rt| rt.foreign)
         {
             return;
         }
@@ -1002,7 +911,7 @@ impl DownloadManager {
                 } else if matches!(rt.state.status, TaskStatus::Paused | TaskStatus::Failed) {
                     rt.state.status = TaskStatus::Queued;
                     rt.state.error = None;
-                    // 0.33: a manual resume is a fresh start
+                    // A manual resume is a fresh start
                     // for the auto-retry machinery — full
                     // retry budget again, no pending timer,
                     // no stale hint.
@@ -1037,7 +946,7 @@ impl DownloadManager {
         }
     }
 
-    /// Restart a task from zero (0.33): only Queued / Paused /
+    /// Restart a task from zero: only Queued / Paused /
     /// Failed tasks — a Downloading or Complete task is a
     /// no-op. The segment map and every validator are cleared
     /// under the lock, the `.part` is removed outside it, and
@@ -1047,8 +956,7 @@ impl DownloadManager {
         if lock(&self.shared.inner)
             .tasks
             .get(&id)
-            .map(|rt| rt.foreign)
-            .unwrap_or(false)
+            .is_some_and(|rt| rt.foreign)
         {
             return;
         }
@@ -1093,7 +1001,7 @@ impl DownloadManager {
         }
     }
 
-    /// Rebind a task to a fresh URL (0.33): only Failed /
+    /// Rebind a task to a fresh URL: only Failed /
     /// Paused / Queued tasks (a Downloading or Complete task
     /// is a no-op), and only one refresh per task at a time.
     /// The probe runs on a spawned thread (no lock is held
@@ -1112,8 +1020,7 @@ impl DownloadManager {
         if lock(&self.shared.inner)
             .tasks
             .get(&id)
-            .map(|rt| rt.foreign)
-            .unwrap_or(false)
+            .is_some_and(|rt| rt.foreign)
         {
             return;
         }
@@ -1144,7 +1051,7 @@ impl DownloadManager {
         });
     }
 
-    /// Delete a task AND its file (0.33): a Downloading task
+    /// Delete a task AND its file: a Downloading task
     /// is a no-op. Complete: the finished file is removed,
     /// then the record + state file (mirroring `cancel`'s
     /// bookkeeping). Failed / Paused / Queued: the `.part`
@@ -1154,8 +1061,7 @@ impl DownloadManager {
         if lock(&self.shared.inner)
             .tasks
             .get(&id)
-            .map(|rt| rt.foreign)
-            .unwrap_or(false)
+            .is_some_and(|rt| rt.foreign)
         {
             return;
         }
@@ -1211,7 +1117,7 @@ impl DownloadManager {
         }
     }
 
-    /// Remove every Complete record + its state file (0.33).
+    /// Remove every Complete record + its state file.
     /// The finished FILES stay on disk.
     pub fn clear_completed(&self) {
         let ids: Vec<u64> = {
@@ -1241,7 +1147,7 @@ impl DownloadManager {
     }
 
     /// Remove every Complete / Failed / Paused / Queued
-    /// record + state file (0.33): the `.part` files of the
+    /// record + state file: the `.part` files of the
     /// unfinished ones are deleted, finished files stay, and
     /// Downloading tasks are untouched.
     pub fn clear_all(&self) {
@@ -1294,16 +1200,12 @@ impl DownloadManager {
         bump_and_notify(&self.shared);
     }
 
-    /// The finished file's path for a Complete task (0.33);
+    /// The finished file's path for a Complete task;
     /// `None` for every other status (and unknown ids).
     pub fn completed_path(&self, id: u64) -> Option<PathBuf> {
         let inner = lock(&self.shared.inner);
         let rt = inner.tasks.get(&id)?;
         if matches!(rt.state.status, TaskStatus::Complete) {
-            // F-A1: a file finished under <=0.40.3 lives in
-            // the legacy folder; resolve current-then-legacy
-            // (this also serves Open-folder, whose dir is
-            // this path's parent in the coordinator).
             Some(resolve_task_file(
                 &inner.downloads_dir,
                 inner.legacy_downloads_dir.as_deref(),
@@ -1314,7 +1216,7 @@ impl DownloadManager {
         }
     }
 
-    /// Set how many tasks may Download at once (0.33),
+    /// Set how many tasks may Download at once,
     /// clamped to 1..=5, then schedule — raising the cap may
     /// start queued work at once.
     pub fn set_max_concurrent(&self, n: u32) {
@@ -1331,15 +1233,13 @@ impl DownloadManager {
         schedule(&self.shared);
     }
 
-    /// The current concurrent-download cap (0.33). (0.34: its
-    /// app-side readers moved to the coordinator's snapshot;
-    /// kept as the manager's public settings read API.)
+    /// The current concurrent-download cap.
     #[allow(dead_code)]
     pub fn max_concurrent(&self) -> u32 {
         lock(&self.shared.inner).max_concurrent
     }
 
-    /// Set the manager-wide speed limit (0.33): `None` (or a
+    /// Set the manager-wide speed limit: `None` (or a
     /// kbps of 0 at construction) is off. The bucket's rate
     /// is bytes/sec (kbps × 1024).
     pub fn set_speed_limit(&self, kbps: Option<u64>) {
@@ -1351,32 +1251,26 @@ impl DownloadManager {
         };
         {
             let mut bucket = lock(&self.shared.bucket);
-            bucket.set_rate(kbps.map(|k| k.saturating_mul(1024)).unwrap_or(0), now_ms());
+            bucket.set_rate(kbps.map_or(0, |k| k.saturating_mul(1024)), now_ms());
         }
         if changed {
             bump_and_notify(&self.shared);
         }
     }
 
-    /// The current speed limit in kbps (0.33); `None` = off.
-    /// (0.34: kept as public settings read API — see
-    /// `max_concurrent`.)
+    /// The current speed limit in kbps; `None` = off.
     #[allow(dead_code)]
     pub fn speed_limit_kbps(&self) -> Option<u64> {
         lock(&self.shared.inner).speed_limit_kbps
     }
 
-    /// Cancel a task. Every status is removed HERE (a running task's cleanup used to wait
-    /// for its supervisor to wind down): `.part` + state file
-    /// deleted, record removed. Complete: only the record is
-    /// removed — the finished file stays.
+    /// Cancel a task. Complete: only the record is removed — the finished file stays.
     pub fn cancel(&self, id: u64) {
         // F1: a foreign task is read-only in this process.
         if lock(&self.shared.inner)
             .tasks
             .get(&id)
-            .map(|rt| rt.foreign)
-            .unwrap_or(false)
+            .is_some_and(|rt| rt.foreign)
         {
             return;
         }
@@ -1394,18 +1288,18 @@ impl DownloadManager {
             let legacy_dir = inner.legacy_downloads_dir.clone();
             match inner.tasks.get_mut(&id) {
                 Some(rt) => {
-                    // a running task is
-                    // cancelled HERE, in the manager, in this
-                    // lock hold — its generation is invalidated
-                    // (the retiring supervisor is gated out,
-                    // its workers' sink refuses further writes)
-                    // and the record is removed at once, instead
-                    // of waiting for the supervisor to notice.
-                    // Deleting the `.part` below succeeds even
-                    // while a stale worker still holds it open
-                    // (std opens with FILE_SHARE_DELETE on
-                    // Windows), and the sink gate refuses its
-                    // further writes anyway.
+                    // A running task is cancelled HERE, in the
+                    // manager, in this lock hold — its
+                    // generation is invalidated (the retiring
+                    // supervisor is gated out, its workers' sink
+                    // refuses further writes) and the record is
+                    // removed at once, instead of waiting for
+                    // the supervisor to notice. Deleting the
+                    // `.part` below succeeds even while a stale
+                    // worker still holds it open (std opens with
+                    // FILE_SHARE_DELETE on Windows), and the
+                    // sink gate refuses its further writes
+                    // anyway.
                     if matches!(rt.state.status, TaskStatus::Downloading) {
                         rt.gate.invalidate();
                         rt.live_gen.store(rt.gate.current(), Ordering::SeqCst);
@@ -1452,8 +1346,7 @@ impl DownloadManager {
         if lock(&self.shared.inner)
             .tasks
             .get(&id)
-            .map(|rt| rt.foreign)
-            .unwrap_or(false)
+            .is_some_and(|rt| rt.foreign)
         {
             return;
         }
@@ -1520,10 +1413,10 @@ impl DownloadManager {
                 Some(t) => humanize_bytes(t),
                 None => "Unknown size".to_string(),
             };
-            // 0.33: a Failed task with a pending auto-retry
+            // A Failed task with a pending auto-retry
             // carries the countdown in `retry_text` (seconds
-            // remaining, ceil, min 1) — its own slot since
-            //; `detail_text` below always
+            // remaining, ceil, min 1) — its own slot;
+            // `detail_text` below always
             // stays the byte-progress detail.
             // F17/F20: the deadline source is the runtime
             // mirror for owned tasks; for a FOREIGN task the
@@ -1554,7 +1447,7 @@ impl DownloadManager {
             } else {
                 None
             };
-            // 0.35: the ETA is computed ONCE for a Downloading
+            // The ETA is computed ONCE for a Downloading
             // task and used for both the detail text and the
             // exposed `eta_secs` field; every other status
             // exposes `None`.
@@ -1581,10 +1474,6 @@ impl DownloadManager {
                         (None, _) => format!("{dl_text} · {speed}"),
                     }
                 }
-                // a queued task that
-                // already holds bytes shows them, like Paused —
-                // through 0.32 a re-queued half-downloaded task
-                // hid its progress behind a bare total.
                 TaskStatus::Queued => match total {
                     Some(_) if downloaded > 0 => {
                         format!("{dl_text} of {size_text} · Queued")
@@ -1601,15 +1490,10 @@ impl DownloadManager {
                     None => format!("{dl_text} · Failed"),
                 },
             };
-            // the retry countdown rides
-            // `retry_text` ONLY — through 0.34.1 it also
-            // overwrote `detail_text`, so the downloads page
-            // (which renders both slots) printed the countdown
-            // twice and lost the byte-progress detail for the
-            // whole pending window. The renderers own the
-            // presentation now: the page shows detail + the
-            // countdown as separate lines; the popover's
-            // single detail slot prefers the countdown.
+            // The renderers own the presentation now: the page
+            // shows detail + the countdown as separate lines;
+            // the popover's single detail slot prefers the
+            // countdown.
             out.push(DownloadView {
                 id: st.id,
                 name: st.file_name.clone(),
@@ -1657,31 +1541,19 @@ impl DownloadManager {
         lock(&self.shared.inner).downloads_dir.clone()
     }
 
-    /// Set the legacy beside-exe downloads folder (0.41.0
-    /// WS-D, F-A1): the read-only fallback for task-file
-    /// resolution, persisted in the app state by the
-    /// startup migration. An empty path, or one equal to
-    /// the current downloads folder, is stored as `None`
-    /// (no fallback needed). New downloads never land
-    /// there; only lookups for EXISTING task files use it.
+    /// An empty path, or one equal to the current downloads
+    /// folder, is stored as `None` (no fallback needed). New
+    /// downloads never land there; only lookups for EXISTING
+    /// task files use it.
     pub fn set_legacy_downloads_dir(&self, dir: Option<PathBuf>) {
         let mut inner = lock(&self.shared.inner);
         inner.legacy_downloads_dir =
             dir.filter(|p| !p.as_os_str().is_empty() && *p != inner.downloads_dir);
-        // REMASTER 04-F5: the startup orphan sweep in
-        // `new` ran before the legacy folder was known
-        // (it is handed in here, after construction), so
-        // the legacy folder gets its own sweep now, with
-        // the same live-record claims and grace window.
-        // Skipped gracefully when there is no legacy
-        // folder or it equals the current one (the filter
-        // above already stored that case as None).
         if let Some(legacy) = inner.legacy_downloads_dir.clone() {
             sweep_orphan_parts(&legacy, &inner.tasks, now_ms());
         }
     }
 
-    /// The legacy downloads fallback folder, when set.
     pub fn legacy_downloads_dir(&self) -> Option<PathBuf> {
         lock(&self.shared.inner).legacy_downloads_dir.clone()
     }
@@ -1707,7 +1579,7 @@ impl DownloadManager {
                 owned_claims.push((rt.state.id, rt.state.file_name.clone()));
                 if matches!(rt.state.status, TaskStatus::Downloading) {
                     rt.control = Control::Pause;
-                    // invalidate the run
+                    // Invalidate the run
                     // generation too, so a dying supervisor
                     // cannot persist over the snapshots taken
                     // here (its state writes are gated on the
@@ -1719,7 +1591,7 @@ impl DownloadManager {
                 if let Some(planner) = &rt.live_planner {
                     lock(planner).sync_into(&mut state);
                 }
-                // the parked status must
+                // The parked status must
                 // not depend on a live planner existing — a
                 // task still in its probe window persisted as
                 // Downloading (the next launch's loader parks
@@ -1735,14 +1607,8 @@ impl DownloadManager {
         for state in &snapshots {
             persist_task(&self.shared, state);
         }
-        // A graceful exit releases this process's claims
-        // for the tasks it owns, once their final state is
-        // persisted: leaving fresh claims behind would make
-        // a relaunch within the stale horizon load every
-        // task as foreign (owned by a process that no
-        // longer exists) for that whole session. A crash
-        // cannot do this — that is what the stale horizon
-        // is for — but a clean shutdown can and must.
+        // A crash cannot do this — that is what the stale
+        // horizon is for — but a clean shutdown can and must.
         for (id, name) in &owned_claims {
             release_task_claims(&self.shared, *id, name);
         }
@@ -1753,9 +1619,6 @@ impl DownloadManager {
 // Shared helpers
 // ---------------------------------------------------------------------------
 
-/// The current + legacy downloads folders from the shared
-/// state (0.41.0 WS-D, F-A1), for the free functions that
-/// resolve task files outside a manager method.
 fn downloads_dirs(shared: &Arc<Shared>) -> (PathBuf, Option<PathBuf>) {
     let inner = lock(&shared.inner);
     (
@@ -1764,10 +1627,6 @@ fn downloads_dirs(shared: &Arc<Shared>) -> (PathBuf, Option<PathBuf>) {
     )
 }
 
-/// A task's `.part` path with the F-A1 legacy fallback:
-/// the current folder's `.part` when it exists there,
-/// else the legacy folder's when it exists there, else
-/// the current folder's (the create/report default).
 fn part_path_resolved(downloads_dir: &Path, legacy_dir: Option<&Path>, file_name: &str) -> PathBuf {
     resolve_task_part_file(downloads_dir, legacy_dir, file_name)
 }
@@ -1780,7 +1639,7 @@ fn bump_and_notify(shared: &Arc<Shared>) {
     (shared.notify)();
 }
 
-/// fsync a `.part` file's data (revamp 09, R4): the
+/// Fsync a `.part` file's data: the
 /// ordering law behind `save_task`'s own fsync — bytes on
 /// disk must be durable before any persisted record that
 /// claims them. Best-effort with a log line: a sync error
@@ -1798,13 +1657,9 @@ fn sync_part_file(part: &Path) {
     }
 }
 
-/// Reap orphaned `.part` files at startup (revamp 09,
-/// R7): a `.part` in the downloads folder whose stem no
-/// live task record claims, untouched for longer than
-/// [`ORPHAN_PART_GRACE_MS`], is deleted. The grace is the
-/// safety: a concurrently starting second process's fresh
-/// `.part` (or one whose record is being rewritten this
-/// instant) is never old enough to reap.
+/// The grace is the safety: a concurrently starting second
+/// process's fresh `.part` (or one whose record is being
+/// rewritten this instant) is never old enough to reap.
 fn sweep_orphan_parts(downloads_dir: &Path, tasks: &HashMap<u64, TaskRuntime>, now: u64) {
     let live: std::collections::HashSet<&str> = tasks
         .values()
@@ -1831,8 +1686,7 @@ fn sweep_orphan_parts(downloads_dir: &Path, tasks: &HashMap<u64, TaskRuntime>, n
             .modified()
             .ok()
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(now);
+            .map_or(now, |d| d.as_millis() as u64);
         if now.saturating_sub(mtime_ms) < ORPHAN_PART_GRACE_MS {
             continue;
         }
@@ -1843,7 +1697,7 @@ fn sweep_orphan_parts(downloads_dir: &Path, tasks: &HashMap<u64, TaskRuntime>, n
 }
 
 // ---------------------------------------------------------------------------
-// Cross-process ownership claims (F1)
+// Cross-process ownership claims
 //
 // Two Pico processes share one task state dir and one
 // downloads folder (there is no single-instance mutex, by
@@ -1916,12 +1770,10 @@ fn claim_file_stale(path: &Path, now: u64) -> bool {
         Some(info) => now.saturating_sub(info.heartbeat_ms) > CLAIM_STALE_MS,
         None => std::fs::metadata(path)
             .and_then(|m| m.modified())
-            .map(|t| {
+            .is_ok_and(|t| {
                 t.duration_since(UNIX_EPOCH)
-                    .map(|d| now.saturating_sub(d.as_millis() as u64) > CLAIM_STALE_MS)
-                    .unwrap_or(false)
-            })
-            .unwrap_or(false),
+                    .is_ok_and(|d| now.saturating_sub(d.as_millis() as u64) > CLAIM_STALE_MS)
+            }),
     }
 }
 
@@ -2015,9 +1867,6 @@ fn try_claim(state_dir: &Path, path: &Path, token: &str, id: u64, name: &str) ->
     }
 }
 
-/// Release the claim at `path`, but only while it still
-/// carries OUR token (a stale-broken claim that a successor
-/// re-claimed is theirs to release).
 fn release_claim(path: &Path, token: &str) {
     if let Some(info) = read_claim(path) {
         if info.token == token {
@@ -2026,8 +1875,6 @@ fn release_claim(path: &Path, token: &str) {
     }
 }
 
-/// Release a removed task's claims: its task claim always,
-/// and its name reservation when it still holds one.
 fn release_task_claims(shared: &Arc<Shared>, id: u64, name: &str) {
     let state_dir = lock(&shared.inner).state_dir.clone();
     release_claim(&claim_path(&state_dir, id), &shared.process_token);
@@ -2067,8 +1914,7 @@ fn foreign_reserved_names(state_dir: &Path, our_token: &str) -> std::collections
             let is_name_claim = path
                 .file_name()
                 .and_then(|n| n.to_str())
-                .map(|n| n.starts_with("name-") && n.ends_with(".nclaim"))
-                .unwrap_or(false);
+                .is_some_and(|n| n.starts_with("name-") && n.ends_with(".nclaim"));
             if !is_name_claim {
                 continue;
             }
@@ -2148,20 +1994,16 @@ fn spawn_claim_heartbeat(shared: &Arc<Shared>) {
                         }
                     }
                     None => {
-                        // A missing claim is recreated only
-                        // when the task this snapshot was
-                        // taken from is still there to own
-                        // it: the snapshot is a second old,
-                        // and in that second the task may
-                        // have been cancelled, cleared, or
+                        // A missing claim is recreated only when
+                        // the task this snapshot was taken from is
+                        // still there to own it: the snapshot is a
+                        // second old, and in that second the task
+                        // may have been cancelled, cleared, or
                         // completed (its claims released on
-                        // purpose). Recreating blindly would
-                        // resurrect a phantom reservation for
-                        // a task that no longer exists. An id
-                        // claim needs the task to still exist;
-                        // a name claim additionally needs the
-                        // task to still hold that name and to
-                        // not be Complete.
+                        // purpose). An id claim needs the task to
+                        // still exist; a name claim additionally
+                        // needs the task to still hold that name
+                        // and to not be Complete.
                         let current_name: Option<String> = {
                             let inner = lock(&shared.inner);
                             match inner.tasks.get(id) {
@@ -2244,7 +2086,7 @@ fn spawn_claim_heartbeat(shared: &Arc<Shared>) {
             // belong to no live task here: hand them back.
             let still_foreign_or_gone = {
                 let inner = lock(&shared.inner);
-                inner.tasks.get(id).map(|rt| rt.foreign).unwrap_or(true)
+                inner.tasks.get(id).is_none_or(|rt| rt.foreign)
             };
             if still_foreign_or_gone {
                 release_task_claims(&shared, *id, name);
@@ -2372,9 +2214,9 @@ fn promote_if_final_present(
 }
 
 /// Set/clear a task's pending auto-retry in BOTH the
-/// runtime mirror and the persisted state (F17): the two
-/// must never drift, or a restart would either lose a
-/// pending retry or resurrect a cancelled one.
+/// runtime mirror and the persisted state: the two must
+/// never drift, or a restart would either lose a pending
+/// retry or resurrect a cancelled one.
 fn set_runtime_retry(rt: &mut TaskRuntime, deadline: u64, restart: bool) {
     rt.retry_not_before = deadline;
     rt.retry_restart = restart;
@@ -2424,7 +2266,7 @@ fn mark_task_foreign(shared: &Arc<Shared>, id: u64) -> bool {
 /// Is the task currently marked foreign in this process?
 fn task_is_foreign(shared: &Arc<Shared>, id: u64) -> bool {
     let inner = lock(&shared.inner);
-    inner.tasks.get(&id).map(|rt| rt.foreign).unwrap_or(false)
+    inner.tasks.get(&id).is_some_and(|rt| rt.foreign)
 }
 
 /// Re-arm a task's runtime retry state from its persisted
@@ -2447,11 +2289,9 @@ fn restore_persisted_retry(rt: &mut TaskRuntime) -> Option<(u64, u32, u64)> {
 }
 
 fn persist_task(shared: &Arc<Shared>, state: &TaskState) {
-    // Defense in depth for ownership: a foreign task's
-    // record is never written from this process, whatever
-    // path produced the snapshot. (A task no longer in the
-    // map at all is not foreign — removal paths delete the
-    // state file themselves and never persist after.)
+    // Defense in depth for ownership: a foreign task's record
+    // is never written from this process, whatever path
+    // produced the snapshot.
     {
         let inner = lock(&shared.inner);
         if let Some(rt) = inner.tasks.get(&state.id) {
@@ -2488,8 +2328,7 @@ fn control_of(shared: &Arc<Shared>, id: u64) -> Control {
     inner
         .tasks
         .get(&id)
-        .map(|rt| rt.control)
-        .unwrap_or(Control::Cancel)
+        .map_or(Control::Cancel, |rt| rt.control)
 }
 
 /// Is `tok` still the task's live run generation? A supervisor checks this before every
@@ -2501,18 +2340,10 @@ fn control_of(shared: &Arc<Shared>, id: u64) -> Control {
 /// never current.
 fn run_current(shared: &Arc<Shared>, id: u64, tok: u64) -> bool {
     let inner = lock(&shared.inner);
-    inner
-        .tasks
-        .get(&id)
-        .map(|rt| rt.gate.accepts(tok))
-        .unwrap_or(false)
+    inner.tasks.get(&id).is_some_and(|rt| rt.gate.accepts(tok))
 }
 
-/// Start queued tasks (oldest first) while fewer than the
-/// manager's configured `max_concurrent` (0.33; the core's
-/// MAX_ACTIVE_TASKS is only its construction fallback) are
-/// Downloading. Called after every mutation and at every
-/// supervisor exit.
+/// Called after every mutation and at every supervisor exit.
 fn schedule(shared: &Arc<Shared>) {
     loop {
         let mut to_spawn: Vec<(u64, u64)> = Vec::new();
@@ -2538,11 +2369,11 @@ fn schedule(shared: &Arc<Shared>) {
                         rt.control = Control::Run;
                         rt.speed.reset();
                         rt.live_downloaded = rt.state.downloaded();
-                        // mint this
-                        // run's generation token under the
-                        // lock and mirror it for the workers'
-                        // lock-free sink check; the supervisor
-                        // carries the token for its whole life.
+                        // Mint this run's generation token
+                        // under the lock and mirror it for the
+                        // workers' lock-free sink check; the
+                        // supervisor carries the token for its
+                        // whole life.
                         let tok = rt.gate.begin();
                         rt.live_gen.store(tok, Ordering::SeqCst);
                         to_spawn.push((id, tok));
@@ -2616,10 +2447,6 @@ fn fail_or_wind_down(shared: &Arc<Shared>, id: u64, state: TaskState, error: Str
 
 /// Free bytes available on the volume holding `dir`
 /// (GetDiskFreeSpaceExW's caller-available figure).
-/// `None` when the query is unavailable — callers treat
-/// that as "no information" and proceed, exactly as 0.32
-/// did; the check exists for the known-huge claim and the
-/// unbounded stream, not as a new failure mode.
 #[cfg(windows)]
 fn free_disk_bytes(dir: &Path) -> Option<u64> {
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
@@ -2720,7 +2547,7 @@ fn fail_task(shared: &Arc<Shared>, id: u64, state: TaskState, error: String, tok
     fail_task_with_class(shared, id, state, error, None, None, tok);
 }
 
-/// Fail a task, with the 0.33 auto-retry policy applied
+/// Fail a task, with the auto-retry policy applied
 /// first. `class_override` lets a call site that already
 /// knows the honest class force it (the supervisor's
 /// post-restart range death is `Other`, not `RangeLost` —
@@ -2742,7 +2569,7 @@ fn fail_task_with_class(
     retry_after_ms: Option<u64>,
     tok: u64,
 ) {
-    // a stale run fails nothing — the
+    // A stale run fails nothing — the
     // manager (or a newer run) owns the task now.
     if !run_current(shared, id, tok) {
         return;
@@ -2750,11 +2577,7 @@ fn fail_task_with_class(
     let host = url_host(&state.url).unwrap_or_else(|| "unknown host".to_string());
     let mut state = state;
     preserve_live_connections(shared, id, &mut state);
-    // ---- 0.33 auto-retry gate: before the failure body. ----
     let class = class_override.unwrap_or_else(|| classify_failure(&error));
-    // Revamp 04, R5: a `Retry-After` the failing responses
-    // carried floors the ladder's delay (the core caps the
-    // honored value); with none, this is the plain ladder.
     let policy = retry_policy_with_retry_after(class, state.auto_retries, retry_after_ms);
     match policy {
         RetryPolicy::Retry { .. } | RetryPolicy::RestartOnce => {
@@ -2801,9 +2624,9 @@ fn fail_task_with_class(
     }
     state.status = TaskStatus::Failed;
     state.error = Some(error.clone());
-    state.error_hint = failure_hint(class).map(|h| h.to_string());
+    state.error_hint = failure_hint(class).map(std::string::ToString::to_string);
     // FailNow: no retry is pending — clear any deadline a
-    // previous failure left on the record (F17).
+    // previous failure left on the record.
     state.retry_not_before = 0;
     state.retry_restart = false;
     {
@@ -2823,7 +2646,7 @@ fn fail_task_with_class(
     schedule(shared);
 }
 
-/// The auto-retry timer (0.33): sleeps until the deadline in
+/// The auto-retry timer: sleeps until the deadline in
 /// ≤ 250 ms slices — waking early when the task vanishes —
 /// then promotes the task. No lock is held across a sleep;
 /// `promote_retry` re-validates everything under the lock,
@@ -2851,7 +2674,7 @@ fn spawn_retry_timer(shared: Arc<Shared>, id: u64, expected_auto_retries: u32, d
 }
 
 /// Promote a Failed task whose auto-retry deadline passed
-/// back to Queued (0.33). Every condition is re-checked
+/// back to Queued. Every condition is re-checked
 /// under the lock — task exists, still Failed, a retry is
 /// still pending, and the retry generation still matches
 /// `expected` — and any mismatch is a quiet no-op: a pause,
@@ -2905,7 +2728,7 @@ fn promote_retry(shared: &Arc<Shared>, id: u64, expected: u32) {
     schedule(shared);
 }
 
-/// The `refresh_link` worker thread (0.33): probe the new
+/// The `refresh_link` worker thread: probe the new
 /// URL (no lock held), then apply the outcome under the
 /// lock. The probe's stop predicate is the task-vanished
 /// check — a removed task stops the probe and makes every
@@ -2956,22 +2779,18 @@ fn refresh_link_thread(
         let downloads_dir = inner.downloads_dir.clone();
         let legacy_dir = inner.legacy_downloads_dir.clone();
         if let Some(rt) = inner.tasks.get_mut(&id) {
-            // revalidate before applying. Through
-            // 0.35.1 the probe's outcome was written over
-            // whatever the task had become meanwhile — a pause
-            // or restart landing mid-probe was overridden and
-            // the task silently re-queued. The apply now only
+            // Revalidate before applying. The apply now only
             // lands when the task is still exactly the one the
             // probe was taken from (same refresh in flight,
             // same URL, same status); otherwise the outcome is
             // dropped and the current owner keeps the task.
             // Ownership is re-checked here too: the probe
             // takes seconds, and a task that went foreign
-            // mid-probe belongs to its new owner — the
-            // outcome is dropped ENTIRELY (no segment-map
-            // clear, no `.part` removal, no state change,
-            // no persist), because the restart arm below
-            // deletes the `.part` the new owner is writing.
+            // mid-probe belongs to its new owner — the outcome
+            // is dropped ENTIRELY (no segment-map clear, no
+            // `.part` removal, no state change, no persist),
+            // because the restart arm below deletes the
+            // `.part` the new owner is writing.
             if rt.foreign
                 || !rt.refreshing
                 || rt.state.url != snapshot.url
@@ -2980,10 +2799,10 @@ fn refresh_link_thread(
                 rt.refreshing = false;
                 dropped = true;
             } else {
-                rt.state.url = new_url.clone();
+                rt.state.url = new_url;
                 rt.state.total = probe.facts.total;
                 rt.state.etag = probe.facts.etag.clone();
-                rt.state.last_modified = probe.facts.last_modified.clone();
+                rt.state.last_modified = probe.facts.last_modified;
                 let part = if matches!(decision, RefreshDecision::RebindRestart) {
                     rt.state.segments.clear();
                     Some(part_path_resolved(
@@ -3024,7 +2843,7 @@ fn refresh_link_thread(
     schedule(&shared);
 }
 
-/// A `refresh_link` probe failed (0.33): the task keeps its
+/// A `refresh_link` probe failed: the task keeps its
 /// URL and its status, gains the honest error, and the
 /// refreshing flag clears — persisted + notified.
 fn refresh_link_failed(shared: &Arc<Shared>, id: u64, snapshot: &TaskState, reason: &str) {
@@ -3032,7 +2851,7 @@ fn refresh_link_failed(shared: &Arc<Shared>, id: u64, snapshot: &TaskState, reas
     {
         let mut inner = lock(&shared.inner);
         if let Some(rt) = inner.tasks.get_mut(&id) {
-            // same revalidation as the success
+            // Same revalidation as the success
             // apply — a failure is only painted onto the task
             // the probe was taken from; the in-flight flag is
             // always released (it is this probe's own). A
@@ -3078,7 +2897,7 @@ fn run_task(shared: Arc<Shared>, id: u64, tok: u64) {
     }
     let cookies = state.cookies.clone();
     let cookie_for = |u: &str| cookie_header(&cookies, u);
-    // The probe honors pause/cancel between hops (P1-13).
+    // The probe honors pause/cancel between hops.
     let probe_stop = || control_of(&shared, id) != Control::Run;
 
     // ---- Probe. ----
@@ -3095,7 +2914,7 @@ fn run_task(shared: Arc<Shared>, id: u64, tok: u64) {
         }
         Err(FetchError::Failed(e)) => {
             // A stop that landed during the probe wins over
-            // the failure (P1-9).
+            // the failure.
             fail_or_wind_down(&shared, id, state, e, tok);
             return;
         }
@@ -3118,12 +2937,6 @@ fn run_task(shared: Arc<Shared>, id: u64, tok: u64) {
     // ---- Filename: the disposition name replaces the locked
     // name ONLY when the task has never started. ----
     let (downloads_dir, legacy_dir) = downloads_dirs(&shared);
-    // F-A1: the .part may live in the legacy folder (an
-    // unfinished <=0.40.3 task) — every existence/size
-    // check below, the spot check, and the workers all
-    // work on this resolved path, so a legacy resume
-    // continues the legacy file instead of starting a
-    // phantom second .part in the current folder.
     let part = part_path_resolved(&downloads_dir, legacy_dir.as_deref(), &state.file_name);
     if state.downloaded() == 0 && !part.exists() {
         if let Some(raw) = &probe.disposition_name {
@@ -3152,7 +2965,7 @@ fn run_task(shared: Arc<Shared>, id: u64, tok: u64) {
                                 .values()
                                 .any(|t| t.state.id != id && t.state.file_name == cand)
                     });
-                    // dedupe exhaustion returns a
+                    // Dedupe exhaustion returns a
                     // still-taken name — keep the current name
                     // rather than claim a colliding one.
                     if name_taken_in_dirs(
@@ -3171,19 +2984,11 @@ fn run_task(shared: Arc<Shared>, id: u64, tok: u64) {
                     }
                 };
                 if renamed != state.file_name {
-                    // Claim BEFORE release: the new name's
-                    // reservation is taken first, and only
-                    // on success is the old one released and
-                    // the rename applied. Releasing first and
-                    // discarding a failed claim (the old
-                    // order) left the task with NO reservation
-                    // at all, downloading into a name another
-                    // process had already reserved. A failed
-                    // claim means another process owns that
-                    // name: this task is treated as foreign —
-                    // its run is stopped — and the rename is
-                    // never applied, so it never proceeds
-                    // under an unreserved name.
+                    // A failed claim means another process
+                    // owns that name: this task is treated as
+                    // foreign — its run is stopped — and the
+                    // rename is never applied, so it never
+                    // proceeds under an unreserved name.
                     if !try_claim(
                         &state_dir,
                         &name_claim_path(&state_dir, &renamed),
@@ -3219,17 +3024,12 @@ fn run_task(shared: Arc<Shared>, id: u64, tok: u64) {
     // ---- Resume decision + plan. ----
     let mut decision = resume_decision(&state, &probe.facts);
     let probed_total = probe.facts.total;
-    // a resume with progress but no
+    // A resume with progress but no
     // validator shared by both sides rests on total-size
     // equality alone. Spot-check the partial file's edges
     // against the wire before trusting it; a mismatch is a
     // restart, never a splice.
     if matches!(decision, ResumeDecision::Resume) && state.downloaded() > 0 {
-        // Revamp 04, R2: only a STRONG etag counts as a
-        // shared validator here — a weak tag shared by both
-        // sides proves nothing about byte identity, so such
-        // a resume takes the spot check like a validator-
-        // free one.
         let validators_shared = (state.etag.as_deref().and_then(strong_etag).is_some()
             && probe.facts.etag.as_deref().and_then(strong_etag).is_some())
             || (state.last_modified.is_some() && probe.facts.last_modified.is_some());
@@ -3297,13 +3097,6 @@ fn run_task(shared: Arc<Shared>, id: u64, tok: u64) {
             clamp_connections(state.connections),
         );
     }
-    // (Resume + ranged: the stored segments ride as-is —
-    // except the connection rule: a count changed while the
-    // task was paused re-splits its not-yet-started ranges
-    // now, before the phase builds its planner from them.
-    // P4-A5: through 0.32 the stored map rode
-    // verbatim, so a 2→32 change resumed onto a 2-piece map
-    // and the new workers could only steal slivers.)
     if matches!(decision, ResumeDecision::Resume) && !single {
         let mut planner = Planner::from_task(&state);
         planner.replan_pending(clamp_connections(state.connections));
@@ -3312,21 +3105,8 @@ fn run_task(shared: Arc<Shared>, id: u64, tok: u64) {
 
     // ---- Preallocate / verify the .part file. ----
     if let Some(total) = probed_total {
-        // the claimed total is
-        // server-controlled and nothing used to bound it — a
-        // 500 GB claim preallocated (and then progressively
-        // filled) on whatever volume Pico happened to sit
-        // on. The disk itself is the cap: when the volume's
-        // free space is knowable and the file's growth past
-        // its current on-disk size exceeds it, fail BEFORE
-        // set_len with an honest error.
-        // measure the volume
-        // the `.part` actually lives on — a resumed legacy
-        // task's part sits in the LEGACY folder, which may
-        // be a different volume than the current downloads
-        // folder this gate used to measure.
         if let Some(free) = free_disk_bytes(part.parent().unwrap_or(&downloads_dir)) {
-            let on_disk = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+            let on_disk = std::fs::metadata(&part).map_or(0, |m| m.len());
             if total.saturating_sub(on_disk) > free {
                 fail_or_wind_down(
                     &shared,
@@ -3343,8 +3123,6 @@ fn run_task(shared: Arc<Shared>, id: u64, tok: u64) {
             }
         }
         if matches!(decision, ResumeDecision::Resume) && !part.exists() {
-            // The progress map claims bytes the disk no longer
-            // has: restart honestly rather than splice zeros.
             state.segments = plan_segments_capped(total, clamp_connections(state.connections));
         }
         let sized = OpenOptions::new()
@@ -3370,7 +3148,7 @@ fn run_task(shared: Arc<Shared>, id: u64, tok: u64) {
             return;
         }
     }
-    // a pause/cancel that landed during
+    // A pause/cancel that landed during
     // the probe or preallocation owns the task now — this
     // run writes nothing more, not even its starting state.
     if !run_current(&shared, id, tok) {
@@ -3408,7 +3186,7 @@ fn run_task(shared: Arc<Shared>, id: u64, tok: u64) {
             PhaseEnd::RangeDied(planned_state) => {
                 state = planned_state;
                 if restarted {
-                    // 0.33: this range death already spent
+                    // This range death already spent
                     // its one in-run single-stream restart, so
                     // it must NOT classify as RangeLost (whose
                     // policy would grant another restart) —
@@ -3436,8 +3214,8 @@ fn run_task(shared: Arc<Shared>, id: u64, tok: u64) {
                 }
                 restarted = true;
                 force_single = true;
-                // Restart as ONE stream from zero: truncate the
-                // .part, fresh 1-segment plan (total is known —
+                // Restart as ONE stream from zero: truncate the.
+                // part, fresh 1-segment plan (total is known —
                 // ranged mode implies it).
                 let total = state.total.unwrap_or(0);
                 let truncated = OpenOptions::new()
@@ -3491,13 +3269,10 @@ enum PhaseEnd {
 /// live, spawn the workers, tick progress until they exit,
 /// then fold the planner back into the returned state.
 ///
-/// The worker POOL is dynamic: a
-/// connection-count change mid-phase re-plans the pending
-/// ranges AND resizes the pool — the tick spawns workers up
-/// to the new count, and surplus workers retire at their
-/// next claim through retire tokens. Through 0.32 the pool
-/// was fixed at phase start, so a 1→32 change only re-split
-/// ranges for a single worker to fetch one by one.
+/// The worker POOL is dynamic: a connection-count change
+/// mid-phase re-plans the pending ranges AND resizes the pool —
+/// the tick spawns workers up to the new count, and surplus
+/// workers retire at their next claim through retire tokens.
 fn run_phase(
     shared: &Arc<Shared>,
     id: u64,
@@ -3507,14 +3282,14 @@ fn run_phase(
     tok: u64,
 ) -> PhaseEnd {
     // An unknown-total single stream runs on an OPEN-ENDED
-    // planner: its marker segment is claimable exactly once
-    // (P4-A1). Every other shape uses the closed planner.
+    // planner: its marker segment is claimable exactly once.
+    // Every other shape uses the closed planner.
     let planner = Arc::new(Mutex::new(if single && state.total.is_none() {
         Planner::new_open_ended(state.segments.clone())
     } else {
         Planner::new(state.segments.clone())
     }));
-    // registering the live planner is a
+    // Registering the live planner is a
     // shared-state write, and it is gated on this run still
     // being current — a task the manager retired (or one
     // that vanished) starts no phase at all. The workers'
@@ -3537,10 +3312,6 @@ fn run_phase(
         cookies: Arc::new(state.cookies.clone()),
         referer: state.referer.clone(),
         bucket: shared.bucket.clone(),
-        // Revamp 04, R2: a WEAK etag is never sent in
-        // If-Range (RFC 9110 §13.1.5) — the validator is
-        // the strong etag when there is one, else
-        // Last-Modified, else nothing.
         validator: state
             .etag
             .as_deref()
@@ -3571,20 +3342,20 @@ fn run_phase(
     // replans (and the pool resizes that ride them), throttle
     // notifications to one per TICK_MS.
     let mut last_notify = now_ms();
-    // REMASTER 04-F2: mid-phase persistence bookkeeping —
-    // the last tick time a progress snapshot was persisted
-    // for this run, and the byte count it carried (a tick
-    // with no new bytes writes nothing).
+    // Mid-phase persistence bookkeeping — the last tick
+    // time a progress snapshot was persisted for this run,
+    // and the byte count it carried (a tick with no new
+    // bytes writes nothing).
     let mut last_mid_persist = now_ms();
     let mut last_mid_downloaded = lock(&planner).downloaded();
     while alive.load(Ordering::SeqCst) > 0 {
         std::thread::sleep(Duration::from_millis(TICK_MS));
         let downloaded = lock(&planner).downloaded();
-        // REMASTER 04-F2: bounded mid-phase persistence.
-        // At most once per MID_PHASE_PERSIST_MS, snapshot
-        // the live planner into the task state exactly the
-        // way `pause_all_and_persist` does and persist it,
-        // so an unclean exit resumes from seconds-old
+        // Bounded mid-phase persistence. At most once per
+        // MID_PHASE_PERSIST_MS, snapshot the live planner
+        // into the task state exactly the way
+        // `pause_all_and_persist` does and persist it, so
+        // an unclean exit resumes from seconds-old
         // progress instead of the phase-start map. The
         // generation gate is checked first: a stale run
         // persists nothing (the manager's snapshot or a
@@ -3646,7 +3417,7 @@ fn run_phase(
     // untrusted-tail rewind left to apply.)
     let mut out = state.clone();
     lock(&planner).sync_into(&mut out);
-    // the fold-back is gated too — when
+    // The fold-back is gated too — when
     // this run went stale mid-phase, the manager's snapshot
     // (or a newer run) is the final word and this block must
     // not touch shared state at all.
@@ -3755,13 +3526,7 @@ fn wind_down_stopped(
     preserve_live_connections(shared, id, &mut state);
     match control {
         Control::Cancel => {
-            // Defence in depth on top of the gate check
-            // above: a task that went foreign is another
-            // process's now — its `.part` and state file
-            // are that process's data, and deleting them
-            // here would destroy a download this process no
-            // longer owns. The record stays; the owner
-            // handles it.
+            // The record stays; the owner handles it.
             if task_is_foreign(shared, id) {
                 crate::log::info(&format!(
                     "download cancel wind-down skipped for task {id}: owned by another process"
@@ -3797,10 +3562,6 @@ fn wind_down_stopped(
                     rt.supervisor = None;
                 }
             }
-            // Revamp 09, R4: the persisted Paused record
-            // claims every byte in its segment map — fsync
-            // the `.part` data before that record persists,
-            // the same ordering law finalize_complete obeys.
             sync_part_file(&part_path_resolved(
                 &downloads_dir,
                 legacy_dir.as_deref(),
@@ -3812,16 +3573,12 @@ fn wind_down_stopped(
             schedule(shared);
         }
         Control::Run => {
-            // 0.35 (WS3): a wind-down reached with the
-            // control still at Run is a structural anomaly
-            // — through 0.34 the catch-all arm treated it
-            // as Pause and parked a task nobody paused. It
-            // is unreachable today (every Pause/Cancel
+            // It is unreachable today (every Pause/Cancel
             // writer invalidates the generation gate in the
-            // same lock hold, and the gate check above
-            // returns for any run those writers retired),
-            // but the arm now says so in the log and writes
-            // NOTHING, instead of silently writing Paused.
+            // same lock hold, and the gate check above returns
+            // for any run those writers retired), but the arm
+            // now says so in the log and writes NOTHING,
+            // instead of silently writing Paused.
             let host = url_host(&state.url).unwrap_or_else(|| "unknown host".to_string());
             crate::log::info(&format!(
                 "download wind-down reached with control=Run (no status written): {host}"
@@ -3833,13 +3590,12 @@ fn wind_down_stopped(
 /// Completion: the planner says every byte is in (the caller
 /// has verified the counts). Rename `.part` to the final name
 /// — re-deduped at rename time against the folder — then mark
-/// Complete and persist.
-/// The finalize gate (F8): this run still owns the task
-/// and no pause/cancel has landed. Re-checked after EVERY
-/// long stage of `finalize_complete`, not just at entry —
-/// the tail (fsync, expected-hash verify, rename, final
-/// hash) can take seconds on a large file, and a stop that
-/// lands inside it must win over the Complete persist.
+/// Complete and persist. The finalize gate: this run still
+/// owns the task and no pause/cancel has landed. Re-checked
+/// after EVERY long stage of `finalize_complete`, not just at
+/// entry — the tail (fsync, expected-hash verify, rename,
+/// final hash) can take seconds on a large file, and a stop
+/// that lands inside it must win over the Complete persist.
 fn finalize_gate_alive(shared: &Arc<Shared>, id: u64, tok: u64) -> bool {
     // Ownership is part of the gate: a task that went
     // foreign mid-finalize must not fsync, rename or
@@ -3898,7 +3654,7 @@ fn claim_final_name(
 }
 
 fn finalize_complete(shared: &Arc<Shared>, id: u64, mut state: TaskState, part: &Path, tok: u64) {
-    // a stale run completes nothing —
+    // A stale run completes nothing —
     // the gate comes before even the control check below.
     if !run_current(shared, id, tok) {
         return;
@@ -3915,12 +3671,6 @@ fn finalize_complete(shared: &Arc<Shared>, id: u64, mut state: TaskState, part: 
         ));
         return;
     }
-    // the cancel/pause check happens
-    // HERE, at the rename gate — through 0.32 a cancel that
-    // landed after the supervisor's last control check but
-    // before the rename was silently discarded: the download
-    // completed and renamed anyway, and a cancel-then-remove
-    // flow then deleted the COMPLETED file.
     if control_of(shared, id) != Control::Run {
         wind_down_stopped(shared, id, &state, None, tok);
         return;
@@ -3934,16 +3684,11 @@ fn finalize_complete(shared: &Arc<Shared>, id: u64, mut state: TaskState, part: 
         }
     }
     let downloads_dir = lock(&shared.inner).downloads_dir.clone();
-    // F-A1: a resumed legacy .part finalizes BESIDE
-    // itself (the rename stays in one folder, and the
-    // finished file is then found by the same
-    // current-then-legacy resolution). For every
-    // ordinary task the .part is in the downloads
+    // For every ordinary task the .part is in the downloads
     // folder, so this directory IS `downloads_dir`.
     let final_dir = part
         .parent()
-        .map(|parent| parent.to_path_buf())
-        .unwrap_or_else(|| downloads_dir.clone());
+        .map_or_else(|| downloads_dir.clone(), std::path::Path::to_path_buf);
     // Re-dedupe at rename time against the folder: the locked
     // name was free at ADD time, but a same-named file may have
     // landed since (another task's completion is already
@@ -4003,12 +3748,10 @@ fn finalize_complete(shared: &Arc<Shared>, id: u64, mut state: TaskState, part: 
         }
     };
     let final_path = final_dir.join(&final_name);
-    // Revamp 09, R4: fsync the `.part` data BEFORE the
-    // completion state below is persisted. `save_task`
-    // already fsyncs the task JSON, so without this the
-    // durable record could vouch for bytes a power loss
-    // took back — and the `.part` is pre-sized to the full
-    // length, so its length cannot reveal zero-filled
+    // `save_task` already fsyncs the task JSON, so without
+    // this the durable record could vouch for bytes a power
+    // loss took back — and the `.part` is pre-sized to the
+    // full length, so its length cannot reveal zero-filled
     // holes. The record of completion must never become
     // durable before the data it describes.
     sync_part_file(part);
@@ -4019,14 +3762,6 @@ fn finalize_complete(shared: &Arc<Shared>, id: u64, mut state: TaskState, part: 
         crate::log::info("download finalize aborted after sync: run retired");
         return;
     }
-    // Revamp 04, R6: an EXPECTED digest already on the
-    // record is verified against the finished bytes before
-    // anything is renamed into place. A mismatch fails the
-    // task as Changed (its ladder restarts once from zero,
-    // like any changed file) — a wrong-bytes download no
-    // longer completes silently. With no expected digest,
-    // behavior is exactly as before: the hash below is
-    // computed for display only.
     let mut verified_sha256: Option<String> = None;
     if let Some(expected) = state.sha256.clone() {
         match sha256_of_file(part) {
@@ -4073,10 +3808,6 @@ fn finalize_complete(shared: &Arc<Shared>, id: u64, mut state: TaskState, part: 
             &skip,
         ) {
             Some(fresh) => {
-                // Hand back the superseded target's claim
-                // (the reserved name's claim is NOT this
-                // one — it is released after the persist,
-                // as before).
                 if fresh != final_name && final_name != state.file_name {
                     release_claim(
                         &name_claim_path(&state_dir, &final_name),
@@ -4108,19 +3839,18 @@ fn finalize_complete(shared: &Arc<Shared>, id: u64, mut state: TaskState, part: 
             }
         }
     }
-    // REMASTER 04-F3: the rename goes through the durable
-    // machinery like every other publish step — a bare
-    // rename carries no write-through promise on Windows,
-    // so a power loss in this window could roll the rename
-    // back and leave a Complete record naming a final file
-    // that does not exist while the `.part` leaks (its stem
-    // is claimed by the Complete task, so the orphan sweep
-    // would never reap it). The destination was dedupe-
-    // claimed free just above, so the helper's replace
-    // semantics never overwrite anything here. The fsync
-    // of the `.part` above stays first: the record of
-    // completion must never become durable before the
-    // data it describes.
+    // The rename goes through the durable machinery like
+    // every other publish step — a bare rename carries no
+    // write-through promise on Windows, so a power loss in
+    // this window could roll the rename back and leave a
+    // Complete record naming a final file that does not
+    // exist while the `.part` leaks (its stem is claimed by
+    // the Complete task, so the orphan sweep would never
+    // reap it). The destination was dedupe- claimed free
+    // just above, so the helper's replace semantics never
+    // overwrite anything here. The fsync of the `.part`
+    // above stays first: the record of completion must
+    // never become durable before the data it describes.
     if let Err(e) = pico_core::core::persist::durable_rename(part, &final_path) {
         fail_task(
             shared,
@@ -4133,14 +3863,12 @@ fn finalize_complete(shared: &Arc<Shared>, id: u64, mut state: TaskState, part: 
     }
     let reserved_name = state.file_name.clone();
     state.file_name = final_name;
-    // 0.33: SHA-256 of the finished file, streamed in
-    // 64 KiB chunks AFTER the rename and BEFORE the persist
-    // below, so the persisted Complete record already
-    // carries it. Any io error leaves `sha256` as None and
-    // completion still stands — the hash is a courtesy for
-    // the page's copy button, never a completion gate.
-    // (Revamp 04: a verified expected digest is reused
-    // instead of hashing the file a second time.)
+    // SHA-256 of the finished file, streamed in 64 KiB chunks
+    // AFTER the rename and BEFORE the persist below, so the
+    // persisted Complete record already carries it. Any io
+    // error leaves `sha256` as None and completion still
+    // stands — the hash is a courtesy for the page's copy
+    // button, never a completion gate.
     let computed_sha256 = verified_sha256.or_else(|| sha256_of_file(&final_path));
     // F8: the final hash was the longest stage. If the gate
     // died during it, do NOT persist Complete: a cancel
@@ -4168,7 +3896,7 @@ fn finalize_complete(shared: &Arc<Shared>, id: u64, mut state: TaskState, part: 
     state.error = None;
     state.error_hint = None;
     state.auto_retries = 0;
-    // a completed task's session cookies are
+    // A completed task's session cookies are
     // never used again (refresh-link accepts only Failed /
     // Paused / Queued), so they stop being persisted here
     // instead of overstaying in the plaintext task file for
@@ -4203,8 +3931,8 @@ fn finalize_complete(shared: &Arc<Shared>, id: u64, mut state: TaskState, part: 
     schedule(shared);
 }
 
-/// Stream a finished file through SHA-256 in 64 KiB chunks
-/// (0.33). `None` on any io error — the caller logs it and
+/// Stream a finished file through SHA-256 in 64 KiB chunks.
+/// `None` on any io error — the caller logs it and
 /// completion stands without a hash.
 fn sha256_of_file(path: &Path) -> Option<String> {
     use std::io::Read;
@@ -4250,7 +3978,7 @@ fn worker_loop(
         if should_stop(&shared, &report) {
             return;
         }
-        // a stale run claims no new
+        // A stale run claims no new
         // work. (Without this, a worker whose fetch just went
         // stale in the instant a resume started a newer run —
         // control back at Run — would re-claim from its OLD
@@ -4278,7 +4006,7 @@ fn worker_loop(
             return;
         };
         // Segments are addressed by their start offset, never
-        // by vector position (P1-10): a steal or replan can
+        // by vector position: a steal or replan can
         // rebuild the vector, but a start names one range
         // forever.
         let key = match claim {
@@ -4381,12 +4109,12 @@ fn fetch_segment(
             }
         };
         // Sink write bound. Ranged: the segment's LIVE end
-        // (P1-10) — if a thief stole the tail mid-flight, the
+        // — if a thief stole the tail mid-flight, the
         // bytes past the new end are the thief's, and writing
         // them would splice two bodies into one range. A body
         // running past an UNshrunk end is a protocol violation
         // (RANGE_OVERFLOW). Single-stream: the known total, or
-        // the disk guard for an unknown one (P1-2).
+        // the disk guard for an unknown one.
         let cap: u64 = if range.is_some() {
             cur.end.saturating_sub(start)
         } else {
@@ -4400,43 +4128,33 @@ fn fetch_segment(
         let disk_dir = ctx
             .part_path
             .parent()
-            .map(|p| p.to_path_buf())
-            .unwrap_or_default();
+            .map_or_default(std::path::Path::to_path_buf);
         let planner_sink = planner.clone();
-        // Straggler watchdog state (revamp 04, R7): the
+        // Straggler watchdog state: the
         // open window's start (ms) and this segment's
         // planner count when it opened. Judged once per
         // STRAGGLER_WINDOW_MS of THIS attempt, in the sink.
         let mut straggler_window: Option<(u64, u64)> = None;
         let mut sink = |bytes: &[u8]| -> Result<(), String> {
-            // the write gate is the
-            // sink's FIRST statement — a stale run (or a
-            // stopped control) writes not one more byte, even
-            // a chunk already in hand.
+            // The write gate is the sink's FIRST statement —
+            // a stale run (or a stopped control) writes not
+            // one more byte, even a chunk already in hand.
             if ctx.live_gen.load(Ordering::SeqCst) != ctx.gen_token
                 || control_of(shared, id) != Control::Run
             {
                 return Err(STALE_RUN.to_string());
             }
-            // 0.33 speed throttle: draw this chunk's FULL
-            // length from the one shared bucket BEFORE any
-            // byte is written (rate counts pre-write bytes —
-            // that is the design). Rate 0 = off. While
-            // waiting, the same stale/stop gate as above is
-            // re-checked each slice; tripping it retires the
-            // worker with THROTTLE_STOP, which fetch_segment
-            // treats exactly like STALE_RUN. No lock is held
-            // across the sleep.
-            //
-            // Revamp 04, R1: the draw is the bucket's
-            // debt-allowing DRAIN, not the old all-or-nothing
-            // take — a chunk bigger than the whole bucket
-            // (any limit under ~64 kbps, where capacity is
-            // under one 64 KiB chunk) could never be granted
-            // and the sink slept here forever. The drain
-            // proceeds at once from a non-negative balance
-            // and the overdraft is repaid (debt_wait_ms)
-            // before the next chunk draws.
+            // Draw this chunk's FULL length from the one
+            // shared bucket BEFORE any byte is written (rate
+            // counts pre-write bytes — that is the design).
+            // Rate 0 = off. While waiting, the same stale/stop
+            // gate as above is re-checked each slice; tripping
+            // it retires the worker with THROTTLE_STOP, which
+            // fetch_segment treats exactly like STALE_RUN. No
+            // lock is held across the sleep. The drain
+            // proceeds at once from a non-negative balance and
+            // the overdraft is repaid (debt_wait_ms) before
+            // the next chunk draws.
             {
                 let len = bytes.len() as u64;
                 loop {
@@ -4459,10 +4177,7 @@ fn fetch_segment(
                 }
             }
             if range.is_some() {
-                let live_end = lock(&planner_sink)
-                    .segment(key)
-                    .map(|s| s.end)
-                    .unwrap_or(cur.end);
+                let live_end = lock(&planner_sink).segment(key).map_or(cur.end, |s| s.end);
                 let allowed = live_end.saturating_sub(start).saturating_sub(written);
                 if (bytes.len() as u64) > allowed {
                     if live_end < cur.end {
@@ -4487,7 +4202,7 @@ fn fetch_segment(
                     return Err(RANGE_OVERFLOW.to_string());
                 }
             } else if written.saturating_add(bytes.len() as u64) > cap {
-                // label the two overflow
+                // Label the two overflow
                 // shapes honestly.
                 if ctx.single && ctx.total.is_some() {
                     return Err("server sent more bytes than its stated size".to_string());
@@ -4501,7 +4216,7 @@ fn fetch_segment(
             written = written.saturating_add(bytes.len() as u64);
             // Only now — bytes on disk — may progress advance.
             lock(&planner_sink).progress_at(key, resume_from.saturating_add(written), now_ms());
-            // Straggler watchdog (revamp 04, R7): once per
+            // Straggler watchdog: once per
             // window, judge this segment's rate against its
             // fair share of the task's rate. A crawler is
             // aborted as an ordinary transport failure — the
@@ -4526,11 +4241,7 @@ fn fetch_segment(
                                 .count() as u64;
                             let task_rate = {
                                 let inner = lock(&shared.inner);
-                                inner
-                                    .tasks
-                                    .get(&id)
-                                    .map(|rt| rt.speed.rate(now))
-                                    .unwrap_or(0.0)
+                                inner.tasks.get(&id).map_or(0.0, |rt| rt.speed.rate(now))
                             };
                             if straggler_abort(
                                 elapsed,
@@ -4545,7 +4256,7 @@ fn fetch_segment(
                     }
                 }
             }
-            // Unknown-total disk guard (P1-2): the stream is
+            // Unknown-total disk guard: the stream is
             // unbounded by design, so the volume is the bound.
             if ctx.total.is_none() {
                 disk_since_check = disk_since_check.saturating_add(bytes.len() as u64);
@@ -4577,21 +4288,12 @@ fn fetch_segment(
                 return;
             }
             Err(FetchError::Failed(e)) if e == STALE_RUN || e == THROTTLE_STOP => {
-                // This run was retired at the manager (pause /
-                // cancel / a newer run) — STALE_RUN at the
-                // sink gate, THROTTLE_STOP (0.33) when the
-                // retirement landed while this worker waited
-                // on the speed bucket: the manager's snapshot
-                // is the final word, so release the segment and
-                // retire quietly — no error, no report.
                 lock(planner).release(key);
                 return;
             }
             Err(FetchError::Failed(e)) if e == SEGMENT_SHRUNK => {
                 // Our range was stolen; the remainder is the
-                // thief's assignment. No release (the segment
-                // stays assigned — to the thief's split), no
-                // error: just claim the next segment.
+                // thief's assignment.
                 return;
             }
             Err(FetchError::Failed(e)) if e == RANGE_OVERFLOW => {
@@ -4611,21 +4313,13 @@ fn fetch_segment(
                 // Transport error: the bytes written are real
                 // (a validated 206/200 body prefix); resume
                 // from the planner's honest count.
-                resume_from = lock(planner)
-                    .segment(key)
-                    .map(|s| s.done)
-                    .unwrap_or(resume_from);
+                resume_from = lock(planner).segment(key).map_or(resume_from, |s| s.done);
                 if attempt >= MAX_ATTEMPTS {
                     break;
                 }
             }
             Ok(out) => {
                 let status = out.status;
-                // Revamp 04, R5: a 429/503's Retry-After is
-                // recorded on the phase report (longest wins)
-                // — if this failure reaches the task level,
-                // the retry ladder floors its delay at the
-                // server's explicit instruction.
                 if status == 429 || status == 503 {
                     if let Some(ms) = out
                         .header("Retry-After")
@@ -4635,7 +4329,7 @@ fn fetch_segment(
                         r.retry_after_ms = Some(r.retry_after_ms.map_or(ms, |old| old.max(ms)));
                     }
                 }
-                // Validator cross-check (P1-4): if the task
+                // Validator cross-check: if the task
                 // carries a validator and this segment's
                 // response states a DIFFERENT one in the same
                 // header, the file changed mid-download — the
@@ -4671,11 +4365,7 @@ fn fetch_segment(
                     return;
                 }
                 if status == 416 {
-                    if lock(planner)
-                        .segment(key)
-                        .map(|s| s.is_finished())
-                        .unwrap_or(false)
-                    {
+                    if lock(planner).segment(key).is_some_and(|s| s.is_finished()) {
                         return; // already finished: ignore (brief)
                     }
                     set_failed(report, "HTTP 416".to_string());
@@ -4691,8 +4381,7 @@ fn fetch_segment(
                         && out
                             .header("Content-Range")
                             .and_then(pico_core::core::download::parse_content_range)
-                            .map(|(cs, _, _)| cs == start)
-                            .unwrap_or(false);
+                            .is_some_and(|(cs, _, _)| cs == start);
                     if !range_ok {
                         last_error = if status == 206 {
                             "range mismatch (HTTP 206)".to_string()
@@ -4705,20 +4394,13 @@ fn fetch_segment(
                         }
                         continue;
                     }
-                    if lock(planner)
-                        .segment(key)
-                        .map(|s| s.is_finished())
-                        .unwrap_or(false)
-                    {
+                    if lock(planner).segment(key).is_some_and(|s| s.is_finished()) {
                         return;
                     }
                     // Short 206 body (clean EOF early): the
                     // bytes are real; continue from the count.
                     last_error = "short response (HTTP 206)".to_string();
-                    resume_from = lock(planner)
-                        .segment(key)
-                        .map(|s| s.done)
-                        .unwrap_or(resume_from);
+                    resume_from = lock(planner).segment(key).map_or(resume_from, |s| s.done);
                     if attempt >= MAX_ATTEMPTS {
                         break;
                     }
@@ -4753,12 +4435,6 @@ fn fetch_segment(
                             // the transport-error arm's rule.
                             break;
                         }
-                        // Zero bytes delivered: the same
-                        // recoverable shape as a transport
-                        // error before any byte, so retry
-                        // in place instead of failing the
-                        // task outright (REMASTER audit 01
-                        // F3).
                         resume_from = base_done;
                         if attempt >= MAX_ATTEMPTS {
                             break;
@@ -4801,12 +4477,10 @@ fn sleep_sliced(shared: &Arc<Shared>, id: u64, report: &Arc<Mutex<WorkerReport>>
     control_of(shared, id) == Control::Run && !lock(report).is_terminal()
 }
 
-// ---------------------------------------------------------------------------
-// Manager tests (0.35, WS3). This module is bin-crate only:
-// tests/download_tests.rs links pico_core alone and cannot
-// construct a DownloadManager, so the manager-level pins
-// live here. No new deps — temp dirs are std::env::temp_dir
-// plus a unique subdir per test, cleaned up after.
+// This module is bin-crate only: tests/download_tests.rs links pico_core
+// alone and cannot construct a DownloadManager, so the manager-level pins
+// live here. No new deps — temp dirs are std::env::temp_dir plus a unique
+// subdir per test, cleaned up after.
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
@@ -4882,20 +4556,14 @@ mod tests {
         }
     }
 
-    /// T4 (0.35, WS3 — the regression pin): a wind-down
-    /// reached with control == Run must write NO status.
-    /// Through 0.34 `wind_down_stopped` dispatched
-    /// `match control { Cancel => remove, _ => Paused }`,
-    /// so a Run control fell into the Paused arm — this
-    /// test FAILS against that catch-all. It is currently
-    /// unreachable as a cause (every Pause/Cancel writer
-    /// invalidates the generation gate in the same lock
-    /// hold, and wind_down returns early when the run is
-    /// not current), so the test hands wind_down a CURRENT
-    /// gate token directly, the shape the catch-all would
-    /// have mishandled the moment any future writer forgot
-    /// to invalidate. The runtime is inserted by hand (no
-    /// supervisor thread exists for it), so nothing races
+    /// It is currently unreachable as a cause (every
+    /// Pause/Cancel writer invalidates the generation gate in
+    /// the same lock hold, and wind_down returns early when the
+    /// run is not current), so the test hands wind_down a
+    /// CURRENT gate token directly, the shape the catch-all
+    /// would have mishandled the moment any future writer
+    /// forgot to invalidate. The runtime is inserted by hand
+    /// (no supervisor thread exists for it), so nothing races
     /// the assertions.
     #[test]
     fn t4_wind_down_with_control_run_writes_no_status() {
@@ -4950,17 +4618,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// F-A1 (0.41.0 WS-D): with a legacy downloads folder
-    /// set, a Complete task's path resolves to the legacy
-    /// folder when the file is only there, the current
-    /// folder wins when the file is in both, no legacy
-    /// set keeps the old current-only answer, and a
-    /// restart removes the LEGACY `.part` (the resume
-    /// family's deletion path resolves the same way).
-    /// (Bin-crate test: Windows-target compile-checked in
-    /// the battery's iteration 10, like T2–T4 — the host
-    /// harness builds `--no-default-features`, which
-    /// excludes this bin.)
+    /// (Bin-crate test: runs only on a Windows target with the
+    /// `gui` feature.)
     #[test]
     fn fa1_completed_path_and_restart_use_the_legacy_fallback() {
         let (root, downloads_dir, state_dir) = test_dirs("fa1");
@@ -4974,7 +4633,6 @@ mod tests {
         std::fs::write(legacy_dir.join("half.bin.part"), b"half").expect("legacy part");
 
         let mgr = test_manager(downloads_dir.clone(), state_dir, 3);
-        // No legacy set: the pre-F-A1 answer, current only.
         assert_eq!(
             mgr.completed_path(7),
             Some(downloads_dir.join("done.bin")),
@@ -4995,7 +4653,6 @@ mod tests {
             "file in both: current wins"
         );
         std::fs::remove_file(downloads_dir.join("done.bin")).expect("remove current file");
-        // Restart deletes the resolved (legacy) `.part`.
         mgr.restart(8);
         assert!(
             !legacy_dir.join("half.bin.part").exists(),
@@ -5055,9 +4712,9 @@ mod tests {
         (port, held)
     }
 
-    /// Lane A (F1): a second manager over the same dirs
-    /// sees the first manager's task as FOREIGN — visible,
-    /// but resume/cancel/set_connections/persist from the
+    /// A second manager over the same dirs sees
+    /// the first manager's task as FOREIGN — visible, but
+    /// resume/cancel/set_connections/persist from the
     /// second process are all no-ops.
     #[test]
     fn lane_a_second_manager_sees_foreign_and_cannot_mutate() {
@@ -5125,7 +4782,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// Lane A (F1): two managers mint different ids and
+    /// Two managers mint different ids and
     /// reserve different target names for the same
     /// suggested file name.
     #[test]
@@ -5153,8 +4810,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// Lane A (F1): a claim whose heartbeat is long past
-    /// the stale horizon belongs to a dead owner and can be
+    /// A claim whose heartbeat is long past the
+    /// stale horizon belongs to a dead owner and can be
     /// claimed by a new manager.
     #[test]
     fn lane_a_stale_claim_can_be_claimed() {
@@ -5186,10 +4843,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// Lane A (F17): a pending auto-retry deadline persisted
-    /// on the record survives a restart — the row keeps its
-    /// retry text, and a past deadline re-arms promptly
-    /// (the task leaves Failed without a manual resume),
+    /// A pending auto-retry deadline persisted on
+    /// the record survives a restart — the row keeps its
+    /// retry text, and a past deadline re-arms promptly (the
+    /// task leaves Failed without a manual resume),
     /// preserving the spent retry budget.
     #[test]
     fn lane_a_retry_deadline_survives_restart() {
@@ -5241,7 +4898,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// Lane A (F12): a Paused-at-100% task whose final file
+    /// A Paused-at-100% task whose final file
     /// already exists at full length is recognized as
     /// Complete on load; with an expected SHA-256 that does
     /// NOT match the final file, it is not promoted.
@@ -5279,8 +4936,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// Lane A (F12): the same recognition on resume — a
-    /// final file that lands after load promotes the task
+    /// The same recognition on resume — a final
+    /// file that lands after load promotes the task
     /// instead of re-downloading it under a deduped name.
     #[test]
     fn lane_a_final_present_reconciles_on_resume() {
@@ -5308,10 +4965,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// Lane A (F8): the normal finalize path still
-    /// completes (and releases the name reservation while
-    /// keeping the task claim), and a finalize attempted
-    /// with a retired generation persists nothing.
+    /// The normal finalize path still completes
+    /// (and releases the name reservation while keeping
+    /// the task claim), and a finalize attempted with a
+    /// retired generation persists nothing.
     #[test]
     fn lane_a_finalize_gate_and_normal_path() {
         let (root, downloads_dir, state_dir) = test_dirs("finalize");
@@ -5425,13 +5082,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// T2 (0.35, WS3): with a free slot, `add` births the
-    /// task Queued and `schedule` starts it synchronously —
-    /// the view is Downloading the moment `add` returns.
     /// The URL is the stalling loopback endpoint (see
     /// `stall_server`): its body never arrives, so the
-    /// supervisor cannot move the task on
-    /// before the assertion reads it.
+    /// supervisor cannot move the task on before the assertion
+    /// reads it.
     #[test]
     fn t2_add_with_a_free_slot_is_downloading_immediately() {
         let (root, downloads_dir, state_dir) = test_dirs("t2");
@@ -5455,13 +5109,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// T3 (0.35, WS3 — the starvation pin): restored Paused
-    /// tasks hold no scheduler slots (only Downloading
-    /// tasks count), so five of them must never starve or
-    /// park fresh work: with max_concurrent = 3 the first
-    /// three fresh tasks start at once and the fourth
-    /// queues — and no fresh task is EVER Paused. The
-    /// fresh URLs are the stalling loopback endpoint (see
+    /// The fresh URLs are the stalling loopback endpoint (see
     /// T2), so a started task stays Downloading for the
     /// assertions instead of racing ahead to Failed.
     #[test]
@@ -5524,10 +5172,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// Round 3: losing ownership mid-run must STOP the
-    /// run, not just label it — after the flip, the run's
-    /// generation is retired (its finalize writes
-    /// nothing), and the task reads foreign.
     #[test]
     fn round3_ownership_loss_stops_the_run() {
         let (root, downloads_dir, state_dir) = test_dirs("ownloss");
@@ -5598,10 +5242,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// Round 3: a graceful shutdown release — after
-    /// `pause_all_and_persist`, this process's claim files
-    /// for its owned tasks are gone, so a fast relaunch
-    /// does not load them as foreign.
     #[test]
     fn round3_pause_all_releases_owned_claims() {
         let (root, downloads_dir, state_dir) = test_dirs("shutdownrelease");
@@ -5628,9 +5268,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// Round 3: a task that loaded foreign is re-claimed
-    /// by the heartbeat once the dead owner's claims are
-    /// stale and the owner is gone.
     #[test]
     fn round3_foreign_task_reclaimed_after_owner_dies() {
         let (root, downloads_dir, state_dir) = test_dirs("reclaim");
@@ -5670,10 +5307,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// Round 3: when an outside file took the reserved
-    /// name during the download, finalize claims the
-    /// re-deduped target before renaming and never
-    /// overwrites the outside file.
     #[test]
     fn round3_finalize_rededuped_name_is_claimed_not_overwritten() {
         let (root, downloads_dir, state_dir) = test_dirs("finrededupe");
@@ -5739,9 +5372,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// Round 3: a refresh outcome that lands after the
-    /// task went foreign is dropped — no error is painted
-    /// and nothing is persisted for it.
     #[test]
     fn round3_refresh_outcome_dropped_for_foreign_task() {
         let (root, downloads_dir, state_dir) = test_dirs("refreshforeign");
@@ -5783,9 +5413,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// Round 3: the save lock guard honestly reports
-    /// whether it holds the lock — the claim reap refuses
-    /// to run under an unheld guard.
     #[test]
     fn round3_save_lock_reports_held() {
         let (root, _downloads_dir, state_dir) = test_dirs("lockheld");

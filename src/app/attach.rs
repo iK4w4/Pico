@@ -4,19 +4,15 @@
 
 use super::*;
 
-/// Register the outside-click panel dismissal on one content
-/// view (0.32.4, Fix A): when the view's controller gains
-/// focus, the user has clicked (or tabbed) INTO the page —
-/// every chrome panel closes. This is the one signal that
-/// can see that click: the panels live in the CHROME
-/// webview's DOM, a plain click into the page goes to the
-/// CONTENT webview (a separate HWND) and produces no
-/// navigation, so no chrome-DOM handler or navigation event
-/// ever observes it. The handler only forwards the fact as
-/// [`UserEvent::ContentFocus`]; the event arm is the funnel.
-/// Failures are logged, never fatal (the media probe's
-/// outcome style): an older runtime may lack the event, and
-/// the browser must not die for a panel law.
+/// This is the one signal that can see that click: the panels
+/// live in the CHROME webview's DOM, a plain click into the
+/// page goes to the CONTENT webview (a separate HWND) and
+/// produces no navigation, so no chrome-DOM handler or
+/// navigation event ever observes it. The handler only forwards
+/// the fact as [`UserEvent::ContentFocus`]; the event arm is
+/// the funnel. Failures are logged, never fatal (the media
+/// probe's outcome style): an older runtime may lack the event,
+/// and the browser must not die for a panel law.
 #[cfg(windows)]
 pub(super) fn attach_panel_focus_close(view: &WebView, tab: u64, proxy: EventLoopProxy<UserEvent>) {
     use webview2_com::FocusChangedEventHandler;
@@ -54,47 +50,14 @@ pub(super) fn attach_panel_focus_close(
 ) {
 }
 
-/// Register the page accelerators on one content view
-/// (0.35, WS5; chords 0.41.0): the controller's
-/// AcceleratorKeyPressed event is the one signal that sees
-/// a key chord while the PAGE holds focus — through 0.34
-/// Ctrl+J lived only in the chrome document's own key
-/// handler, so the chord did nothing from content focus.
-/// The handler matches the chords below (a KEY_DOWN
-/// with virtual key 0x4A — VK_J —, 0x48 — VK_H —, 0x44
-/// — VK_D —, 0x54 — VK_T —, 0x57 — VK_W — or 0x4C —
-/// VK_L — while Ctrl is held and Shift/Alt are not; or
-/// 0x21 — VK_PRIOR, PageUp — or 0x22 — VK_NEXT, PageDown —
-/// or 0x54 — VK_T — while Ctrl AND Shift are held and Alt
-/// is not; or 0x09 — VK_TAB — while Ctrl is held and Alt
-/// is not, its direction read from the Shift state),
-/// marks each handled so the page never sees it, and
-/// forwards the matching event ([`UserEvent::DownloadsPageShortcut`],
-/// [`UserEvent::HistoryPageShortcut`],
-/// [`UserEvent::BookmarkShortcut`],
-/// [`UserEvent::MoveTabShortcut`],
-/// [`UserEvent::ReopenClosedTab`] — the last is revamp 02
-/// R1's Ctrl+Shift+T, the standard reopen-closed-tab
-/// chord, whose chrome twin rides the tab-command path —
-/// plus [`UserEvent::NewTabShortcut`],
-/// [`UserEvent::CloseTabShortcut`],
-/// [`UserEvent::CycleTabShortcut`] and
-/// [`UserEvent::FocusAddressShortcut`], the content-focus
-/// twins of the chrome document's Ctrl+T, Ctrl+W,
-/// Ctrl+Tab / Ctrl+Shift+Tab and Ctrl+L bindings, each
-/// producing the identical effect its chrome twin does);
-/// key-up and system-key
-/// kinds are ignored, and every other key passes through
-/// untouched. The PageUp/PageDown pair is free: no
-/// existing binding in the tree names either key (the
-/// chrome's Ctrl+Shift+Tab cycle is a different chord,
-/// and plain/Ctrl PageUp stay the page's own scrolling).
-/// Registered ONLY on content views
-/// (build_content_view) — the chrome keeps its own
-/// handler, so no chord can double-fire. Failures are
-/// logged, never fatal (the focus-close attach's outcome
-/// style): an older runtime may lack the event, and the
-/// browser must not die for a shortcut.
+/// The PageUp/PageDown pair is free: no existing binding in the tree
+/// names either key (the chrome's Ctrl+Shift+Tab cycle is a different
+/// chord, and plain/Ctrl PageUp stay the page's own scrolling).
+/// Registered ONLY on content views (build_content_view) — the chrome
+/// keeps its own handler, so no chord can double-fire. Failures are
+/// logged, never fatal (the focus-close attach's outcome style): an
+/// older runtime may lack the event, and the browser must not die for
+/// a shortcut.
 #[cfg(windows)]
 pub(super) fn attach_downloads_shortcut(view: &WebView, proxy: EventLoopProxy<UserEvent>) {
     use webview2_com::AcceleratorKeyPressedEventHandler;
@@ -131,12 +94,11 @@ pub(super) fn attach_downloads_shortcut(view: &WebView, proxy: EventLoopProxy<Us
                         let mut vk: u32 = 0;
                         args.VirtualKey(&mut vk)
                             .map_err(|e| format!("VirtualKey(): {e}"))?;
-                        // Polish F3/G4 (UX): the Alt family
-                        // first — Alt+Left/Right are Back/
-                        // Forward and Alt+Home is Home, from
-                        // content focus exactly as from chrome
-                        // focus. Ctrl must NOT be down (a
-                        // Ctrl+Alt chord is the page's).
+                        // The Alt family first — Alt+Left/Right are
+                        // Back/ Forward and Alt+Home is Home, from
+                        // content focus exactly as from chrome focus.
+                        // Ctrl must NOT be down (a Ctrl+Alt chord is
+                        // the page's).
                         if GetKeyState(i32::from(VK_MENU)) < 0
                             && GetKeyState(i32::from(VK_CONTROL)) >= 0
                         {
@@ -156,23 +118,20 @@ pub(super) fn attach_downloads_shortcut(view: &WebView, proxy: EventLoopProxy<Us
                         if GetKeyState(i32::from(VK_CONTROL)) >= 0 {
                             return Ok(());
                         }
-                        // the chord is exact
-                        // — with Shift or Alt also down it is
-                        // a different chord (a page or
-                        // DevTools shortcut) and stays the page's.
-                        // 0.41.0: the tab-move pair INVERTS the
+                        // The chord is exact — with Shift or Alt
+                        // also down it is a different chord (a
+                        // page or DevTools shortcut) and stays the
+                        // page's. The tab-move pair INVERTS the
                         // Shift half of that rule — its chord IS
                         // Ctrl+Shift+PageUp/PageDown — while Alt
-                        // still vetoes every chord. Revamp 02 R1:
-                        // Ctrl+Shift+T (reopen closed tab) joins
-                        // the Shift side of the rule. The tab
-                        // cycle chord reads Shift the same way
-                        // the chrome document does: Shift does
-                        // not veto it, it selects the direction
-                        // (Ctrl+Tab forward, Ctrl+Shift+Tab
-                        // back). VK_T splits on Shift the same
-                        // way: with Shift it is the reopen chord
-                        // above, without it the new-tab chord.
+                        // still vetoes every chord. The tab cycle
+                        // chord reads Shift the same way the
+                        // chrome document does: Shift does not
+                        // veto it, it selects the direction
+                        // (Ctrl+Tab forward, Ctrl+Shift+Tab back).
+                        // VK_T splits on Shift the same way: with
+                        // Shift it is the reopen chord above,
+                        // without it the new-tab chord.
                         let shift_down = GetKeyState(i32::from(VK_SHIFT)) < 0;
                         if GetKeyState(i32::from(VK_MENU)) < 0 {
                             return Ok(());
@@ -219,40 +178,21 @@ pub(super) fn attach_downloads_shortcut(view: &WebView, proxy: EventLoopProxy<Us
 #[cfg(not(windows))]
 pub(super) fn attach_downloads_shortcut(_view: &WebView, _proxy: EventLoopProxy<UserEvent>) {}
 
-/// Register the raw NavigationCompleted observer on one
-/// content view (0.41.1, Front B F1; verdict form
-/// 0.41.2; id pairing): wry's
-/// page-load Finished event discards the completion
-/// args, so this is the only place a navigation's
-/// verdict survives. The handler reads the verdict from
-/// THIS navigation's own args — IsSuccess plus
-/// HttpStatusCode via
-/// `ICoreWebView2NavigationCompletedEventArgs2` (0 when
-/// no response was received, and 0 when the Args2 cast
-/// is unavailable: successes still record on IsSuccess
-/// alone) — plus the navigation's own `NavigationId`
-/// from the base args (0 when that read fails), and
-/// forwards all of it as
-/// [`UserEvent::NavigationSettled`]; the event arm pairs
-/// the verdict with its pending history candidate BY
-/// THAT ID (`core::navstore::PendingVisit`), never by
-/// whatever URL a live Source read would name at
-/// dispatch time. (0.41.1 also read the core's LIVE
-/// Source here and keyed a per-tab failed-source mark by
-/// it; Source names whatever page is current at dispatch
-/// time, so an aborted navigation's verdict landed on
-/// the NEXT page's URL and refused its record — the
-/// 0.41.2 history witness. The 0.41.2 form still read
-/// its candidate URL from the Finished event, whose URL
-/// wry likewise derives from live Source, so the
-/// supersede interleave could pair a verdict with the
-/// next navigation's URL; id pairing is the 0.41.3 fix.
-/// See BUILD_NOTES.)
-/// Registration failure is logged, never fatal (the
-/// shortcut attach's outcome style): without it, no
-/// verdicts arrive and pending visits flush as records
-/// at the next navigation/tab close — the 0.41.0
-/// record-everything behavior, never silence.
+/// The handler reads the verdict from THIS navigation's own
+/// args — IsSuccess plus HttpStatusCode via
+/// `ICoreWebView2NavigationCompletedEventArgs2` (0 when no
+/// response was received, and 0 when the Args2 cast is
+/// unavailable: successes still record on IsSuccess alone) —
+/// plus the navigation's own `NavigationId` from the base args
+/// (0 when that read fails), and forwards all of it as
+/// [`UserEvent::NavigationSettled`]; the event arm pairs the
+/// verdict with its pending history candidate BY THAT ID
+/// (`core::navstore::PendingVisit`), never by whatever URL a
+/// live Source read would name at dispatch time. The form still
+/// read its candidate URL from the Finished event, whose URL
+/// wry likewise derives from live Source, so the supersede
+/// interleave could pair a verdict with the next navigation's
+/// URL; id pairing is the fix.
 #[cfg(windows)]
 pub(super) fn attach_nav_settled(view: &WebView, tab: u64, proxy: EventLoopProxy<UserEvent>) {
     use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2NavigationCompletedEventArgs2;
@@ -260,7 +200,7 @@ pub(super) fn attach_nav_settled(view: &WebView, tab: u64, proxy: EventLoopProxy
     use windows_core::Interface;
     use wry::WebViewExtWindows;
 
-    // an Args2 cast / HttpStatusCode
+    // An Args2 cast / HttpStatusCode
     // read failure silently defaulting the status to 0
     // would make every HTTP error page look like a
     // transport failure — log it ONCE per session (the
@@ -289,11 +229,11 @@ pub(super) fn attach_nav_settled(view: &WebView, tab: u64, proxy: EventLoopProxy
                     let mut success = windows_core::BOOL::default();
                     args.IsSuccess(&mut success)
                         .map_err(|e| format!("IsSuccess(): {e}"))?;
-                    // the verdict's
-                    // identity — the base args expose the
-                    // navigation's own id; 0 when the read
-                    // fails (a 0 verdict matches no
-                    // candidate and decides nothing).
+                    // The verdict's identity — the base
+                    // args expose the navigation's own id;
+                    // 0 when the read fails (a 0 verdict
+                    // matches no candidate and decides
+                    // nothing).
                     let mut nav_id: u64 = 0;
                     let _ = args.NavigationId(&mut nav_id);
                     let http_status = match args
@@ -360,7 +300,7 @@ pub(super) fn attach_nav_settled(view: &WebView, tab: u64, proxy: EventLoopProxy
 pub(super) fn attach_nav_settled(_view: &WebView, _tab: u64, _proxy: EventLoopProxy<UserEvent>) {}
 
 /// Register the raw ContentLoading observer on one
-/// content view : the candidate
+/// content view: the candidate
 /// half of the id-paired history recording whose verdict
 /// half is `attach_nav_settled`. ContentLoading fires
 /// when a navigation has committed and its document is
@@ -451,11 +391,11 @@ pub(super) fn attach_nav_candidate(view: &WebView, tab: u64, proxy: EventLoopPro
 #[cfg(not(windows))]
 pub(super) fn attach_nav_candidate(_view: &WebView, _tab: u64, _proxy: EventLoopProxy<UserEvent>) {}
 
-/// Register the raw ProcessFailed observer on one view
-/// (revamp 01 G1/R1): Microsoft's process-events contract
+/// Register the raw ProcessFailed observer on one view:
+/// Microsoft's process-events contract
 /// makes this the diagnostics AND recovery signal for a
 /// browser-process exit, a renderer exit, and renderer
-/// unresponsiveness — through the revamp Pico registered
+/// unresponsiveness — through the Pico registered
 /// none of it, so a dead browser process left dead tabs
 /// with no recovery path short of restarting Pico. The
 /// handler reads only compact facts from THIS event's own
@@ -493,12 +433,6 @@ pub(super) fn attach_process_failed(
             let Some(args) = args else {
                 return Ok(());
             };
-            // SAFETY: the args are valid for this
-            // synchronous callback; every getter is
-            // documented, and a failed read forwards
-            // nothing — the failure then surfaces only as
-            // a dead view, exactly the pre-revamp behavior,
-            // never as a crash inside the handler.
             unsafe {
                 let _ = (|| -> Result<(), String> {
                     let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND(0);
@@ -554,14 +488,14 @@ pub(super) fn attach_process_failed(
 }
 
 /// Register the BrowserProcessExited observer on the one
-/// shared WebView2 environment (revamp 01 G1/R1): the
+/// shared WebView2 environment: the
 /// environment-level twin of `attach_process_failed`'s
 /// browser-exit kind — on a browser-process crash both
 /// fire, in no guaranteed order. This registration only
 /// LOGS (through [`UserEvent::BrowserProcessExited`]):
 /// recovery is driven by the per-view ProcessFailed
 /// events, which name the view that must be recreated.
-/// Because the environment is shared (revamp 01 G2/R2),
+/// Because the environment is shared,
 /// one registration covers every view and the exit is
 /// logged exactly once. Registration failure is logged,
 /// never fatal.
@@ -624,29 +558,16 @@ pub(super) fn attach_browser_process_exited(
     }
 }
 
-/// Register the favicon pipeline on one content view
-/// (0.41.2): a `FaviconChanged` registration on the
-/// view's `ICoreWebView2_15`. When the page's icon
-/// changes, the handler reads the core's current Source,
-/// derives the icon host key in core (`core::icons` —
-/// a non-recordable/internal source ends the pipeline
-/// silently), and asks the SAME core for the icon bytes
-/// with `GetFavicon` in PNG form: the browser fetched
-/// the page's declared icon from the page's own origin,
-/// so no extra fetch and no third-party service exists
-/// anywhere in this path. The completed handler drains
-/// the returned `IStream` in bounded chunks (an icon
-/// over the core cap is dropped here, before it can
-/// ferry across) and forwards the bytes as
-/// [`UserEvent::FaviconReceived`]; the event loop owns
-/// the cache write and the payload re-pushes.
-/// the completion re-derives the host key
-/// from the webview's CURRENT Source and drops the icon
-/// when it no longer matches the key captured at
-/// FaviconChanged time (A-F5 — the fetch is async and
-/// the page may have navigated), and an `IStream::Read`
-/// error fails the fetch whole instead of forwarding
-/// partial bytes (A-F9).
+/// Register the favicon pipeline on one content view: a
+/// `FaviconChanged` registration on the view's
+/// `ICoreWebView2_15`. When the page's icon changes, the
+/// handler reads the core's current Source, derives the icon
+/// host key in core (`core::icons` — a non-recordable/internal
+/// source ends the pipeline silently), and asks the SAME core
+/// for the icon bytes with `GetFavicon` in PNG form: the
+/// browser fetched the page's declared icon from the page's own
+/// origin, so no extra fetch and no third-party service exists
+/// anywhere in this path.
 ///
 /// Degradation: the `ICoreWebView2_15` cast is the one
 /// hard requirement — an older WebView2 runtime does
@@ -709,12 +630,12 @@ pub(super) fn attach_favicon(view: &WebView, tab: u64, proxy: EventLoopProxy<Use
                         .cast::<ICoreWebView2_15>()
                         .map_err(|e| format!("cast sender to ICoreWebView2_15: {e}"))?;
                     let completed_proxy = proxy.clone();
-                    // the completion
-                    // runs asynchronously, after the page
-                    // may have navigated — it re-reads the
-                    // webview's CURRENT Source from this
-                    // clone of the sender and re-derives
-                    // the host key before storing anything.
+                    // The completion runs asynchronously,
+                    // after the page may have navigated —
+                    // it re-reads the webview's CURRENT
+                    // Source from this clone of the sender
+                    // and re-derives the host key before
+                    // storing anything.
                     let completed_sender = sender.clone();
                     let completed =
                         GetFaviconCompletedHandler::create(Box::new(move |error_code, stream| {
@@ -747,14 +668,9 @@ pub(super) fn attach_favicon(view: &WebView, tab: u64, proxy: EventLoopProxy<Use
                                                 Some(&mut read),
                                             );
                                             if hr.is_err() {
-                                                // (A-F9): a read
-                                                // error is a
-                                                // FAILED fetch —
-                                                // forward nothing,
-                                                // never the
-                                                // partial bytes,
-                                                // mirroring the
-                                                // oversize arm.
+                                                // A read error is a FAILED fetch — forward
+                                                // nothing, never the partial bytes, mirroring
+                                                // the oversize arm.
                                                 out.clear();
                                                 break;
                                             }
@@ -770,7 +686,7 @@ pub(super) fn attach_favicon(view: &WebView, tab: u64, proxy: EventLoopProxy<Use
                                         out
                                     };
                                     if !bytes.is_empty() {
-                                        // the bytes were
+                                        // The bytes were
                                         // fetched for the host
                                         // key captured at
                                         // FaviconChanged time;
@@ -843,8 +759,8 @@ pub(super) fn attach_favicon(view: &WebView, tab: u64, proxy: EventLoopProxy<Use
 #[cfg(not(windows))]
 pub(super) fn attach_favicon(_view: &WebView, _tab: u64, _proxy: EventLoopProxy<UserEvent>) {}
 
-/// Register Pico's own context menu on one content view
-/// (0.34.1): WebView2's `ContextMenuRequested` is intercepted
+/// Register Pico's own context menu on one content view:
+/// WebView2's `ContextMenuRequested` is intercepted
 /// and the stock menu is ALWAYS suppressed (`SetHandled`
 /// first, unconditionally — even a failed fact read must
 /// never fall back to the unthemed stock menu with its
@@ -983,14 +899,14 @@ pub(super) fn attach_context_menu(_view: &WebView, _tab: u64, _proxy: EventLoopP
 /// `WebResourceResponseReceived` handler carrying two pure
 /// observation duties.
 ///
-/// 1. The media probe : for media-stream requests
+/// 1. The media probe: for media-stream requests
 ///    only (`core::media::probe_target`: googlevideo.com
 ///    hosts, or a `/videoplayback` path anywhere), log the
 ///    host + HTTP status + classification. Never the URL
 ///    (signed media URLs carry access tokens in the query),
 ///    and at most `MEDIA_PROBE_LOG_LIMIT_PER_TAB` lines per
 ///    tab per session.
-/// 2. The savings ledger (0.30): for PUBLIC responses only,
+/// 2. The savings ledger: for PUBLIC responses only,
 ///    feed `core::stats` one sample — the `Content-Length`
 ///    header value (raw; the core parser decides what is
 ///    usable) and the `Content-Type`, keyed by the request
@@ -1045,7 +961,7 @@ pub(super) fn attach_media_probe(
                 unsafe {
                     let request = args.Request()?;
                     // The request object's identity token for
-                    // the ledger's duration correlation (0.30):
+                    // the ledger's duration correlation:
                     // the raw interface pointer, whose pointee
                     // the event args keep alive for this call.
                     let req_token = windows_core::Interface::as_raw(&request) as usize as u64;
@@ -1056,10 +972,7 @@ pub(super) fn attach_media_probe(
                         let response = args.Response()?;
                         let mut code: i32 = 0;
                         response.StatusCode(&mut code)?;
-                        let allowed = budget
-                            .lock()
-                            .map(|mut b| b.should_log(tab))
-                            .unwrap_or(false);
+                        let allowed = budget.lock().is_ok_and(|mut b| b.should_log(tab));
                         if allowed {
                             crate::log::info(&format!(
                                 "media probe: tab={tab} host={} status={code} class={}",
@@ -1068,7 +981,7 @@ pub(super) fn attach_media_probe(
                             ));
                         }
                     }
-                    // The ledger sample (0.30). Public responses
+                    // The ledger sample. Public responses
                     // only — the same origin law the pipeline
                     // enforces for blocks (core::stats).
                     if pico_core::core::stats::is_samplable(
@@ -1124,25 +1037,10 @@ pub(super) fn attach_media_probe(
 ) {
 }
 
-/// Register the Shield's network layer on one content WebView
-/// : a `WebResourceRequested` handler for all resource
-/// contexts on all URLs. The handler is a thin fail-open shell
-/// around the ONE decision in `core::filterpipe::decide` (pure
-/// core;
-/// `ShieldRuntime::should_block` and a Lite consult by hand;
-/// that seam was deleted in v28):
-/// every fallible step is checked, and ANY failure — COM,
-/// parsing, a missing engine — leaves the request completely
-/// untouched (safety law 3). Blocked requests get the
-/// type-appropriate neutered response, synchronously; no
-/// deferral is taken.
-///
-/// v22 : the block is recorded — counters, the
-/// ShieldBlocked shell event, the sampled log line — only AFTER
-/// the neutered response has actually been set on the request.
-/// v21 recorded first, so a COM failure while building or
-/// setting the response left the counters claiming a block that
-/// fail-open had not delivered.
+/// Register the Shield's network layer on one content WebView:
+/// a `WebResourceRequested` handler for all resource contexts
+/// on all URLs. Blocked requests get the type-appropriate
+/// neutered response, synchronously; no deferral is taken.
 #[cfg(windows)]
 pub(super) fn attach_shield(
     view: &WebView,
@@ -1172,7 +1070,7 @@ pub(super) fn attach_shield(
             )
             .map_err(|e| format!("AddWebResourceRequestedFilter: {e}"))?;
         }
-        // the navigation-state handlers ride
+        // The navigation-state handlers ride
         // the same registration as the resource handler (this
         // function is the per-view wiring point for everything
         // WebView2 tells us about a content view).
@@ -1192,16 +1090,16 @@ pub(super) fn attach_shield(
                 let _ = (|| -> Result<(), String> {
                     let request = args.Request().map_err(|e| e.to_string())?;
                     // The request object's identity token for
-                    // the savings ledger's duration correlation
-                    // (0.30): the raw interface pointer. The
+                    // the savings ledger's duration correlation:
+                    // the raw interface pointer. The
                     // response observer receives the same object
                     // for this request and completes the entry.
                     let req_token = windows_core::Interface::as_raw(&request) as usize as u64;
                     let mut uri_ptr = windows_core::PWSTR::null();
                     request.Uri(&mut uri_ptr).map_err(|e| e.to_string())?;
                     let uri = webview2_com::take_pwstr(uri_ptr);
-                    // The HTTP method, for `$method=` rules
-                    //. A failed read is not fatal:
+                    // The HTTP method, for `$method=` rules.
+                    // A failed read is not fatal:
                     // None means "unknown", and method-scoped
                     // rules fail open on unknown.
                     let method = {
@@ -1214,12 +1112,6 @@ pub(super) fn attach_shield(
                     let mut ctx =
                         webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_WEB_RESOURCE_CONTEXT(0);
                     args.ResourceContext(&mut ctx).map_err(|e| e.to_string())?;
-                    // the page state is read
-                    // ONCE, here, and shared by the main-frame
-                    // determination and the pipeline facts —
-                    // through v27 the comment below claimed one
-                    // read while the code read it twice, and the
-                    // two facts could straddle a commit.
                     let (committed, pending) = runtime.page_state(tab);
                     // Main-frame determination: a DOCUMENT-context
                     // request whose URL is the tab's recorded
@@ -1251,10 +1143,6 @@ pub(super) fn attach_shield(
                         committed
                     };
                     let rtype = pico_core::core::shield::effective_rtype(ctx.0, main_frame);
-                    // Lite v2's two facts — the
-                    // page's watch shape (from its live URL) and
-                    // the tab's chosen-video designation (set by
-                    // the validated lite_chosen report).
                     let page_watch_shaped = pico_core::core::lite::is_watch_shaped_url(&page_url);
                     let tab_chosen = lite.is_chosen(tab);
                     let facts = pico_core::core::filterpipe::RequestFacts {
@@ -1276,7 +1164,7 @@ pub(super) fn attach_shield(
                         engine.as_deref(),
                     ) {
                         pico_core::core::filterpipe::Verdict::Allow => {
-                            // 0.30: an allowed PUBLIC request
+                            // An allowed PUBLIC request
                             // (public page, public target — the
                             // ledger's sampling law) starts a
                             // timing entry the response observer
@@ -1290,12 +1178,11 @@ pub(super) fn attach_shield(
                             ) && pico_core::core::stats::is_samplable(
                                 pico_core::core::filterpipe::classify_origin(&facts.page_url),
                             ) {
-                                // HEAD
-                                // responses carry no body —
-                                // the book must not learn
-                                // durations/bytes from them.
-                                // The book's method-aware entry
-                                // point takes the method itself
+                                // HEAD responses carry no body — the
+                                // book must not learn
+                                // durations/bytes from them. The
+                                // book's method-aware entry point
+                                // takes the method itself
                                 // (stats::note_request_with_method).
                                 stats.note_request_with_method(
                                     req_token,
@@ -1309,16 +1196,13 @@ pub(super) fn attach_shield(
                         pico_core::core::filterpipe::Verdict::ShieldBlock(r) => Hit::Shield(r),
                         pico_core::core::filterpipe::Verdict::LiteBlock(r) => Hit::Lite(r),
                         pico_core::core::filterpipe::Verdict::Rewrite(new_url) => {
-                            // Revamp 05 (G3): the Shield's
-                            // $removeparam pass rewrote the
-                            // request URL. Apply it through the
-                            // request object's SetUri (exposed
-                            // by the vendored webview2-com
-                            // bindings) and let the request
-                            // proceed otherwise untouched. Any
-                            // failure leaves the original URL
-                            // standing — fail-open, like every
-                            // step in this handler.
+                            // Apply it through the request object's
+                            // SetUri (exposed by the vendored
+                            // webview2-com bindings) and let the
+                            // request proceed otherwise untouched. Any
+                            // failure leaves the original URL standing
+                            // — fail-open, like every step in this
+                            // handler.
                             let wide: Vec<u16> =
                                 new_url.encode_utf16().chain(std::iter::once(0)).collect();
                             if let Err(e) = request.SetUri(windows_core::PCWSTR(wide.as_ptr())) {
@@ -1333,7 +1217,7 @@ pub(super) fn attach_shield(
                         Hit::Shield(r) => r,
                         Hit::Lite(r) => r,
                     };
-                    // build and set the neutered
+                    // Build and set the neutered
                     // response FIRST; only a delivered neuter may
                     // move the counters, the event, and the log.
                     let response = match make_neutered_response(&env, rtype) {
@@ -1354,7 +1238,7 @@ pub(super) fn attach_shield(
                     match hit {
                         Hit::Shield(_) => {
                             let (_, _, log_it) = runtime.record_block(tab);
-                            // 0.30: the savings book records
+                            // The savings book records
                             // the same delivered block, credited
                             // from the ledger (core::stats).
                             stats.record_block(
@@ -1395,10 +1279,9 @@ pub(super) fn attach_shield(
             }
             Ok(())
         }));
-        // SourceChanged — the platform's live
-        // URL signal, never wired before v26. The handler reads
-        // the sender's current Source and forwards it; the
-        // event loop feeds it to the tab's URL reducer.
+        // The handler reads the sender's current Source and
+        // forwards it; the event loop feeds it to the tab's URL
+        // reducer.
         let source_handler =
             webview2_com::SourceChangedEventHandler::create(Box::new(move |sender, _args| {
                 let Some(sender) = sender else {

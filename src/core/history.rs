@@ -77,7 +77,7 @@ impl TabHistory {
     }
 
     pub fn can_go_back(&self) -> bool {
-        self.index.map(|i| i > 0).unwrap_or(false)
+        self.index.is_some_and(|i| i > 0)
     }
 
     pub fn can_go_forward(&self) -> bool {
@@ -113,11 +113,10 @@ impl TabHistory {
         .map(String::as_str)
     }
 
-    /// Declare "the user asked to go back"; returns the expected
-    /// target. The index does not move until a pop/commit
-    /// confirms the landing. `now_ms` is the caller's monotonic
-    /// clock, stamped so [`Self::pending_expired`] can later
-    /// tell a live intent from a dead one.
+    /// The index does not move until a pop/commit confirms the
+    /// landing. `now_ms` is the caller's monotonic clock,
+    /// stamped so [`Self::pending_expired`] can later tell a
+    /// live intent from a dead one.
     pub fn go_back(&mut self, now_ms: u64) -> Option<&str> {
         if !self.can_go_back() {
             return None;
@@ -127,8 +126,6 @@ impl TabHistory {
         self.pending_target()
     }
 
-    /// Declare "the user asked to go forward". See
-    /// [`Self::go_back`].
     pub fn go_forward(&mut self, now_ms: u64) -> Option<&str> {
         if !self.can_go_forward() {
             return None;
@@ -149,18 +146,12 @@ impl TabHistory {
         self.pending_at = None;
     }
 
-    /// Whether the pending intent has outlived
-    /// [`INTENT_TTL_MS`] with no landing (the
-    /// A6-MED residue): through 0.30 an intent whose signal
-    /// never arrived wedged Back/Forward for the tab — the
-    /// shell's no-stacking guard refused every later traversal
-    /// — until an unrelated navigation happened to clear it.
     /// The shell now consults this at the re-click: an expired
-    /// intent is cancelled and the click issues its own. A
-    /// late landing after expiry is harmless: with no intent
-    /// in flight it reconciles by URL via the landing search,
-    /// exactly like an uninitiated traversal. An intent with
-    /// no stamp (impossible through `go_back`/`go_forward`;
+    /// intent is cancelled and the click issues its own. A late
+    /// landing after expiry is harmless: with no intent in
+    /// flight it reconciles by URL via the landing search,
+    /// exactly like an uninitiated traversal. An intent with no
+    /// stamp (impossible through `go_back`/`go_forward`;
     /// defensive) never expires.
     pub fn pending_expired(&self, now_ms: u64) -> bool {
         match (self.pending, self.pending_at) {
@@ -181,13 +172,10 @@ impl TabHistory {
     /// The entry a pop/commit landing on `url` most plausibly
     /// means: the pending direction's side first (the NEAREST
     /// matching entry in that direction — the intent's own
-    /// target is by construction the nearest entry on its
-    /// side, and a coalesced multi-step traversal's landing
-    /// is the nearest match beyond it), otherwise the nearest
-    /// matching entry, ties preferring the earlier entry.
-    /// (this doc said "furthest" through 0.30;
-    /// the code has always taken the nearest — the doc now
-    /// agrees with the code and with the tests that pin it.)
+    /// target is by construction the nearest entry on its side,
+    /// and a coalesced multi-step traversal's landing is the
+    /// nearest match beyond it), otherwise the nearest matching
+    /// entry, ties preferring the earlier entry.
     fn landing_index(&self, url: &str) -> Option<usize> {
         let i = self.index?;
         match self.pending {
@@ -247,27 +235,23 @@ impl TabHistory {
         if url.is_empty() {
             return;
         }
-        // take the
-        // remembered commit-start FIRST. With an intent in
-        // flight, a coalesced traversal's load may START at
-        // an entry far from the intent's one-step target and
-        // finish at a redirect of THAT entry (a URL no entry
-        // holds): entries [a,b,c] at c, Back intent (target
-        // b), load starts at a and finishes at a′. The start
-        // URL identifies which entry the finish replaces —
-        // landing_index(a) is 0, so a′ takes a's slot and the
-        // index lands on 0: [a′,b,c]. Without the remembered
-        // start, the branches below step-replace the intent's
-        // target instead: [a,a′,c], the A6-M2 corruption one
-        // seam over. A start equal to the finish is the
-        // ordinary traversal commit and falls through to the
-        // existing paths untouched.
+        // Take the remembered commit-start FIRST. With an
+        // intent in flight, a coalesced traversal's load may
+        // START at an entry far from the intent's one-step
+        // target and finish at a redirect of THAT entry (a URL
+        // no entry holds): entries [a,b,c] at c, Back intent
+        // (target b), load starts at a and finishes at a′. The
+        // start URL identifies which entry the finish replaces
+        // — landing_index(a) is 0, so a′ takes a's slot and
+        // the index lands on 0: [a′,b,c]. A start equal to the
+        // finish is the ordinary traversal commit and falls
+        // through to the existing paths untouched.
         let commit_start = self.commit_start.take();
         if self.pending.is_some() {
             if let Some(s) = commit_start.as_deref() {
                 if s != url {
                     if let Some(j) = self.landing_index(s) {
-                        // never replace the slot
+                        // Never replace the slot
                         // with a URL the list already holds —
                         // above all not with a NEIGHBOUR's URL,
                         // which mints consecutive duplicates
@@ -289,17 +273,11 @@ impl TabHistory {
                 }
             }
         }
-        // with an intent in flight, consult
-        // the landing search FIRST (while `pending` is still
-        // set, so the search is direction-aware) — a coalesced
-        // multi-step landing (the page raced our intent with
-        // its own traversal) moves the index to the matching
-        // entry, however far. Through v28 the branches below
-        // blindly stepped one and REPLACED that entry: [a,b,c]
-        // with a Back intent landing on a became [a,a,c]. Only
-        // when NO entry matches is it a redirect during the
-        // traversal, which replaces the one-step destination
-        // with the final URL, as before.
+        // With an intent in flight, consult the landing search
+        // FIRST (while `pending` is still set, so the search
+        // is direction-aware) — a coalesced multi-step landing
+        // (the page raced our intent with its own traversal)
+        // moves the index to the matching entry, however far.
         if self.pending.is_some() {
             if let Some(j) = self.landing_index(url) {
                 self.index = Some(j);
@@ -368,7 +346,7 @@ impl TabHistory {
         if url.is_empty() {
             return;
         }
-        // a same-document signal
+        // A same-document signal
         // supersedes any started load.
         self.commit_start = None;
         let Some(i) = self.index else {
@@ -379,25 +357,14 @@ impl TabHistory {
             self.clear_pending();
             return;
         }
-        // (the seam the v29 fix missed):
-        // `record_commit` received the A6-M2 landing search in
-        // v29 and `record_pop` always had one, but this third
-        // consumer of a pending intent still stepped ONE entry
-        // and REPLACED it with the landed URL. A coalesced
-        // multi-step traversal whose final signal is
-        // SourceChanged — entries [a,b,c] at c, Back intent
+        // A coalesced multi-step traversal whose final signal
+        // is SourceChanged — entries [a,b,c] at c, Back intent
         // (target b), the page landing straight on a — became
         // [a,a,c] at index 1: consecutive duplicates and a
-        // phantom Back. SPA same-document traversals produce
-        // no commit, so this function is the final word for
-        // exactly the sessions the A6-M2 fix was about. With
-        // an intent in flight, consult the landing search
-        // FIRST (while `pending` is still set, so the search
-        // is direction-aware), exactly as `record_commit`
-        // does. Only when NO entry matches is the landing a
-        // redirect during the traversal, which step-replaces
-        // the one-step destination as before (the S13 shape,
-        // pinned by the tests).
+        // phantom Back. With an intent in flight, consult the
+        // landing search FIRST (while `pending` is still set,
+        // so the search is direction-aware), exactly as
+        // `record_commit` does.
         if self.pending.is_some() {
             if let Some(j) = self.landing_index(url) {
                 self.index = Some(j);
@@ -418,7 +385,6 @@ impl TabHistory {
             self.clear_pending();
             return;
         }
-        // No (or no longer) a pending intent: reconcile like a pop.
         self.record_pop(url);
     }
 
@@ -428,7 +394,7 @@ impl TabHistory {
         if url.is_empty() {
             return;
         }
-        // a same-document signal
+        // A same-document signal
         // supersedes any started load.
         self.commit_start = None;
         if self.current() == Some(url) {
@@ -438,20 +404,12 @@ impl TabHistory {
         self.push_new(url);
     }
 
-    /// Remove the CURRENT entry: the repair for a
-    /// download navigation that polluted history via
+    /// Remove the CURRENT entry: the repair for a download
+    /// navigation that polluted history via
     /// [`Self::record_push`] (WS1) — the shell drops the file
     /// entry the push created so the tab's history is what it
-    /// was before the captured navigation. The index becomes
-    /// `index - 1` when it was > 0; when it was 0 the entry
-    /// that shifted into slot 0 becomes current (`Some(0)`)
-    /// — or `None` when no entries remain (0.41.0 WS-D,
-    /// S-3: `index` is `None` only when `entries` is
-    /// empty). Pending intent and the
-    /// remembered commit-start are cleared, mirroring
-    /// `record_push`'s hygiene: neither may survive pointing
-    /// at an entry that no longer exists. No-op when there
-    /// is no current entry.
+    /// was before the captured navigation. No-op when there is
+    /// no current entry.
     pub fn drop_top_entry(&mut self) {
         let Some(i) = self.index else {
             return;
@@ -460,11 +418,7 @@ impl TabHistory {
             return;
         }
         self.entries.remove(i);
-        // the removal can splice two EQUAL
-        // neighbours together ([a,b,a] at b drops to [a,a])
-        // — the same consecutive duplicate the A6-L6 second
-        // drop prevents in `record_replace`. Drop the
-        // shifted-in copies at the seam too.
+        // Drop the shifted-in copies at the seam too.
         if i >= 1 {
             while self.entries.get(i - 1).is_some()
                 && self.entries.get(i - 1) == self.entries.get(i)
@@ -475,19 +429,8 @@ impl TabHistory {
         self.index = if self.entries.is_empty() {
             None
         } else if i == 0 {
-            // S-3 (0.41.0 WS-D): dropping entry 0 while
-            // forward entries remain lands on the NEW
-            // entry 0. Through 0.40.3 this arm set `None`
-            // over a non-empty list, and the next
-            // `push_new` reconciled a `None` index by
-            // CLEARING all entries — the surviving
-            // forward entries were silently discarded.
-            // No production caller exists (see
-            // BUILD_NOTES WS-D), so the change is
-            // reachable only from tests today; every
-            // previously pinned drop (single-entry →
-            // empty/None, top-entry → previous) is
-            // unchanged.
+            // Dropping entry 0 while forward entries
+            // remain lands on the NEW entry 0.
             Some(0)
         } else {
             Some(i - 1)
@@ -502,16 +445,11 @@ impl TabHistory {
         if url.is_empty() {
             return;
         }
-        // a same-document signal
+        // A same-document signal
         // supersedes any started load.
         self.commit_start = None;
         // A replace rewrites the CURRENT entry — possibly
         // collapsing it into a neighbour, which moves the index.
-        // A pending traversal aimed from the old index would
-        // afterwards point at a different entry than the user
-        // asked for, so the intent is dropped;
-        // if the traversal still lands, its pop/commit reconciles
-        // by URL via the landing search.
         self.clear_pending();
         match self.index {
             Some(i) => {
@@ -520,7 +458,7 @@ impl TabHistory {
                 if i > 0 && self.entries.get(i - 1).map(String::as_str) == Some(url) {
                     self.entries.remove(i);
                     self.index = Some(i - 1);
-                    // the entry that shifted
+                    // The entry that shifted
                     // into the vacated slot can be the same URL
                     // again ([a,b,a] replacing b with a left
                     // [a,a]) — drop it too, keeping the
@@ -548,7 +486,7 @@ impl TabHistory {
         if url.is_empty() {
             return;
         }
-        // a same-document signal
+        // A same-document signal
         // supersedes any started load.
         self.commit_start = None;
         let Some(i) = self.index else {
@@ -556,12 +494,6 @@ impl TabHistory {
             return;
         };
         if self.entries.get(i).map(String::as_str) == Some(url) {
-            // the same-URL early return
-            // must consume a pending intent like both sibling
-            // branches below do — through 0.30.1 a hash-only
-            // pop at the current entry left the intent
-            // dangling to reconcile a later, unrelated
-            // landing against the wrong branch.
             self.clear_pending();
             return; // hash-only noise at the same entry
         }

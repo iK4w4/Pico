@@ -3,11 +3,6 @@
 //! the file picker, drag-and-drop, argv, and address-bar paths
 //! all land here through the app's `open_path`.
 //!
-//! This logic lived in the GUI layer until v17, where no host
-//! test could reach it — which is how the v13-era defect survived
-//! four releases: the existence check joined the file name onto
-//! the file's own canonical path, producing `<file>/<name>`,
-//! which is never a file, so every *file* open failed silently.
 //! The check below joins onto the *folder*, and
 //! `tests/action_tests.rs::resolve_file_points_at_the_file_itself`
 //! pins the file case against real files on disk.
@@ -59,19 +54,16 @@ pub fn resolve_open_target(path: &Path) -> Result<ResolvedOpen, OpenResolveError
         return Err(OpenResolveError::UnsafePath);
     }
     let (folder, rel) = if canonical.is_dir() {
-        (canonical.clone(), "index.html".to_string())
+        (canonical, "index.html".to_string())
     } else if let Some(parent) = canonical.parent() {
         let name = canonical
             .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
+            .map_or_default(|n| n.to_string_lossy().into_owned());
         (parent.to_path_buf(), name)
     } else {
         return Err(OpenResolveError::NoParent);
     };
-    // the target is FOLDER.join(rel). Joining onto
-    // `canonical` instead (the v13–v16 code) appends the name to
-    // the file itself for the file case and fails every file open.
+    // The target is FOLDER.join(rel).
     let file = folder.join(&rel);
     if !file.is_file() {
         return Err(OpenResolveError::MissingFile(file));

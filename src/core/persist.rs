@@ -1,5 +1,5 @@
-//! The shared final step of Pico's one write discipline
-//! (revamp 03/09, G1+G2): every Pico-owned store is
+//! The shared final step of Pico's one write discipline:
+//! every Pico-owned store is
 //! serialized to a per-process temp sibling, fsynced, and
 //! then REPLACED over its destination through this helper
 //! — never through a bare `std::fs::rename`.
@@ -52,7 +52,7 @@ pub fn is_transient_replace_error(e: &std::io::Error) -> bool {
     if e.kind() == std::io::ErrorKind::PermissionDenied {
         return true;
     }
-    matches!(e.raw_os_error(), Some(5) | Some(32) | Some(33))
+    matches!(e.raw_os_error(), Some(5 | 32 | 33))
 }
 
 /// Run `attempt` until it succeeds, retrying ONLY
@@ -80,25 +80,19 @@ where
 }
 
 /// Replace `dest` with the (already fsynced) temp file at
-/// `tmp`, durably on Windows and with the bounded retry
-/// above. On success `tmp` no longer exists (it IS
-/// `dest`); on failure `tmp` is left exactly where it was
-/// — what the caller does with a leftover temp is the
-/// caller's own discipline (the nav/state loaders promote
-/// a complete temp; the migration copy deletes its own).
+/// `tmp`, durably on Windows and with the bounded retry above.
 pub fn durable_replace(tmp: &Path, dest: &Path) -> std::io::Result<()> {
     replace_with_retry(|| replace_once(tmp, dest))
 }
 
-/// Rename `from` to `to` durably (REMASTER 04-F3): the
-/// same write-through move as [`durable_replace`], named
-/// for the call sites that rename a REAL file rather than
-/// publish a temp — the download manager's `.part` →
-/// final rename, where the destination name was claimed
-/// free by the caller's dedupe pass immediately before,
-/// so the replace flag in the shared move never actually
-/// overwrites anything; it only keeps the one durable
-/// move implementation.
+/// Rename `from` to `to` durably: the same write-through
+/// move as [`durable_replace`], named for the call sites
+/// that rename a REAL file rather than publish a temp —
+/// the download manager's `.part` → final rename, where
+/// the destination name was claimed free by the caller's
+/// dedupe pass immediately before, so the replace flag in
+/// the shared move never actually overwrites anything; it
+/// only keeps the one durable move implementation.
 pub fn durable_rename(from: &Path, to: &Path) -> std::io::Result<()> {
     durable_replace(from, to)
 }

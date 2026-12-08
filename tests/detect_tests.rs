@@ -20,7 +20,7 @@ fn listener(addr: &str, port: u16, pid: u32) -> Listener {
 }
 
 // ---------------------------------------------------------------------------
-// parse_title (AUDIT L9/L10 in v12 terms: entities + tag boundaries)
+// parse_title
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -44,11 +44,6 @@ fn titles_extract_and_normalize() {
 
 #[test]
 fn title_after_an_unclosed_quote_candidate_still_found() {
-    // AUDIT 0.41.3 (Front D D-5): the first <title
-    // candidate's attribute quote never closes, so its
-    // tag-close scan runs out — through 0.41.2 that
-    // ended the whole search and the valid title later
-    // in the document was missed.
     assert_eq!(
         parse_title("<title data-x=\"unclosed><title>Real</title>").as_deref(),
         Some("Real")
@@ -186,9 +181,9 @@ fn labels_and_signature() {
     assert_ne!(
         signature(&out_a),
         signature(&out_b),
-        "signature must include the URL (AUDIT I5)"
+        "signature must include the URL"
     );
-    // The aggregate count is part of the signature too (v14): a
+    // The aggregate count is part of the signature too: a
     // listener joining/leaving the "other" bucket must re-push so
     // the muted line on the start page stays true.
     let out_c = ScanOutcome {
@@ -203,7 +198,7 @@ fn labels_and_signature() {
 }
 
 // ---------------------------------------------------------------------------
-// Probe classification against stub listeners (AUDIT M8)
+// Probe classification against stub listeners
 // ---------------------------------------------------------------------------
 
 /// A stub that answers every connection with the same first byte(s).
@@ -222,10 +217,7 @@ fn stub_responder(reply: &'static [u8]) -> u16 {
     port
 }
 
-/// Scan a single stub port with an injected process name. The v14
-/// qualification bar depends on the owning process, so tests name
-/// it explicitly (via the same `name_of` injection the GUI uses)
-/// instead of depending on the host's real process table.
+/// Scan a single stub port with an injected process name.
 fn scan_one(port: u16, process: Option<&str>) -> ScanOutcome {
     let listeners = vec![listener("127.0.0.1", port, 4242)];
     let mut cache = TitleCache::new();
@@ -257,7 +249,7 @@ fn stub_text(reply: String) -> u16 {
 fn tls_handshake_byte_classifies_as_https() {
     // 0x16 = TLS handshake record. The stub answers the plaintext
     // probe with it too (not HTTP), then the TLS probe sees it.
-    // v14: a TLS listener earns a card only via a dev process or a
+    // A TLS listener earns a card only via a dev process or a
     // dev port (qualification rule (c)/(d)) — the process name is
     // injected here exactly as the GUI injects real process names.
     let port = stub_responder(&[0x16, 0x03, 0x03, 0x00, 0x2e]);
@@ -280,9 +272,6 @@ fn tls_alert_byte_also_classifies_as_https() {
 
 #[test]
 fn tls_with_unknown_process_is_aggregate_only() {
-    // The v13 screenshot's mystery ":19206 HTTPS" card: a TLS
-    // listener owned by an unknown process on a random port is NOT
-    // a card in v14 — it joins the aggregate count.
     let port = stub_responder(&[0x16, 0x03, 0x03, 0x00, 0x2e]);
     let found = scan_one(port, Some("SomeApp.exe"));
     assert!(found.cards.is_empty(), "anonymous TLS must not card");
@@ -303,10 +292,6 @@ fn plaintext_http_classifies_with_title() {
 
 #[test]
 fn fresh_cache_entries_are_not_reprobed() {
-    // A counting stub: the first scan probes once (one connection);
-    // a second scan inside the TTL must reuse the cached verdict and
-    // open NO new connection (AUDIT M7's other half — v12 refetched
-    // or never-refetched; v13 caches with a shelf life).
     use std::sync::atomic::{AtomicUsize, Ordering};
     static HITS: AtomicUsize = AtomicUsize::new(0);
     let ln = TcpListener::bind(("127.0.0.1", 0)).expect("bind counting stub");
@@ -372,7 +357,7 @@ fn silent_listener_is_not_a_service() {
 
 #[test]
 fn python_http_server_fixture_is_detected() {
-    let dir = std::env::temp_dir().join(format!("pico-v15-pyfx-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("pico-pyfx-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("mkdir fixture");
     std::fs::write(
@@ -395,8 +380,7 @@ fn python_http_server_fixture_is_detected() {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+        .is_ok_and(|s| s.success())
     {
         "python3"
     } else {
@@ -450,11 +434,8 @@ fn python_http_server_fixture_is_detected() {
     assert_eq!(s.url, format!("http://localhost:{port}"));
 }
 
-// ---------------------------------------------------------------------------
-// Qualification bar (AUDIT V14-5): the v13 screenshot's junk cards as
-// regression fixtures. Precision over recall — a listener earns a
-// card only via a real <title>, a dev-server signature, a dev
-// process, or a dev port serving HTML.
+// Precision over recall — a listener earns a card only via a real <title>, a
+// dev-server signature, a dev process, or a dev port serving HTML.
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -586,12 +567,12 @@ fn titled_cards_sort_before_untitled() {
 }
 
 // ---------------------------------------------------------------------------
-// Area 06: F4 IIS inputs, F11 card URL uses the answering IP.
+// F4 IIS inputs, F11 card URL uses the answering IP.
 // ---------------------------------------------------------------------------
 
 #[test]
 fn iis_processes_are_dev_processes() {
-    // Area 06 F4: the detector knew `dotnet` but not the
+    // The detector knew `dotnet` but not the
     // processes IIS actually serves through.
     assert!(is_dev_process(Some("iisexpress.exe")));
     assert!(is_dev_process(Some("w3wp.exe")));
@@ -635,7 +616,7 @@ fn host_scoped_stub() -> u16 {
 
 #[test]
 fn host_scoped_iis_site_cards_via_localhost_retry() {
-    // Area 06 F4: without the localhost-Host retry this scan
+    // Without the localhost-Host retry this scan
     // harvests only the title-less 400 and (with an unknown
     // process) cards nothing at all.
     let port = host_scoped_stub();
@@ -652,7 +633,7 @@ fn host_scoped_iis_site_cards_via_localhost_retry() {
 
 #[test]
 fn card_url_uses_the_answering_loopback_ip() {
-    // Area 06 F11: a service bound to 127.0.0.2 only must not
+    // A service bound to 127.0.0.2 only must not
     // card a URL pointing at 127.0.0.1 (localhost), where
     // nothing listens.
     let ln = TcpListener::bind(("127.0.0.2", 0)).expect("bind 127.0.0.2 stub");

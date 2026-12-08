@@ -1,6 +1,3 @@
-//! 0.41.0 (Workstream C) — the JS/Rust tab pair test, in
-//! the dl_pair / nav_pair pattern.
-//!
 //! `core::tabcmd::TAB_COMMANDS` is the SINGLE vocabulary
 //! for every movable-tab command, and the JS in
 //! `assets/chrome.html` is its only emitter. This test

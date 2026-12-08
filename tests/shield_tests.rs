@@ -1,4 +1,4 @@
-//! Shield engine tests (AUDIT V21): ABP decision semantics on
+//! Shield engine tests: ABP decision semantics on
 //! synthetic rules, the hand-written synthetic corpus in
 //! tests/fixtures/ (public build: the suites never touch the
 //! real filter lists — the corpus mirrors their semantics on
@@ -235,10 +235,8 @@ fn unsupported_options_skip_the_rule_never_misapply() {
         );
         assert_eq!(e.report().skipped_unsupported_option, 1, "option {opt}");
     }
-    // Revamp 05 (G3): plain-name $removeparam left this list —
-    // it compiles into the rewrite table now (still never a
-    // block). Its /regex/ value form stays skipped, above the
-    // line with the rest of the regex posture.
+    // Its /regex/ value form stays skipped, above the line
+    // with the rest of the regex posture.
     let e = engine("||ads.example^$removeparam=utm_source");
     assert_eq!(e.report().skipped_unsupported_option, 0);
     assert_eq!(e.report().removeparam_rules, 1);
@@ -331,7 +329,7 @@ fn edge_anchors() {
 }
 
 // ---------------------------------------------------------------------
-// The safety laws (named for the v7 catastrophe)
+// The safety laws (named for the catastrophe)
 // ---------------------------------------------------------------------
 
 #[test]
@@ -378,7 +376,7 @@ fn law2_local_addresses_are_never_blocked() {
         "http://localhost:3000/track",
         "http://[::1]:8080/x.png",
         "http://dev.localhost/ads",
-        // AUDIT V28 (A2-L1): 0.0.0.0 is this machine too — as a
+        // 0.0.0.0 is this machine too — as a
         // request AND as a page it is never filtered.
         "http://0.0.0.0:4200/ads.js",
     ] {
@@ -393,13 +391,11 @@ fn law2_local_addresses_are_never_blocked() {
 
 #[test]
 fn law4_engine_off_allows_everything() {
-    // AUDIT V28 (A2-M2): this law used to be asserted through
-    // the runtime's should_block seam — production-dead since
-    // v26, deleted now. The law lives in the pipeline: with
-    // shield_on=false the verdict is Allow even for a rule hit,
-    // and a missing engine (lists not yet compiled) fails open
-    // the same way. Both are pinned here, on the production
-    // decision function.
+    // The law lives in the pipeline: with shield_on=false the
+    // verdict is Allow even for a rule hit, and a missing
+    // engine (lists not yet compiled) fails open the same way.
+    // Both are pinned here, on the production decision
+    // function.
     use pico_core::core::filterpipe::{decide, FilterState, RequestFacts, Verdict};
     let e = engine("||ads.example^");
     let facts = RequestFacts {
@@ -439,17 +435,14 @@ fn law4_engine_off_allows_everything() {
 }
 
 #[test]
-fn v29_corpus_does_not_shield_block_the_chosen_videos_playback() {
-    // A2-H2, settled empirically: the pipeline consults the
-    // Shield BEFORE Lite's chosen exemption, so the exemption
-    // would be worthless on YouTube if the lists themselves
-    // blocked playback traffic. They do not: under the full
-    // compiled corpus (the public-build stand-in for the
-    // shipped lists), with Shield AND Lite on, the watch
-    // page's segment fetches and stream manifests come out
-    // Allow through the real pipeline — while the corpus's
-    // own ad-host rule still blocks, proving the engine in
-    // this test is armed, not empty.
+fn corpus_does_not_shield_block_the_chosen_videos_playback() {
+    // They do not: under the full compiled corpus (the
+    // public-build stand-in for the shipped lists), with
+    // Shield AND Lite on, the watch page's segment fetches and
+    // stream manifests come out Allow through the real
+    // pipeline — while the corpus's own ad-host rule still
+    // blocks, proving the engine in this test is armed, not
+    // empty.
     use pico_core::core::filterpipe::{decide, FilterState, RequestFacts, Verdict};
     let e = full_engine();
     let page = "https://www.youtube.com/watch?v=fixture1";
@@ -500,8 +493,7 @@ fn runtime_counts_blocks_per_tab_and_in_total() {
     // Counting is the runtime's production job (record_block is
     // called by the handler after a delivered neuter); the
     // decision that precedes it is the pipeline's — pinned in
-    // filterpipe's matrix. (Through v27 this test drove the
-    // deleted should_block seam to reach the counters.)
+    // filterpipe's matrix.
     let rt = ShieldRuntime::new(true);
     rt.install(engine("||ads.example^"), "x".to_string());
     let (total, tab, _) = rt.record_block(7);
@@ -520,7 +512,7 @@ fn runtime_counts_blocks_per_tab_and_in_total() {
 #[test]
 fn runtime_downgrades_iframe_documents() {
     // The reclassification is the pure effective_rtype the
-    // handler itself calls (AUDIT V28, A2-M2).
+    // handler itself calls.
     use pico_core::core::shield::effective_rtype;
     assert_eq!(effective_rtype(1, false), ResourceType::Subdocument);
     assert_eq!(effective_rtype(1, true), ResourceType::Document);
@@ -639,19 +631,15 @@ fn corpus_rule_important_domain_scoped() {
     ));
 }
 
-// ---------------------------------------------------------------------
-// Full synthetic corpus: regression + accounting thresholds
-// ---------------------------------------------------------------------
-
 fn full_engine() -> Arc<ShieldEngine> {
     let lists = synthetic_lists();
-    let refs: Vec<&str> = lists.iter().map(|s| s.as_str()).collect();
+    let refs: Vec<&str> = lists.iter().map(std::string::String::as_str).collect();
     Arc::new(ShieldEngine::compile(&refs))
 }
 
 #[test]
 fn regression_google_com_document_never_blocked_corpus() {
-    // The v7 catastrophe, pinned: under the FULL compiled
+    // The catastrophe, pinned: under the FULL compiled
     // corpus, google.com as a main document is allowed — always.
     let e = full_engine();
     for page in ["https://example.com/", "https://news.site/"] {
@@ -761,9 +749,6 @@ fn compile_report_accounts_for_every_line() {
     // design): the compiled sets must be substantively present.
     assert!(r.network_rules > 50, "sanity: {r:?}");
     assert!(r.cosmetic_generic >= 4, "sanity: {r:?}");
-    // Duplicates and badfilter accounting happened (or not) —
-    // both fields exist and are consistent by construction; the
-    // exact counts are printed in BUILD_NOTES.
 }
 
 // ---------------------------------------------------------------------
@@ -777,7 +762,7 @@ fn cosmetic_compiler_generic_set_and_exceptions() {
     assert_eq!(generic, 2, "two distinct generic selectors");
     assert!(script.contains(".ad-banner"));
     assert!(script.contains("#sponsored"));
-    // Exact count, not a floor (AUDIT V28 vacuous sweep):
+    // Exact count, not a floor:
     // foo.example's only selector was excepted away, leaving
     // exactly bar.example in the payload.
     assert_eq!(hosts, 1);
@@ -842,10 +827,6 @@ fn neutered_bodies_are_type_appropriate() {
     assert_eq!(ctype, "text/css");
 }
 
-// ---------------------------------------------------------------------
-// v22 audit fixes (AUDIT V22-4..V22-7)
-// ---------------------------------------------------------------------
-
 #[test]
 fn host_span_skips_userinfo_and_handles_ipv6() {
     use pico_core::core::shield::host_span;
@@ -858,7 +839,7 @@ fn host_span_skips_userinfo_and_handles_ipv6() {
     );
     assert_eq!(after, "https://".len() + "ads.example.com".len());
     // The host string appearing in userinfo must NOT be taken
-    // as the authority host (AUDIT V22-4).
+    // as the authority host.
     let url = "https://ads.example.com@evil.example/x";
     let (start, _) = host_span(url, "evil.example").expect("real host span");
     assert_eq!(&url[start..], "evil.example/x");
@@ -867,9 +848,7 @@ fn host_span_skips_userinfo_and_handles_ipv6() {
     // host it returns None — the span would run past the URL —
     // and the positive userinfo property is pinned by the
     // evil.example span above: it starts at the real host,
-    // after the '@'. (Through v27 this spot accepted None OR a
-    // post-'@' span, i.e. either behavior passed — AUDIT V28,
-    // vacuous-test sweep.)
+    // after the '@'.
     assert!(host_span(url, "ads.example.com").is_none());
     // IPv6 literal: the span must end after the closing bracket,
     // not at the first colon inside it.
@@ -881,11 +860,9 @@ fn host_span_skips_userinfo_and_handles_ipv6() {
 
 #[test]
 fn host_span_non_ascii_authority_with_a_mismatched_host_is_none_not_a_panic() {
-    // AUDIT 0.41.3 (Front C F1): the host is supplied
-    // independently of the URL; here its byte length
-    // lands inside a multi-byte `é` of the authority.
-    // Through 0.41.2 the slicing panicked; the span is
-    // now simply None.
+    // The host is supplied independently of the URL; here its
+    // byte length lands inside a multi-byte `é` of the
+    // authority.
     use pico_core::core::shield::host_span;
     assert_eq!(host_span("https://éééééé.example/", "example.com"), None);
 }
@@ -894,7 +871,7 @@ fn host_span_non_ascii_authority_with_a_mismatched_host_is_none_not_a_panic() {
 fn anchored_rules_judge_the_real_host_not_userinfo() {
     // ||evil.example^ must block when evil.example is the real
     // host even behind a lookalike userinfo, and must NOT block
-    // when it appears only as userinfo (AUDIT V22-4).
+    // when it appears only as userinfo.
     let e = engine("||evil.example^");
     assert!(blocks(
         &e,
@@ -912,10 +889,6 @@ fn anchored_rules_judge_the_real_host_not_userinfo() {
 
 #[test]
 fn anchored_slash_rule_matches_explicit_port() {
-    // AUDIT 0.31 (A2-F10): a slash-form anchored rule describes
-    // the PATH, but with an explicit port the URL remainder
-    // after the host begins with ':' — through 0.30.1 the rule
-    // silently never matched a ported URL.
     let e = engine("||ads.example.com/banner.js");
     assert!(blocks(
         &e,
@@ -923,7 +896,6 @@ fn anchored_slash_rule_matches_explicit_port() {
         "https://site.example/",
         ResourceType::Script
     ));
-    // The portless form still blocks exactly as before.
     assert!(blocks(
         &e,
         "https://ads.example.com/banner.js",
@@ -937,8 +909,6 @@ fn anchored_slash_rule_matches_explicit_port() {
         "https://site.example/",
         ResourceType::Script
     ));
-    // `||host^` behavior is unchanged: the ':' of the port is
-    // the separator the caret expects, ported or not.
     let e2 = engine("||ads.example.com^");
     assert!(blocks(
         &e2,
@@ -956,7 +926,7 @@ fn anchored_slash_rule_matches_explicit_port() {
 
 #[test]
 fn whatwg_ipv4_number_forms_classify_loopback() {
-    // AUDIT 0.31 (A2-F15): a browser resolves every one of
+    // A browser resolves every one of
     // these to 127.0.0.1, so the local-host test must too.
     use pico_core::core::shield::is_local_host;
     for host in [
@@ -991,10 +961,6 @@ fn whatwg_ipv4_number_forms_classify_loopback() {
 
 #[test]
 fn ipv6_forms_classify_loopback() {
-    // IPv6 literals arrive bracket-free (host_of strips them).
-    // ::1 in any spelling is loopback, and an IPv4-mapped
-    // address inherits its embedded v4 verdict — the rule
-    // Teleport always applied, now part of the one definition.
     use pico_core::core::shield::is_local_host;
     for host in [
         "::1",
@@ -1011,7 +977,7 @@ fn ipv6_forms_classify_loopback() {
 
 #[test]
 fn genericblock_spares_generic_exceptions() {
-    // AUDIT V22-5: on a $genericblock page, generic BLOCK rules
+    // On a $genericblock page, generic BLOCK rules
     // are suppressed — but a generic EXCEPTION stays in force
     // and still overrides a host-anchored block rule.
     let e = engine(
@@ -1043,8 +1009,6 @@ fn genericblock_spares_generic_exceptions() {
 
 #[test]
 fn elemhide_and_global_generichide_reach_the_cosmetic_payload() {
-    // AUDIT V22-6/V22-7: v21 parsed these flags but dropped
-    // them before the injected script was built.
     let e = engine("foo.example#$#elemhide\n*$generichide\n##.ad-banner");
     let (script, _, _) = e.build_cosmetic_script(150_000);
     assert!(script.contains("\"eh\""), "script: {script}");
@@ -1064,18 +1028,15 @@ fn elemhide_and_global_generichide_reach_the_cosmetic_payload() {
 }
 
 // ---------------------------------------------------------------------
-// v23: scriptlets, option spellings, catalogue regressions
+// Scriptlets, option spellings, catalogue regressions
 // ---------------------------------------------------------------------
 
 fn entries_for(e: &ShieldEngine, host: &str) -> Vec<(String, Vec<String>)> {
-    e.specific_scriptlets()
-        .get(host)
-        .map(|v| {
-            v.iter()
-                .map(|en| (en.name.clone(), en.args.clone()))
-                .collect()
-        })
-        .unwrap_or_default()
+    e.specific_scriptlets().get(host).map_or_default(|v| {
+        v.iter()
+            .map(|en| (en.name.clone(), en.args.clone()))
+            .collect()
+    })
 }
 
 #[test]
@@ -1144,7 +1105,7 @@ fn scriptlet_tokenizer_survives_regex_args() {
 
 #[test]
 fn corpus_scriptlet_catalogue_compiles() {
-    // The public-build analogue of the v23 YouTube catalogue
+    // The public-build analogue of the YouTube catalogue
     // test: the corpus's video-site section (hand-written in
     // tests/fixtures) must compile into exactly the payload
     // shape the DOM suite drives.
@@ -1182,7 +1143,7 @@ fn corpus_scriptlet_catalogue_compiles() {
     assert!(tv
         .iter()
         .any(|(n, a)| n == "trusted-replace-xhr-response" && a[2].starts_with("/playlist")));
-    // m.youtube.com: the json-prune pair + the shared set traps.
+    // M.youtube.com: the json-prune pair + the shared set traps.
     let m = entries_for(&e, "m.youtube.com");
     assert_eq!(m.iter().filter(|(n, _)| n == "json-prune").count(), 2);
     assert_eq!(m.iter().filter(|(n, _)| n == "set").count(), 3);
@@ -1216,9 +1177,7 @@ fn scriptlet_exceptions_subtract_matching_entries() {
     // An argument-less exception removes every entry of the name.
     let e = engine("x.example##+js(set, a.b, undefined)\nx.example#@#+js(set)");
     assert!(entries_for(&e, "x.example").is_empty());
-    // Unsupported names are skipped, never compiled. (Through
-    // revamp 04 this example was `nostif`; G5 implements it, so
-    // the pin now uses nano-sib, which stays unimplemented.)
+    // Unsupported names are skipped, never compiled.
     let e = engine("x.example##+js(nano-sib, 0)");
     assert!(entries_for(&e, "x.example").is_empty());
     assert_eq!(e.report().skipped_scriptlet, 1);
@@ -1251,7 +1210,7 @@ fn scriptlet_payload_ships_whole() {
 
 #[test]
 fn video_network_catalogue_decisions() {
-    // The synthetic analogue of the v23 YouTube network
+    // The synthetic analogue of the YouTube network
     // catalogue: `*_ad_$media,domain=video.example,3p` — a
     // path-pattern in-stream ad rule (the `3p` spelling
     // included) scoped to the corpus's video host.
@@ -1369,7 +1328,7 @@ fn option_spellings_the_lists_use() {
         "https://site.example/",
         ResourceType::Document
     ));
-    // doc: domain-anchored + document bit is exactly the shape
+    // Doc: domain-anchored + document bit is exactly the shape
     // safety law 1 permits to block a main document.
     let e = engine("||ads.example^$doc");
     assert!(blocks(
@@ -1378,7 +1337,7 @@ fn option_spellings_the_lists_use() {
         "https://site.example/",
         ResourceType::Document
     ));
-    // from= is domain= under uBO's spelling.
+    // From= is domain= under uBO's spelling.
     let e = engine("||ads.example^$from=site.example");
     assert!(blocks(
         &e,
@@ -1392,7 +1351,7 @@ fn option_spellings_the_lists_use() {
         "https://other.example/",
         ResourceType::Script
     ));
-    // ghide: a page-flag declaration, counted and carried.
+    // Ghide: a page-flag declaration, counted and carried.
     let e = engine("||ads.example^$ghide,domain=foo.example");
     assert_eq!(e.report().page_flag_rules, 1);
     let (script, _, _) = e.build_cosmetic_script(150_000);
@@ -1441,7 +1400,7 @@ fn method_and_to_options_scope_decisions() {
             Some("POST")
         )
         .is_block());
-    // to= scopes by the REQUEST host.
+    // To= scopes by the REQUEST host.
     let e = engine("/track.js$script,to=tracker.example");
     assert!(blocks(
         &e,
@@ -1457,16 +1416,11 @@ fn method_and_to_options_scope_decisions() {
     ));
     // The handler threads the method into the pipeline's
     // facts; the pipeline's method gate (filterpipe tests) is
-    // what the browser obeys. (Through v27 this spot asserted
-    // the same through the runtime seam — deleted in v28,
-    // A2-M2, because the seam had no production callers and
-    // its POST result described a browser that does not ship.)
+    // what the browser obeys.
 }
 
 #[test]
 fn multi_domain_cosmetic_scopes_reach_their_hosts() {
-    // v22 bug (fixed): comma scopes were filed under one
-    // pseudo-host "a.example,b.example" that can never match.
     let e = engine("a.example,b.example##.ad-x\na.example#@#.ad-x");
     let specific = e.specific_cosmetic();
     assert!(
@@ -1476,13 +1430,11 @@ fn multi_domain_cosmetic_scopes_reach_their_hosts() {
     );
     assert!(specific
         .get("b.example")
-        .map(|v| v.iter().any(|s| s == ".ad-x"))
-        .unwrap_or(false));
+        .is_some_and(|v| v.iter().any(|s| s == ".ad-x")));
     // The a.example exception subtracted there only.
     assert!(specific
         .get("a.example")
-        .map(|v| !v.iter().any(|s| s == ".ad-x"))
-        .unwrap_or(true));
+        .is_none_or(|v| !v.iter().any(|s| s == ".ad-x")));
 }
 
 #[test]
@@ -1511,10 +1463,6 @@ fn prune_log_budget_is_capped() {
 
 #[test]
 fn anchored_ghide_scopes_to_its_anchor_not_the_world() {
-    // The lists' actual spelling (401 of 405 shipped flag
-    // lines): @@||host^$ghide. v21-v22 filed these as GLOBAL,
-    // which suppressed generic cosmetics on every site once
-    // global flags reached the runtime (V22-7).
     let e = engine("@@||tvtoday.example^$ghide\n##.generic-ad");
     assert_eq!(e.report().page_flag_rules, 1);
     let (script, _, _) = e.build_cosmetic_script(150_000);
@@ -1534,18 +1482,13 @@ fn anchored_ghide_scopes_to_its_anchor_not_the_world() {
     assert!(script.contains("web.example"));
     // And the runtime-visible consequence: on the flagged host
     // generic cosmetics are suppressed; elsewhere they are not.
-    // (Asserted structurally here via the data payload; the
-    // DOM suite's generichide check proves the runtime honors
-    // it — that check exists since v28; through v27 this
-    // comment cited a DOM proof that was never written, AUDIT
-    // A2 dead-references.)
 }
 
 #[test]
-fn v26_cosmetic_payload_covers_every_compiled_host() {
-    // AUDIT V26 (D6-b): the coverage pin. Building the cosmetic
+fn cosmetic_payload_covers_every_compiled_host() {
+    // The coverage pin. Building the cosmetic
     // payload with the SHIPPED budget must include every host
-    // the corpus compiled — the v25 budget shipped 578 of 1,152
+    // the corpus compiled — the budget shipped 578 of 1,152
     // (real lists) and long-tail sites silently got generic
     // cosmetics only. If a future list refresh grows the
     // specific set past the budget, THIS test fails loudly.
@@ -1553,16 +1496,13 @@ fn v26_cosmetic_payload_covers_every_compiled_host() {
     // corpus is small by design, and the invariant (payload
     // hosts == compiled hosts) is what is pinned.
     let e = full_engine();
-    // Revamp 05 (G12): the budget the app ships is the DERIVED
-    // one (measured payload + headroom, floored at the
-    // constant); the every-host invariant is pinned under it.
     let (_script, hosts, _generic) = e.build_cosmetic_script(e.derived_cosmetic_budget());
     assert_eq!(
         hosts,
         e.report().cosmetic_specific_hosts,
         "payload must ship every compiled specific host"
     );
-    // AUDIT V28 (history): on the real lists this count was
+    // On the real lists this count was
     // 1,119 — hosts whose ONLY specific cosmetics were uBO
     // procedural actions are counted as skipped_procedural,
     // not shipped. The corpus carries one such host
@@ -1590,17 +1530,8 @@ fn v26_cosmetic_payload_covers_every_compiled_host() {
     assert!(cp < xp, "collapse segment follows cosmetics");
 }
 
-// ---------------------------------------------------------------------
-// AUDIT V28 regressions (filter-pipeline audit, A2)
-// ---------------------------------------------------------------------
-
 #[test]
-fn v28_style_pseudo_rules_are_procedural_skips_not_css() {
-    // A2-H3: `:style(` (and :remove(, :matches-path(,
-    // :remove-attr(, :remove-class() are uBO actions, not CSS.
-    // Through v27 they shipped inside the concatenated cosmetic
-    // rule, and CSS drops the WHOLE rule on one invalid
-    // selector — every cosmetic on the host died with it.
+fn style_pseudo_rules_are_procedural_skips_not_css() {
     let e = engine(
         "shop.example###zedoads:style(height: 1px !important)\nshop.example##.real-ad\nshop.example##div:remove()\n##.generic-ad",
     );
@@ -1616,11 +1547,8 @@ fn v28_style_pseudo_rules_are_procedural_skips_not_css() {
 }
 
 #[test]
-fn v28_wildcard_and_trailing_dot_anchors_are_generic_patterns() {
-    // A2-M5: these anchor shapes produced by_host keys no real
-    // host could ever equal; the rules (and, worse, the @@
-    // exceptions among them) were dead. They compile as generic
-    // patterns now.
+fn wildcard_and_trailing_dot_anchors_are_generic_patterns() {
+    // They compile as generic patterns now.
     let e = engine("||torlock.*/sww.js$script");
     assert!(blocks(
         &e,
@@ -1644,7 +1572,7 @@ fn v28_wildcard_and_trailing_dot_anchors_are_generic_patterns() {
         "https://site.example/",
         ResourceType::Script
     ));
-    // host:port anchors reach their port too.
+    // Host:port anchors reach their port too.
     let e = engine("||ads.example:8443^$script");
     assert!(blocks(
         &e,
@@ -1655,10 +1583,7 @@ fn v28_wildcard_and_trailing_dot_anchors_are_generic_patterns() {
 }
 
 #[test]
-fn v28_badfilter_and_dedupe_respect_the_exception_bit() {
-    // A2-M8: identity() omitted the exception bit, so a block
-    // rule and its exact @@ twin shared an identity — the
-    // second line was dropped as a duplicate, order-dependent.
+fn badfilter_and_dedupe_respect_the_exception_bit() {
     let e = engine("||ads.example^\n@@||ads.example^");
     assert_eq!(e.report().network_rules, 1);
     assert_eq!(e.report().network_exceptions, 1);
@@ -1676,8 +1601,6 @@ fn v28_badfilter_and_dedupe_respect_the_exception_bit() {
         "https://site.example/",
         ResourceType::Script
     ));
-    // A $badfilter exception twin no longer neutralises the
-    // block rule (and vice versa).
     let e = engine("||ads.example^\n@@||ads.example^$badfilter");
     assert!(blocks(
         &e,
@@ -1688,15 +1611,10 @@ fn v28_badfilter_and_dedupe_respect_the_exception_bit() {
 }
 
 #[test]
-fn v28_important_exception_beats_important_block() {
-    // A2-L14 pinned this the other way; revamp 05 (G7)
-    // deliberately REVERSES that pin to align with the
-    // reference semantics: uBO's wiki says `$important` means
-    // "ignore all exception filters", and adblock-rust never
-    // consults exceptions after an important match. An
-    // important block now beats even an important exception.
-    // (Zero shipped-list impact: the corpus carries no
-    // `@@…$important` lines.)
+fn important_exception_beats_important_block() {
+    // An important block now beats even an important
+    // exception. (Zero shipped-list impact: the corpus carries
+    // no `@@…$important` lines.)
     let e = engine("||ads.example^$important\n@@||ads.example^$important");
     assert!(blocks(
         &e,
@@ -1715,19 +1633,15 @@ fn v28_important_exception_beats_important_block() {
 }
 
 #[test]
-fn v28_generic_exception_channel_carries_scoped_exceptions() {
-    // A2-M4: a scoped #@# against a GENERIC selector used to be
-    // subtracted from the specific map only — i.e. from
-    // nothing. The payload now carries a per-host suppression
-    // channel ("ge") the runtime applies to the combined list.
+fn generic_exception_channel_carries_scoped_exceptions() {
+    // The payload now carries a per-host suppression channel
+    // ("ge") the runtime applies to the combined list.
     let e = engine("##.ad-carousel\ndez.example#@#.ad-carousel");
     let (script, _, _) = e.build_cosmetic_script(150_000);
     assert!(
         script.contains("\"ge\":{\"dez.example\":[\".ad-carousel\"]}"),
         "{script:.400}"
     );
-    // A2-L4: an exclude-only generic rule suppresses itself on
-    // the hosts it spares, through the same channel.
     let e = engine("~hyper.example##.ad-carousel");
     let (script, _, _) = e.build_cosmetic_script(150_000);
     assert!(
@@ -1737,9 +1651,7 @@ fn v28_generic_exception_channel_carries_scoped_exceptions() {
 }
 
 #[test]
-fn v28_trailing_dot_fqdn_still_matches_anchored_rules() {
-    // A2-L6: host_of trims the trailing dot, so a dotted FQDN
-    // walks the same suffixes as its plain spelling.
+fn trailing_dot_fqdn_still_matches_anchored_rules() {
     let e = engine("||ads.example.com^$script");
     assert!(blocks(
         &e,
@@ -1750,9 +1662,7 @@ fn v28_trailing_dot_fqdn_still_matches_anchored_rules() {
 }
 
 #[test]
-fn v28_urls_equivalent_ignores_default_port_and_fragment() {
-    // A2-L8: main-frame determination must not be defeated by
-    // a spelled-out default port or a fragment.
+fn urls_equivalent_ignores_default_port_and_fragment() {
     use pico_core::core::shield::urls_equivalent;
     assert!(urls_equivalent(
         "https://example.com:443/watch?v=1",
@@ -1778,16 +1688,8 @@ fn v28_urls_equivalent_ignores_default_port_and_fragment() {
     ));
 }
 
-// ---------------------------------------------------------------------------
-// 0.41.1 — Front F F2: the generic scan length budget
-// ---------------------------------------------------------------------------
-
 #[test]
 fn generic_scan_reads_only_the_capped_prefix() {
-    // A generic rule's needle inside the cap still fires
-    // on a very long URL; the same needle past the cap
-    // no longer does (the documented trade); a
-    // host-anchored rule is unaffected by URL length.
     let e = engine("/needle-banner.js\n||ads.example.com^");
     let page = "https://www.example.org/";
     let pad = "a".repeat(20 * 1024);
@@ -1805,14 +1707,8 @@ fn generic_scan_reads_only_the_capped_prefix() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Revamp 05 (Shield area) — G1 includes, G4 conditionals, G3
-// $removeparam, G5 scriptlets, G7 $important, G9 suffixes,
-// G12 derived cosmetic budget
-// ---------------------------------------------------------------------------
-
 #[test]
-fn revamp05_if_conditionals_follow_the_pico_profile() {
+fn if_conditionals_follow_the_pico_profile() {
     // env_chromium=true and ext_ublock=true branches compile;
     // env_mobile / env_firefox / cap_html_filtering branches
     // do not, and their `!#else` twins do. Directives nest.
@@ -1891,7 +1787,7 @@ fn revamp05_if_conditionals_follow_the_pico_profile() {
 }
 
 #[test]
-fn revamp05_include_expansion_inlines_with_guards() {
+fn include_expansion_inlines_with_guards() {
     use pico_core::core::shield::expand_includes;
     let resolve = |name: &str| -> Option<String> {
         match name {
@@ -1930,7 +1826,7 @@ fn revamp05_include_expansion_inlines_with_guards() {
 }
 
 #[test]
-fn revamp05_removeparam_strips_named_params_only() {
+fn removeparam_strips_named_params_only() {
     let e = engine(
         "||tracker.example^$removeparam=utm_source\n\
          ||tracker.example^$removeparam=fbclid\n\
@@ -2007,7 +1903,7 @@ fn revamp05_removeparam_strips_named_params_only() {
 }
 
 #[test]
-fn revamp05_removeparam_exception_cancels_the_spec() {
+fn removeparam_exception_cancels_the_spec() {
     let e = engine("||tracker.example^$removeparam=ref\n@@||tracker.example/keep$removeparam=ref");
     let page = "https://news.example/";
     assert_eq!(
@@ -2033,7 +1929,7 @@ fn revamp05_removeparam_exception_cancels_the_spec() {
 }
 
 #[test]
-fn revamp05_scriptlet_second_wave_compiles() {
+fn scriptlet_second_wave_compiles() {
     let e = engine(
         "host.example##+js(nostif, /banner/, 500)\n\
          host.example##+js(aeld, click, track)\n\
@@ -2079,9 +1975,9 @@ fn revamp05_scriptlet_second_wave_compiles() {
 }
 
 #[test]
-fn revamp05_private_suffixes_split_parties() {
-    // blogspot / azurewebsites are private suffixes: two
-    // subdomains are DIFFERENT parties (revamp 05, G9 partial).
+fn private_suffixes_split_parties() {
+    // Blogspot / azurewebsites are private suffixes: two
+    // subdomains are DIFFERENT parties.
     assert_eq!(
         registrable_domain("alice.blogspot.com"),
         "alice.blogspot.com"
@@ -2103,7 +1999,7 @@ fn revamp05_private_suffixes_split_parties() {
 }
 
 #[test]
-fn revamp05_derived_cosmetic_budget_covers_and_floors() {
+fn derived_cosmetic_budget_covers_and_floors() {
     let e = full_engine();
     let derived = e.derived_cosmetic_budget();
     assert!(

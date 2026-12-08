@@ -35,7 +35,7 @@ pub const MAX_HREF_LEN: usize = 8192;
 pub const MAX_TITLE_CHARS: usize = 512;
 
 /// A social destination the user can open from Pico's branding
-/// surfaces (v15). An *enum*, never a URL: the wire carries only
+/// surfaces. An *enum*, never a URL: the wire carries only
 /// `telegram` or `youtube`, and Rust maps the variant to one of
 /// the two constant URLs below. No arbitrary URL string can cross
 /// IPC for this feature, and serde rejects unknown variants, so
@@ -53,18 +53,18 @@ impl SocialSite {
     /// two social URLs in the program (the user's own links).
     pub fn url(self) -> &'static str {
         match self {
-            SocialSite::Telegram => "https://t.me/iK4w4",
-            SocialSite::Youtube => "https://www.youtube.com/@iK4w4",
+            Self::Telegram => "https://t.me/iK4w4",
+            Self::Youtube => "https://www.youtube.com/@iK4w4",
         }
     }
 
     /// Parse the wire name (`telegram` / `youtube`) — used by the
     /// start-page action channel, which shares this enum
     /// discipline. Anything else returns `None`.
-    pub fn from_wire(name: &str) -> Option<SocialSite> {
+    pub fn from_wire(name: &str) -> Option<Self> {
         match name {
-            "telegram" => Some(SocialSite::Telegram),
-            "youtube" => Some(SocialSite::Youtube),
+            "telegram" => Some(Self::Telegram),
+            "youtube" => Some(Self::Youtube),
             _ => None,
         }
     }
@@ -100,14 +100,13 @@ pub enum Command {
     Back,
     Forward,
     Reload,
-    /// Polish F2 (UX): stop the active tab's load — the
-    /// controller Stop() behind one verb; the chrome's Esc
-    /// chain sends it last and the Reload button sends it
-    /// while the active tab is loading.
+    /// Stop the active tab's load — the controller Stop()
+    /// behind one verb; the chrome's Esc chain sends it
+    /// last and the Reload button sends it while the
+    /// active tab is loading.
     StopLoad,
-    /// Polish F19/A4: cycle relative to the FOCUSED tab (the
-    /// tab-strip arrow keys name their own tab), not the
-    /// active tab.
+    /// /A4: cycle relative to the FOCUSED tab (the tab-strip
+    /// arrow keys name their own tab), not the active tab.
     CycleTabFrom {
         tab: u64,
         dir: i32,
@@ -118,31 +117,31 @@ pub enum Command {
     /// Toggle the Shield (ad blocker) on/off. The new state is
     /// persisted; the shell re-renders from the next snapshot.
     ShieldToggle,
-    /// Toggle Lite Mode (v25) on/off. Persisted like the Shield's
+    /// Toggle Lite Mode on/off. Persisted like the Shield's
     /// flag; the shell re-renders from the next snapshot.
     LiteToggle,
-    /// Phone Teleport (v25): ask the app to resolve the active
+    /// Phone Teleport: ask the app to resolve the active
     /// tab's URL for the phone and answer (via the next snapshot)
     /// with the QR payload. A chrome command — the chrome page is
     /// privileged by construction, so unlike start-page actions
     /// this needs no extra gate.
     Teleport,
-    /// The Teleport panel was dismissed (v25): the app restores
+    /// The Teleport panel was dismissed: the app restores
     /// the plain chrome bounds and drops the payload.
     TeleportClose,
-    /// The panel's Copy button was used (v25): the clipboard work
+    /// The panel's Copy button was used: the clipboard work
     /// happens in the page; this command exists so the action is
     /// logged like every other teleport event.
     TeleportCopy,
-    /// Open the theme picker panel (v27). A chrome command like
+    /// Open the theme picker panel. A chrome command like
     /// Teleport's: the app opens the centered panel (closing
     /// Teleport's — the two panels are mutually exclusive) and
     /// the next snapshot carries the palette catalogue.
     Palette,
-    /// The theme picker was dismissed (v27): restore the plain
+    /// The theme picker was dismissed: restore the plain
     /// chrome bounds.
     PaletteClose,
-    /// Apply a palette by id (v27). The id is validated against
+    /// Apply a palette by id. The id is validated against
     /// the core palette table by the app; an unknown id is
     /// logged and ignored, never persisted.
     ThemeSet {
@@ -162,28 +161,26 @@ pub enum Command {
     /// the app restores the plain chrome bounds and drops the
     /// pending target.
     CtxClose,
-    /// The address-bar suggestions dropdown closed
-    /// (0.41.0): the app drops its chrome-rect extension
+    /// The address-bar suggestions dropdown closed:
+    /// the app drops its chrome-rect extension
     /// claim for the overlay. OPENING needs no command —
     /// it is implied by the `suggestions-query` nav body,
     /// whose answer push is what paints the dropdown.
     SuggestClose,
-    /// Open the managed history page (0.41.0) — the chrome
+    /// Open the managed history page — the chrome
     /// document's Ctrl+H. (Content-view Ctrl+H never
     /// reaches the chrome document; the app's accelerator
     /// registration forwards it as a shell event instead,
     /// the Ctrl+J choke point.)
     HistoryPage,
-    /// Open the tab strip's context menu (0.41.0,
-    /// Workstream C): a right-click on a tab. Carries the
-    /// tab id and the click point in window DIP — the app
-    /// builds the menu model (`core::tabcmd::tab_menu_items`),
-    /// positions the card (`core::layout::ctx_menu_pos`,
-    /// the content menu's geometry) and owns the open
-    /// state, exactly like the content context menu; the
-    /// snapshot carries it back for the chrome to draw.
-    /// The menu's PICKS are not commands: they cross as
-    /// `core::tabcmd` bodies (`move-step` /
+    /// Carries the tab id and the click point in window DIP —
+    /// the app builds the menu model
+    /// (`core::tabcmd::tab_menu_items`), positions the card
+    /// (`core::layout::ctx_menu_pos`, the content menu's
+    /// geometry) and owns the open state, exactly like the
+    /// content context menu; the snapshot carries it back for
+    /// the chrome to draw. The menu's PICKS are not commands:
+    /// they cross as `core::tabcmd` bodies (`move-step` /
     /// `open-in-new-pico`), the movable-tab vocabulary.
     TabMenuOpen {
         tab: u64,
@@ -191,11 +188,11 @@ pub enum Command {
         y: u32,
     },
     /// The tab strip's context menu was dismissed without
-    /// a pick (0.41.0): the app drops the stored menu and
+    /// a pick: the app drops the stored menu and
     /// restores the plain chrome bounds, like `CtxClose`.
     TabMenuClose,
     // Downloads commands are NOT chrome `Command`s since
-    // 0.34: every downloads verb on every surface travels
+    // Every downloads verb on every surface travels
     // as the canonical `{"kind":"dl", ...}` body and is
     // parsed by `core::dlcmd::parse_dl_body` (the chrome
     // transport's inherent gate is the handler split in
@@ -361,7 +358,7 @@ pub fn json_object_has_duplicate_keys(body: &str) -> bool {
                 None
             }
             _ => {
-                // number / true / false / null: runs to the
+                // Number / true / false / null: runs to the
                 // next structural delimiter.
                 while i < b.len() && !matches!(b[i], b',' | b'}' | b']') {
                     i += 1;
@@ -414,15 +411,10 @@ pub fn json_object_has_duplicate_keys(body: &str) -> bool {
     }
 }
 
-/// The strict envelope identity of a command body that
-/// arrived as a parsed `Value`: protocol version (absent = 1, anything else
-/// refused) and boot id bounds (1..=MAX_BOOT_LEN),
-/// exactly as [`parse_command`] enforces them inline.
-/// Through 0.41.0 the app-side envelope extraction for
-/// the dl/nav/tab command paths read `v`/`boot` with NO
-/// validation at all — `{"v":999,…}` executed and a
-/// 138-char boot id was accepted on those paths while
-/// the sibling path refused both.
+/// The strict envelope identity of a command body that arrived as a parsed
+/// `Value`: protocol version (absent = 1, anything else refused) and boot
+/// id bounds (1..=MAX_BOOT_LEN), exactly as [`parse_command`] enforces them
+/// inline.
 pub fn strict_envelope_id(value: &serde_json::Value) -> Option<(String, u64)> {
     if let Some(v) = value.get("v") {
         match v.as_u64() {
@@ -434,7 +426,7 @@ pub fn strict_envelope_id(value: &serde_json::Value) -> Option<(String, u64)> {
     if boot.is_empty() || boot.len() > MAX_BOOT_LEN {
         return None;
     }
-    let req = value.get("req").and_then(|r| r.as_u64())?;
+    let req = value.get("req").and_then(serde_json::Value::as_u64)?;
     Some((boot.to_string(), req))
 }
 
@@ -443,10 +435,10 @@ pub fn parse_command(body: &str) -> Result<Envelope, String> {
     if body.len() > MAX_COMMAND_BODY_BYTES {
         return Err(format!("command body too large ({} bytes)", body.len()));
     }
-    // a duplicate top-level
-    // key would be collapsed last-wins by the Value
-    // parse below, laundering a body the strict field
-    // checks never actually saw.
+    // A duplicate top-level key would be collapsed
+    // last-wins by the Value parse below, laundering
+    // a body the strict field checks never actually
+    // saw.
     if json_object_has_duplicate_keys(body) {
         return Err("duplicate key in command body".to_string());
     }
@@ -470,9 +462,9 @@ pub fn parse_command(body: &str) -> Result<Envelope, String> {
     }
     let req = value
         .get("req")
-        .and_then(|r| r.as_u64())
+        .and_then(serde_json::Value::as_u64)
         .ok_or("missing req id")?;
-    // reject unknown fields. The report
+    // Reject unknown fields. The report
     // parsers below deny unknown fields; commands did not —
     // the internally-tagged enum silently IGNORED extra keys,
     // so a sender could smuggle a field the handler never
@@ -524,8 +516,8 @@ pub fn parse_command(body: &str) -> Result<Envelope, String> {
             return Err("tab menu anchor out of range".to_string());
         }
     }
-    // Polish F19: the focused-tab cycle carries the same
-    // dir discipline as the active-tab cycle.
+    // The focused-tab cycle carries the same dir
+    // discipline as the active-tab cycle.
     if let Command::CycleTabFrom { dir, .. } = &cmd {
         if *dir != -1 && *dir != 1 {
             return Err("cycle dir out of range".to_string());
@@ -546,7 +538,7 @@ pub fn parse_command(body: &str) -> Result<Envelope, String> {
 /// Bounded dedupe set for `(boot, req)` pairs. When the chrome
 /// page reloads it picks a fresh boot id, which resets the set.
 ///
-/// a page that is *destroyed* (the watchdog's chrome
+/// A page that is *destroyed* (the watchdog's chrome
 /// recreation) is a different case from a page that reloads.
 /// Commands the dead page already queued can be delivered after
 /// its replacement has booted; without retirement they would be
@@ -574,7 +566,7 @@ const MAX_RETIRED_BOOTS: usize = 16;
 
 impl Dedupe {
     pub fn new(cap: usize) -> Self {
-        Dedupe {
+        Self {
             boot: String::new(),
             seen: HashSet::new(),
             order: VecDeque::new(),
@@ -609,9 +601,9 @@ impl Dedupe {
     /// `false` for duplicates — and always `false` for envelopes
     /// from a retired (destroyed) page generation.
     ///
-    /// a new boot id is adopted only when there
+    /// A new boot id is adopted only when there
     /// is no live boot, or when the envelope is the new
-    /// generation's `ready` handshake. The v27 rule adopted ANY
+    /// generation's `ready` handshake. The rule adopted ANY
     /// unseen boot, so a stale command queued by a chrome page
     /// that reloaded WITHOUT the watchdog (renderer recovery,
     /// DevTools reload) flipped the live boot and cleared the
@@ -677,7 +669,7 @@ pub fn parse_nav_note(body: &str) -> Option<NavNote> {
     if body.len() > MAX_NAV_BODY_BYTES {
         return None;
     }
-    // Family strictness parity (research 10 §3.4): deny
+    // Family strictness parity: deny
     // unknown fields and reject duplicate top-level keys,
     // like this parser's three sibling report parsers.
     if json_object_has_duplicate_keys(body) {
@@ -723,19 +715,13 @@ pub fn parse_nav_note(body: &str) -> Option<NavNote> {
 }
 
 /// The structural kind check behind the three report
-/// pre-filters: trim, require
-/// `{`, parse the JSON Value, and compare the `kind`
-/// field EXACTLY — the same shape as the action/dl
-/// prefilters (`looks_like_action`, `looks_like_dl_body`).
-/// Through 0.41.2 these three matched the compact
-/// substring `"kind":"shield_prune"`, so a
-/// whitespace-variant body (`{ "kind" : "shield_prune",
-/// … }`) — valid JSON the real parser would accept —
-/// routed differently from the compact spelling. The
-/// A1-2 property is preserved structurally: a nav note
-/// whose page TITLE contains the quoted words has kind
-/// `"nav"`, not the report kind, so it still cannot be
-/// misrouted into a report branch.
+/// pre-filters: trim, require `{`, parse the JSON Value, and
+/// compare the `kind` field EXACTLY — the same shape as the
+/// action/dl prefilters (`looks_like_action`,
+/// `looks_like_dl_body`). The property is preserved
+/// structurally: a nav note whose page TITLE contains the
+/// quoted words has kind `"nav"`, not the report kind, so it
+/// still cannot be misrouted into a report branch.
 fn looks_like_kind(body: &str, kind: &str) -> bool {
     if body.len() > MAX_NAV_BODY_BYTES {
         return false;
@@ -754,7 +740,7 @@ fn looks_like_kind(body: &str, kind: &str) -> bool {
 /// body claim to be a Shield prune report? Full validation is
 /// [`parse_shield_prune`]'s job.
 ///
-/// the check is the kind ASSIGNMENT,
+/// The check is the kind ASSIGNMENT,
 /// not the bare quoted word — a nav note whose page
 /// title happens to contain the quoted word
 /// "shield_prune" must not be routed into this branch
@@ -762,31 +748,26 @@ fn looks_like_kind(body: &str, kind: &str) -> bool {
 /// a misroute would swallow the note). The exact match
 /// also keeps it disjoint from `shield_pruned`.
 /// the check is structural now (see
-/// [`looks_like_kind`]) — whitespace-variant bodies
+/// `looks_like_kind`) — whitespace-variant bodies
 /// route the same as compact ones.
 pub fn looks_like_shield_prune(body: &str) -> bool {
     looks_like_kind(body, "shield_prune")
 }
 
-/// Cheap pre-filter for paint-ack bodies (revamp2): the
+/// Cheap pre-filter for paint-ack bodies: the
 /// presentation gate's proof report — see
 /// [`parse_paint_ack`]. Structural, like every sibling.
 pub fn looks_like_paint_ack(body: &str) -> bool {
     looks_like_kind(body, "paintack")
 }
 
-/// Validate a paint-ack report (revamp2):
-/// `{"kind":"paintack","epoch":N}` — the in-page
-/// double-`requestAnimationFrame` probe's answer to the
-/// shell's presentation gate (`core::visibility`). The
-/// body carries exactly one datum, the gate epoch the
-/// probe was armed with; the shell correlates it against
-/// its pending gate record and ignores anything stale.
-/// Like every content report it is a HINT, never a
-/// command: a page can forge one, and the worst a forged
-/// ack can do is release one retire early — the exact
-/// behaviour the pre-gate shell had on every switch.
-/// Returns the epoch for exactly this shape, else None.
+/// Validate a paint-ack report: `{"kind":"paintack","epoch":N}`
+/// — the in-page double-`requestAnimationFrame` probe's answer
+/// to the shell's presentation gate (`core::visibility`). The
+/// body carries exactly one datum, the gate epoch the probe was
+/// armed with; the shell correlates it against its pending gate
+/// record and ignores anything stale. Returns the epoch for
+/// exactly this shape, else None.
 pub fn parse_paint_ack(body: &str) -> Option<u64> {
     if body.len() > MAX_NAV_BODY_BYTES {
         return None;
@@ -803,30 +784,26 @@ pub fn parse_paint_ack(body: &str) -> Option<u64> {
     }
 }
 
-/// Cheap pre-filter for lite-chosen bodies
-/// the kind assignment present, same bound (see `looks_like_shield_prune`; structural
-/// since F5).
+/// Cheap pre-filter for lite-chosen bodies the kind assignment present, same bound
+/// (see `looks_like_shield_prune`; structural since F5).
 pub fn looks_like_lite_chosen(body: &str) -> bool {
     looks_like_kind(body, "lite_chosen")
 }
 
-/// Validate a lite-chosen report
-/// `{"kind":"lite_chosen"}` — the report carries NO payload
-/// beyond the fact itself (no URL, no selector, no counts), so
-/// there is nothing for a hostile page to smuggle through it.
-/// Like every content report it is a hint, never a command:
-/// the app gives it exactly one effect — the sending tab's
-/// chosen flag is set in the Lite runtime — and only when the
-/// sender is a live public content tab with Lite on. Returns
-/// false for anything that is not exactly this kind.
-/// Cheap pre-filter for lite-unchosen bodies (polish F6):
-/// the stale-designation release report, twin of
-/// [`looks_like_lite_chosen`].
+/// Validate a lite-chosen report `{"kind":"lite_chosen"}` — the
+/// report carries NO payload beyond the fact itself (no URL, no
+/// selector, no counts), so there is nothing for a hostile page
+/// to smuggle through it. Like every content report it is a
+/// hint, never a command: the app gives it exactly one effect —
+/// the sending tab's chosen flag is set in the Lite runtime —
+/// and only when the sender is a live public content tab with
+/// Lite on. Returns false for anything that is not exactly this
+/// kind.
 pub fn looks_like_lite_unchosen(body: &str) -> bool {
     looks_like_kind(body, "lite_unchosen")
 }
 
-/// Validate a lite-unchosen report (polish F6):
+/// Validate a lite-unchosen report:
 /// `{"kind":"lite_unchosen"}` — payload-free like its twin;
 /// the app honors it under the same sender discipline and
 /// clears the sending tab's chosen designation.
@@ -860,7 +837,7 @@ pub fn parse_lite_chosen(body: &str) -> bool {
     }
 }
 
-/// One measured prune-payload report (0.30): the scriptlet
+/// One measured prune-payload report: the scriptlet
 /// runtime's exact count of ad subtrees pruned in-page and
 /// their serialized byte total. Unlike [`PruneItem`] (a
 /// diagnostic hint worth only log lines), this report feeds
@@ -875,11 +852,11 @@ pub struct PrunedReport {
     pub events: u64,
 }
 
-/// Cheap pre-filter for measured prune reports (0.30): the
+/// Cheap pre-filter for measured prune reports: the
 /// kind assignment present, same bound as every content
-/// body (see `looks_like_shield_prune`
-/// for why the check is the assignment, not the word;
-/// structural since F5).
+/// body (see `looks_like_shield_prune` for why the
+/// check is the assignment, not the word; structural
+/// since F5).
 pub fn looks_like_shield_pruned(body: &str) -> bool {
     looks_like_kind(body, "shield_pruned")
 }
@@ -923,7 +900,7 @@ pub struct PruneItem {
     pub count: u64,
 }
 
-/// Parse a `shield_prune` IPC body (v23): the document-start
+/// Parse a `shield_prune` IPC body: the document-start
 /// scriptlet runtime reports how many ad properties it deleted,
 /// per property path, so the host can log proof the layer is
 /// working. This is a *diagnostic hint only*: pages can post
@@ -958,35 +935,27 @@ pub fn parse_shield_prune(body: &str) -> Option<Vec<PruneItem>> {
     }
     let mut out = Vec::with_capacity(raw.items.len());
     for item in raw.items {
-        // the path is page-controlled
-        // text that reaches pico.log verbatim. A JS property
-        // path never contains '?' or '#', so cut there — a
-        // forged "path" shaped like a URL can no longer carry
-        // its query (the classic secret carrier) into the log
-        // dressed as Shield telemetry.
+        // The path is page-controlled text that reaches
+        // pico.log verbatim.
         let path = item
             .p
             .split(['?', '#'])
             .next()
             .unwrap_or_default()
             .to_string();
-        // the cut above strips
-        // a URL's query/fragment, but a forged "path"
-        // shaped like a CREDENTIALED URL
-        // (`https://user:pass@host/…`) carries its secret
-        // in the authority — nothing to cut — and reached
-        // pico.log verbatim at the call site, breaking
-        // the redactor's stated law that no log line
-        // carries userinfo. An item whose path is a URL
-        // with userinfo is dropped whole. (A bare URL
-        // path without userinfo stays what 0.32.1 made
-        // it: cut at the query, logged — it carries no
-        // credential.)
+        // The cut above strips a URL's query/fragment, but a
+        // forged "path" shaped like a CREDENTIALED URL
+        // (`https://user:pass@host/…`) carries its secret in
+        // the authority — nothing to cut — and reached
+        // pico.log verbatim at the call site, breaking the
+        // redactor's stated law that no log line carries
+        // userinfo. An item whose path is a URL with userinfo
+        // is dropped whole.
         let has_url_userinfo = path
             .split_once("://")
             .is_some_and(|(_, rest)| rest.split('/').next().unwrap_or(rest).contains('@'));
-        // the `://` check above
-        // misses CREDENTIAL-SHAPED HEADS with no scheme —
+        // The `://` check above misses CREDENTIAL-SHAPED
+        // HEADS with no scheme —
         // `user:pass@evil.example`, `//user:pass@…`,
         // `a:b@…` all carry the same secret in the same
         // place and reached the log verbatim. Drop any
@@ -1008,7 +977,7 @@ pub fn parse_shield_prune(body: &str) -> Option<Vec<PruneItem>> {
             || path.len() > 256
             || has_url_userinfo
             || has_credential_head
-            || path.chars().any(|c| c.is_control())
+            || path.chars().any(char::is_control)
         {
             continue;
         }
@@ -1081,8 +1050,6 @@ mod tests {
 
     #[test]
     fn ctx_pick_parses_for_every_whitelisted_id() {
-        // The whole menu table round-trips: any id the model
-        // can emit is a parseable pick.
         for id in super::super::ctxmenu::CTX_IDS {
             let body = format!(r#"{{"v":1,"boot":"b","req":1,"t":"ctx_pick","id":"{id}"}}"#);
             let env = parse_command(&body).expect("whitelisted id parses");

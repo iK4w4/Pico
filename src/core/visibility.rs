@@ -1,81 +1,13 @@
-//! Tab visibility sequencing (0.41.3; presentation gate
-//! revamp2) — the pure plan behind the shell's view
-//! show/hide/destroy calls.
-//!
-//! The witnessed defect: switching, opening or closing a
-//! tab flashed a black/blank frame for about one frame on
-//! Windows. 0.41.3 fixed the CALL ORDER (show before hide,
-//! activate the successor before removing the closing tab,
-//! reveal a fresh tab on its first load). The user's PC
-//! witness after 0.41.3 + the first revamp: the flash
-//! SURVIVED. The revamp2 research (10 reports,
-//! `pico-revamp2/research/`) found why, in primary sources:
-//!
-//! 1. Presentation does not happen in Pico's process. A
-//!    tab switch runs on three clocks — Pico's UI thread,
-//!    the WebView2 browser process (composition), and DWM
-//!    (vsync) — and the 0.41.3 "deferred" retire was one
-//!    event-loop turn on the FIRST clock (microseconds to
-//!    ~1 ms), while the shown controller presents on the
-//!    SECOND clock's schedule (up to a vsync or more
-//!    later). Whenever the retire won that race, no
-//!    controller was presenting for at least one frame.
-//!    There is NO frame-presented event anywhere in the
-//!    WebView2 API (census of the pinned webview2-com-sys
-//!    0.38.2 bindings: zero `Presented`/`FramePresented`).
-//! 2. What paints black is the target view's own container
-//!    HWND (wry class `WRY_WEBVIEW`, NULL background brush,
-//!    never painted by anyone): `ShowWindow` puts it into
-//!    DWM composition immediately, before the WebView
-//!    compositor commits anything into it. The shell now
-//!    paints that container's erase background with the
-//!    theme surface colour, so the pre-commit interval
-//!    shows the theme colour, never pure black.
-//! 3. wry's `set_visible` couples `ShowWindow` with
-//!    `controller.SetIsVisible`. Hiding via `SetIsVisible
-//!    (false)` stops the controller rendering and lets
-//!    WebView2 purge caches (Microsoft's IsVisible
-//!    remarks), so a re-shown tab may have NO retained
-//!    frame. Tauri shipped this exact coupling, got the
-//!    white-flash regression (tauri #9393), and reverted
-//!    it, citing Microsoft's guidance that IsVisible is
-//!    for minimize/restore. The shell therefore hides tab
-//!    views by HWND ONLY (`ShowWindow`), leaving every
-//!    live controller `IsVisible = true` so its surface
-//!    stays alive; the real `SetIsVisible(false)` lands
-//!    only after a long grace delay on tabs that STAY
-//!    hidden (see [`real_hide_fires`]).
-//! 4. `close_tab` dropped the closing (still-visible)
-//!    view synchronously in the close turn — `Close()` is
-//!    documented synchronous, and destroying the only
-//!    certainly-presenting surface forces a parent
-//!    background repaint of the whole content rect.
-//!    This exact bug is documented elsewhere (bug
-//!    reports 1247137 and 1159827; the remedy named
-//!    there: keep the closed tab around until the tab
-//!    being switched to is ready), and other shells hand
-//!    closed contents to a deferred destroyer. The shell now parks closed views in a
-//!    graveyard and destroys them only once hidden and
-//!    their successor has presented (see
-//!    [`graveyard_destroy_due`]).
-//!
-//! The mechanism this module adds is the actual
-//! presentation-proof rule — the one 0.41.3 quoted but
-//! did not implement. The reference tab switcher's
-//! header: "we don't unload the old
-//! tab until the next MozAfterPaint event" — the old tab
-//! is unloaded on PRESENTATION PROOF, not on a timer or a
-//! turn count. WebView2 has no MozAfterPaint; the proof
-//! substitute is an in-page double-`requestAnimationFrame`
-//! ack: rAF callbacks only advance while the compositor
-//! is producing frames for a view that is rendering for
-//! display, so the ack certifies "this view is
-//! presenting" in a way no navigation event can. The
-//! gate's fallbacks are a multi-frame floor and a short
-//! bounded timeout in the 400 ms switch-timeout
-//! shape, after which the retire proceeds onto
-//! the target's (theme-painted) surface and the log
-//! records a gate-timeout — measured, never silent.
+//! WebView2 has no MozAfterPaint; the proof substitute is an
+//! in-page double-`requestAnimationFrame` ack: rAF callbacks
+//! only advance while the compositor is producing frames for a
+//! view that is rendering for display, so the ack certifies
+//! "this view is presenting" in a way no navigation event can.
+//! The gate's fallbacks are a multi-frame floor and a short
+//! bounded timeout in the 400 ms switch-timeout shape, after
+//! which the retire proceeds onto the target's (theme-painted)
+//! surface and the log records a gate-timeout — measured, never
+//! silent.
 //!
 //! This module decides; it never touches a WebView.
 
@@ -96,28 +28,16 @@ pub enum PaintState {
     /// view and nothing can ever be shown for it (until a
     /// retry builds one — a retry-built view is `Fresh`).
     NoView,
-    /// The view exists but its first load has not started:
-    /// it must wait for its first load event before it is
-    /// shown. (Since revamp2 the controller is told it is
-    /// visible from birth, so it composes its first frame
-    /// while its HWND is still hidden — but the reveal
-    /// still waits for the load event: "load started" is
-    /// the earliest honest eligibility signal, exactly as
-    /// in 0.41.3.)
+    /// The view exists but its first load has not started: it
+    /// must wait for its first load event before it is shown.
     Fresh,
-    /// The view exists and its load has started: eligible
-    /// to show immediately on activation. Naming honesty
-    /// (revamp 01 G3, kept): "painted" means LOAD STARTED
-    /// — eligible to show — not "a frame has been
-    /// presented". No WebView2 navigation event certifies
-    /// a presented frame, and a hidden view's retained
-    /// frame can regress (evicted under memory pressure)
-    /// without any signal. That is precisely why the
-    /// retire is no longer trusted to a turn count: the
-    /// presentation gate ([`gate_ack_verdict`]) re-proves
-    /// presentation at every switch, so the latch's
-    /// optimism can cost at most the gate's timeout,
-    /// never a black frame.
+    /// The view exists and its load has started: eligible to
+    /// show immediately on activation. Naming honesty:
+    /// "painted" means LOAD STARTED — eligible to show — not "a
+    /// frame has been presented". No WebView2 navigation event
+    /// certifies a presented frame, and a hidden view's
+    /// retained frame can regress (evicted under memory
+    /// pressure) without any signal.
     Painted,
 }
 
@@ -150,11 +70,8 @@ pub enum VisStep {
     RetireOthersImmediate,
 }
 
-/// The activation plan for `target`, from the tabs' view
-/// facts in tab-vec order. The plan is order-independent by
-/// construction — that is the point: through 0.41.2 the
-/// outcome depended on whether the target sat before or
-/// after the current tab in the vec.
+/// The activation plan for `target`, from the tabs' view facts
+/// in tab-vec order.
 ///
 /// - Target not in `facts`: no steps (the shell refuses
 ///   unknown tabs before planning; the empty plan keeps
@@ -178,32 +95,6 @@ pub fn activation_plan(facts: &[TabViewFact], target: u64) -> Vec<VisStep> {
 /// The reveal plan for a reveal-pending tab whose first
 /// load event (Started or Finished), or whose navigation
 /// failure resolution, has arrived.
-///
-/// - The tab is the ACTIVE tab and has a view: show it now
-///   and retire the others through the presentation gate —
-///   the same shape as a painted activation. Gated, not
-///   deferred-by-a-turn, for the reason the module doc
-///   gives: at load Started the fresh controller has been
-///   told to present its themed background and first
-///   paint, but has not necessarily presented yet; the old
-///   view stays up until the fresh one PROVES it is
-///   presenting (or the gate's bounded timeout rules the
-///   wait over), and the worst case in between is two
-///   views stacked with the fresh one on its correct
-///   bounds (layout ran at activation), never an empty
-///   region.
-/// - The tab is NOT active (its load started while it sat
-///   in the background — it was switched away from while
-///   pending, or was never activated): no steps. The tab
-///   stops being reveal-pending (the shell clears the
-///   flag) and is an ordinary background tab from here:
-///   a later activation shows it under
-///   [`activation_plan`]'s painted arm. Its load has
-///   started, so it is no longer `Fresh` by the time any
-///   later plan is made.
-/// - The tab has no view or is unknown: no steps (a failed
-///   tab's activation already retired the others
-///   immediately; there is nothing to reveal).
 pub fn reveal_plan(facts: &[TabViewFact], tab: u64, is_active: bool) -> Vec<VisStep> {
     if !is_active {
         return Vec::new();
@@ -219,21 +110,17 @@ pub fn reveal_plan(facts: &[TabViewFact], tab: u64, is_active: bool) -> Vec<VisS
     }
 }
 
-/// The successor an ACTIVE tab's close activates, from the
-/// tab ids in vec order and the closing tab's id: the tab
-/// that slides into the closing tab's index (its right
-/// neighbour), or — when the closing tab was last — the
-/// new last tab (its left neighbour). `None` when the
-/// closing tab is unknown or is the only tab (the caller
-/// adopts the parked spare or creates the replacement
-/// start tab in that case, then activates THAT under the
-/// fresh-tab rules). This is exactly the pre-0.41.3 shell
-/// arithmetic (`tabs[idx.min(len - 1)]` after removal),
-/// stated purely so the close path can ask BEFORE anything
-/// is removed. The shell feeds it the NON-PARKED tab ids:
-/// the parked spare is not a tab the user can land on by
-/// closing another one (it is adopted explicitly, by the
-/// last-tab path only).
+/// The successor an ACTIVE tab's close activates, from the tab
+/// ids in vec order and the closing tab's id: the tab that
+/// slides into the closing tab's index (its right neighbour),
+/// or — when the closing tab was last — the new last tab (its
+/// left neighbour). `None` when the closing tab is unknown or
+/// is the only tab (the caller adopts the parked spare or
+/// creates the replacement start tab in that case, then
+/// activates THAT under the fresh-tab rules). The shell feeds
+/// it the NON-PARKED tab ids: the parked spare is not a tab the
+/// user can land on by closing another one (it is adopted
+/// explicitly, by the last-tab path only).
 pub fn successor_after_close(ids: &[u64], closing: u64) -> Option<u64> {
     let idx = ids.iter().position(|&id| id == closing)?;
     let remaining: Vec<u64> = ids.iter().copied().filter(|&id| id != closing).collect();
@@ -243,22 +130,14 @@ pub fn successor_after_close(ids: &[u64], closing: u64) -> Option<u64> {
     Some(remaining[idx.min(remaining.len() - 1)])
 }
 
-/// The reveal watchdog's bound: how long a fresh ACTIVE
-/// tab may sit reveal-pending before the shell stops
-/// waiting for its first load event and reveals it anyway.
-/// The pattern is the 400 ms switch-timeout pattern,
-/// scaled for Pico's reality: the reference switcher
-/// caps the wait at 400 ms and falls back to a spinner;
-/// Pico's links are far slower (~300 kbps) and its fallback
-/// surface is the view's themed background, so the bound is
-/// generous — seconds, not milliseconds. Set too tight it
-/// would reintroduce the background-frame flash the 0.41.3
-/// sequencing exists to kill; at this bound the only tabs
-/// it fires for are ones whose navigation never started
-/// AND never settled (no page-load event, no verdict) —
-/// the stuck-UI case, where the previous page would
-/// otherwise stay on screen indefinitely under a strip
-/// that names the new tab active.
+/// The reveal watchdog's bound: how long a fresh ACTIVE tab may
+/// sit reveal-pending before the shell stops waiting for its
+/// first load event and reveals it anyway. The pattern is the
+/// 400 ms switch-timeout pattern, scaled for Pico's reality:
+/// the reference switcher caps the wait at 400 ms and falls
+/// back to a spinner; Pico's links are far slower (~300 kbps)
+/// and its fallback surface is the view's themed background, so
+/// the bound is generous — seconds, not milliseconds.
 pub const REVEAL_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// The reveal watchdog's verdict when its timer fires for
@@ -276,31 +155,15 @@ pub fn reveal_watchdog_fires(still_pending: bool, is_active: bool, has_view: boo
 }
 
 // ---------------------------------------------------------------------------
-// The presentation gate (revamp2)
+// The presentation gate
 // ---------------------------------------------------------------------------
 
-/// The gate's floor: the minimum time a shown target must
-/// have had before ANY release — ack or not — may retire
-/// the old views. A multi-frame floor (at 165 Hz a frame
-/// is ~6 ms; at 60 Hz ~17 ms): an ack that returns faster
-/// than this proved the pipeline is alive but not that a
-/// frame boundary has passed since the show, so the
-/// release waits out the remainder on the floor timer.
-/// 50 ms is imperceptible as a hold on the old page and
-/// covers ~3 frames at 60 Hz, ~8 at 165 Hz.
 pub const GATE_FLOOR: Duration = Duration::from_millis(50);
 
-/// The gate's bound: how long the old views may be held
-/// for a target that never proves presentation (a busy
-/// or dead document, a PDF surface, a probe that could
-/// not run). The switch timeout is 400 ms;
-/// Pico takes the same figure — long enough that a
-/// healthy view essentially always acks first, short
-/// enough that the fallback (retire onto the target's
-/// theme-painted surface) is a beat, not a hang. A
-/// release at this bound is logged as a gate-timeout:
-/// the PC-witness channel that proves or refutes the
-/// gate on the user's machine.
+/// The switch timeout is 400 ms; Pico takes the same figure —
+/// long enough that a healthy view essentially always acks
+/// first, short enough that the fallback (retire onto the
+/// target's theme-painted surface) is a beat, not a hang.
 pub const GATE_TIMEOUT: Duration = Duration::from_millis(400);
 
 /// The one pending gate, as the shell holds it: the tab
@@ -321,13 +184,7 @@ pub struct PendingGate {
 /// What a paint ack does to the pending gate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AckVerdict {
-    /// The ack is the current gate's own and the floor
-    /// has passed: release the retire now.
     Release,
-    /// The ack is the current gate's own but arrived
-    /// before the floor: the target IS presenting; hold
-    /// the retire until the floor (the shell arms the
-    /// floor timer; the release kind stays Ack).
     WaitForFloor,
     /// No pending gate, or the ack names another tab or
     /// a superseded epoch: a stale proof — it must do
@@ -370,16 +227,14 @@ pub enum GateRelease {
     Timeout,
 }
 
-/// The gate timer's verdict when it fires (the shell arms
-/// it at [`GATE_TIMEOUT`] on every show, and at the floor
-/// after an early ack). A timer whose epoch no longer
-/// matches the pending record was superseded and does
-/// nothing. `acked` is the pending record's own flag: an
-/// acked gate releases as [`GateRelease::Ack`] once the
-/// floor has passed; an un-acked gate releases as
-/// [`GateRelease::Timeout`] only at the full bound —
-/// never early, so a slow-but-alive view gets its whole
-/// window to prove itself.
+/// The gate timer's verdict when it fires (the shell arms it at
+/// [`GATE_TIMEOUT`] on every show, and at the floor after an
+/// early ack). `acked` is the pending record's own flag: an
+/// acked gate releases as [`GateRelease::Ack`] once the floor
+/// has passed; an un-acked gate releases as
+/// [`GateRelease::Timeout`] only at the full bound — never
+/// early, so a slow-but-alive view gets its whole window to
+/// prove itself.
 pub fn gate_timer_verdict(
     pending: Option<PendingGate>,
     epoch: u64,
@@ -399,22 +254,13 @@ pub fn gate_timer_verdict(
     None
 }
 
-/// What a gate TIMEOUT should do before releasing. The
-/// one case a plain release wastes: a view that has
-/// NEVER presented in its life may be in WebView2's
-/// created-in-background blank state (WebView2Feedback
-/// #1077 — Microsoft's own root cause: visibility state
-/// not propagated for created-while-hidden controls; the
-/// prescribed workaround is a visibility toggle AFTER
-/// navigation completes). Pico creates every view hidden,
-/// so a first-presentation timeout earns exactly ONE
-/// toggle + re-probe + fresh gate window. A view that
-/// has presented before, or one that already spent its
+/// What a gate TIMEOUT should do before releasing. Pico creates
+/// every view hidden, so a first-presentation timeout earns
+/// exactly ONE toggle + re-probe + fresh gate window. A view
+/// that has presented before, or one that already spent its
 /// re-assert, releases at once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TimeoutAction {
-    /// Retire the old views now (onto the target's
-    /// theme-painted surface) and log the gate-timeout.
     Release,
     /// Toggle the target's controller visibility once,
     /// re-probe, and give the gate one more window.
@@ -430,17 +276,14 @@ pub fn gate_timeout_action(presented_once: bool, reasserted: bool) -> TimeoutAct
 }
 
 // ---------------------------------------------------------------------------
-// The close graveyard (revamp2)
+// The close graveyard
 // ---------------------------------------------------------------------------
 
-/// How many closed views the graveyard may hold before
-/// the shell force-drains its oldest HIDDEN entries.
-/// Rapid closes supersede each other's gates, so releases
-/// can be starved by continuous switching; the cap keeps
-/// the parked renderers bounded. An entry whose view is
-/// still HWND-shown is never force-drained (destroying a
-/// presenting surface is the defect being fixed) — the
-/// cap yields until the next gate release hides it.
+/// How many closed views the graveyard may hold before the
+/// shell force-drains its oldest HIDDEN entries. Rapid closes
+/// supersede each other's gates, so releases can be starved by
+/// continuous switching; the cap keeps the parked renderers
+/// bounded.
 pub const GRAVEYARD_CAP: usize = 4;
 
 /// Whether the graveyard holds more than it may.
@@ -471,7 +314,7 @@ pub fn graveyard_destroy_due(view_hidden: bool, handover_settled: bool) -> bool 
 }
 
 // ---------------------------------------------------------------------------
-// The delayed real hide (revamp2)
+// The delayed real hide
 // ---------------------------------------------------------------------------
 
 /// The grace delay after a tab's HWND hide before the
@@ -501,7 +344,7 @@ pub fn real_hide_fires(seq_matches: bool, hwnd_shown: bool, is_active: bool, par
 }
 
 // ---------------------------------------------------------------------------
-// The spare pool (revamp2)
+// The spare pool
 // ---------------------------------------------------------------------------
 
 /// Whether the parked spare may be adopted by a new-tab
@@ -532,9 +375,8 @@ mod tests {
 
     #[test]
     fn switch_right_shows_before_any_retire() {
-        // Current tab 1, target 3 sits AFTER it in the vec —
-        // the order that flashed through 0.41.2. The plan
-        // shows the target first and gates every hide.
+        // The plan shows the target first and gates every
+        // hide.
         let facts = painted(&[1, 2, 3]);
         assert_eq!(
             activation_plan(&facts, 3),
@@ -555,9 +397,6 @@ mod tests {
 
     #[test]
     fn fresh_tab_is_reveal_pending_and_retires_nobody() {
-        // A fresh target (just built, first load not yet
-        // started): no show, no retire — the old view stays
-        // on screen until the reveal.
         let mut facts = painted(&[1, 2]);
         facts.push(fact(3, PaintState::Fresh));
         assert_eq!(
@@ -694,9 +533,6 @@ mod tests {
 
     #[test]
     fn gate_ack_before_the_floor_waits_for_it() {
-        // The proof arrived — the target IS presenting —
-        // but a frame boundary since the show is not yet
-        // guaranteed; the release waits out the floor.
         assert_eq!(
             gate_ack_verdict(gate(2, 7), 2, 7, Duration::from_millis(5)),
             AckVerdict::WaitForFloor
@@ -710,9 +546,6 @@ mod tests {
     #[test]
     fn gate_ack_from_a_superseded_switch_is_ignored() {
         // Rapid A→B→C: the pending record is C's (epoch 3).
-        // B's late ack (epoch 2) must NOT release C's gate —
-        // it would retire the views against a proof about
-        // the wrong tab.
         let pending = gate(3, 3);
         assert_eq!(
             gate_ack_verdict(pending, 2, 2, GATE_TIMEOUT),
@@ -761,8 +594,6 @@ mod tests {
             gate_timer_verdict(gate(2, 7), 7, false, GATE_TIMEOUT),
             Some(GateRelease::Timeout)
         );
-        // The whole window is the slow view's chance to
-        // prove itself: at the floor, un-acked, no release.
         assert_eq!(gate_timer_verdict(gate(2, 7), 7, false, GATE_FLOOR), None);
         assert_eq!(
             gate_timer_verdict(gate(2, 7), 7, false, Duration::from_millis(399)),
@@ -792,10 +623,7 @@ mod tests {
         // that has never presented earns one visibility
         // toggle + re-probe before the gate gives up.
         assert_eq!(gate_timeout_action(false, false), TimeoutAction::Reassert);
-        // Already re-asserted once: release.
         assert_eq!(gate_timeout_action(false, true), TimeoutAction::Release);
-        // A view that HAS presented before (an ordinary
-        // switch-back): no toggle games, release at once.
         assert_eq!(gate_timeout_action(true, false), TimeoutAction::Release);
         assert_eq!(gate_timeout_action(true, true), TimeoutAction::Release);
     }

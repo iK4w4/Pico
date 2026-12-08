@@ -1,6 +1,3 @@
-//! 0.41.0 — the JS/Rust nav pair test, in the dl_pair
-//! pattern (0.34 Law 3).
-//!
 //! `core::navcmd::NAV_COMMANDS` is the SINGLE vocabulary
 //! for every bookmarks/history command on every surface,
 //! and the JS in `assets/chrome.html`, `assets/start.html`

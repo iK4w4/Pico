@@ -1,4 +1,4 @@
-//! WinHTTP transport for the download manager (0.32).
+//! WinHTTP transport for the download manager.
 //!
 //! Generalizes the public sibling's `winhttp_get` (the Shield's
 //! list download, HTTPS-only and buffered) into the two calls
@@ -147,7 +147,7 @@ pub struct ProbeResult {
 /// - Anything that is not http/https, has no host, or has a
 ///   non-numeric / out-of-range port is refused (`None`).
 fn split_url(url: &str) -> Option<(bool, String, u16, String)> {
-    // a raw control, space or DEL anywhere in the
+    // A raw control, space or DEL anywhere in the
     // URL is refused here, at the one choke point every fetch
     // and every redirect hop passes through. Legitimate URLs
     // percent-encode these; a raw CR/LF reaching
@@ -156,11 +156,11 @@ fn split_url(url: &str) -> Option<(bool, String, u16, String)> {
     if url.bytes().any(|b| b <= 0x20 || b == 0x7f) {
         return None;
     }
-    // the scheme comparison is
-    // case-insensitive — the core's gate accepts `HTTPS://…`
-    // (schemes are case-insensitive per RFC 3986), and a
-    // transport that only strips the lowercase spellings
-    // refused or mangled such URLs instead of fetching them.
+    // The scheme comparison is case-insensitive — the core's
+    // gate accepts `HTTPS://…` (schemes are case-insensitive
+    // per RFC 3986), and a transport that only strips the
+    // lowercase spellings refused or mangled such URLs
+    // instead of fetching them.
     let (scheme, rest) = url.split_once("://")?;
     let secure = if scheme.eq_ignore_ascii_case("https") {
         true
@@ -242,10 +242,6 @@ fn resolve_redirect(current: &str, location: &str) -> Option<String> {
     if location.is_empty() {
         return None;
     }
-    // Absolute targets: http/https (any case) taken as-is;
-    // any OTHER scheme is refused outright — through 0.32 a
-    // `FTP://…`-style target fell through to the relative
-    // path glue and produced a mangled same-host URL.
     let head = location.split(['/', '?', '#']).next().unwrap_or("");
     if let Some((scheme, _)) = head.split_once(':') {
         let valid_scheme = !scheme.is_empty()
@@ -275,7 +271,7 @@ fn resolve_redirect(current: &str, location: &str) -> Option<String> {
             format!("[{host}]:{port}")
         }
     } else if port == default_port {
-        host.clone()
+        host
     } else {
         format!("{host}:{port}")
     };
@@ -315,8 +311,6 @@ const CAPTURED_HEADERS: [&str; 7] = [
     "Last-Modified",
     "Accept-Ranges",
     "Content-Disposition",
-    // Revamp 04, R5: the manager floors its retry delay at
-    // a 429/503's Retry-After (RFC 9110 §10.2.3).
     "Retry-After",
 ];
 
@@ -427,14 +421,14 @@ impl OpenResponse {
     /// Stream the body through `sink` in ≤ 64 KiB chunks,
     /// consulting `should_stop` before every read.
     ///
-    /// STALL FLOOR: the WinHTTP
-    /// timeouts are per-OPERATION (30 s receive), so a server
-    /// dribbling a byte every ~29 s held a worker forever.
-    /// A window of [`STALL_WINDOW_SECS`] that delivers less
-    /// than [`STALL_MIN_BYTES`] aborts the transfer as
-    /// stalled. The floor (~136 bit/s) sits far below any
-    /// real link — the user's own connection is ~300 kbit/s
-    /// — so it can only trip on a drip, never on slowness.
+    /// STALL FLOOR: the WinHTTP timeouts are per-OPERATION
+    /// (30 s receive), so a server dribbling a byte every ~29
+    /// s held a worker forever. A window of
+    /// [`STALL_WINDOW_SECS`] that delivers less than
+    /// [`STALL_MIN_BYTES`] aborts the transfer as stalled.
+    /// The floor (~136 bit/s) sits far below any real link —
+    /// the user's own connection is ~300 kbit/s — so it can
+    /// only trip on a drip, never on slowness.
     fn stream(
         self,
         should_stop: &dyn Fn() -> bool,
@@ -585,7 +579,7 @@ fn open_request(
         // Segment fetches carry a tighter receive timeout
         // (Fix 2 — see
         // SEGMENT_RECEIVE_TIMEOUT_MS). Checked fail-closed in
-        // the P1-15 style, like the redirect policy above: a
+        // the style, like the redirect policy above: a
         // timeout that silently did not apply would quietly
         // restore the 30 s pause latency this exists to cut.
         if let Some(timeout_ms) = receive_timeout_ms {
@@ -674,9 +668,9 @@ fn open_request(
 #[cfg(windows)]
 fn open_session() -> Result<WinHttpHandle, FetchError> {
     use windows_sys::Win32::Networking::WinHttp::*;
-    // REMASTER 05-F1: the UA derives from the single
-    // version constant — a hardcoded copy here already
-    // drifted once in the sibling binding.
+    // The UA derives from the single version constant
+    // — a hardcoded copy here already drifted once in
+    // the sibling binding.
     let ua_w = wide(&format!("Pico/{}", pico_core::core::DISPLAY_VERSION));
     // SAFETY: the agent string buffer outlives the call; null
     // proxy parameters are the documented "default proxy"
@@ -723,17 +717,9 @@ fn origin_form(secure: bool, host: &str, port: u16) -> String {
     }
 }
 
-/// Scope a `Referer` for one hop: the full
-/// value goes only to the referer's own origin (scheme, host,
-/// port — the comparison `If-Range` now uses too); any other
-/// hop receives the origin form alone, the way browsers behave
-/// under strict-origin-when-cross-origin. Through 0.35.1 the
-/// full page URL — path and query included — was re-sent to
-/// every redirect target and to a refresh-link's new host, so
-/// a token carried in the page's query leaked to third-party
-/// CDNs. The host still reaches the hop, which is what
-/// referer-gated download hosts actually check. An
-/// unparseable referer is omitted, never sent raw.
+/// The host still reaches the hop, which is what referer-gated
+/// download hosts actually check. An unparseable referer is
+/// omitted, never sent raw.
 fn scoped_referer(referer: &str, hop_url: &str) -> Option<String> {
     let (r_secure, r_host, r_port, _) = split_url(referer)?;
     match split_url(hop_url) {
@@ -746,12 +732,8 @@ fn scoped_referer(referer: &str, hop_url: &str) -> Option<String> {
     }
 }
 
-/// Headers for one hop: Cookie (recomputed for THIS hop's URL),
-/// plus Range / If-Range when the request carries them, plus
-/// the caller's `Referer`, origin-scoped per hop (0.33 sent it
-/// in full on every hop; scoped it — see
-/// `scoped_referer`). The referer value is never logged here
-/// (or anywhere) — headers are not log data.
+/// The referer value is never logged here (or anywhere) —
+/// headers are not log data.
 fn hop_headers(
     cookie_for: &dyn Fn(&str) -> Option<String>,
     referer: Option<&str>,
@@ -806,15 +788,13 @@ fn facts_from(status: u16, headers: &[(String, String)], ranged: bool) -> ProbeF
         None => get("Content-Length").and_then(|v| v.trim().parse::<u64>().ok()),
     };
     let accept_ranges = (ranged && status == 206 && content_range.is_some())
-        || get("Accept-Ranges")
-            .map(|v| v.trim().eq_ignore_ascii_case("bytes"))
-            .unwrap_or(false);
+        || get("Accept-Ranges").is_some_and(|v| v.trim().eq_ignore_ascii_case("bytes"));
     ProbeFacts {
         status,
         total,
         accept_ranges,
-        etag: get("ETag").map(|v| v.to_string()),
-        last_modified: get("Last-Modified").map(|v| v.to_string()),
+        etag: get("ETag").map(std::string::ToString::to_string),
+        last_modified: get("Last-Modified").map(std::string::ToString::to_string),
     }
 }
 
@@ -826,12 +806,8 @@ fn disposition_of(headers: &[(String, String)]) -> Option<String> {
 }
 
 /// Follow one hop's redirect: bump the counter (cap enforced),
-/// resolve the Location, and return the next URL. An
-/// https → http DOWNGRADE is refused
-/// through 0.32 the follower took any absolute target as-is,
-/// so a secure download could be bounced onto plaintext —
-/// non-secure cookies and the file bytes themselves riding
-/// the downgrade. Upgrades (http → https) stay welcome.
+/// resolve the Location, and return the next URL. Upgrades
+/// (http → https) stay welcome.
 fn next_hop(
     current: &str,
     location: Option<&str>,
@@ -884,10 +860,6 @@ pub fn probe(
     let mut head: Option<HeadAnswer> = None;
     let mut head_failed = false;
     loop {
-        // the probe honors the task's
-        // stop control between hops — through 0.32 a pause or
-        // cancel during probing waited out the whole redirect
-        // chain (up to 10 hops × per-hop timeouts, twice).
         if should_stop() {
             return Err(FetchError::Stopped);
         }
@@ -928,13 +900,13 @@ pub fn probe(
                 .iter()
                 .any(|(n, _)| n.eq_ignore_ascii_case("Content-Length"));
             let head_is_final = status == 200 && has_length && facts.accept_ranges;
-            // a HEAD claiming
-            // Content-Length 0 is NOT final either — a hostile
-            // or buggy server answering that for a non-empty
-            // resource made the manager "complete" a 0-byte
-            // file without ever issuing a GET. The ranged
-            // probe cross-checks: a truly empty file answers
-            // it consistently (200 with length 0, or 416).
+            // A HEAD claiming Content-Length 0 is NOT final
+            // either — a hostile or buggy server answering
+            // that for a non-empty resource made the manager
+            // "complete" a 0-byte file without ever issuing a
+            // GET. The ranged probe cross-checks: a truly
+            // empty file answers it consistently (200 with
+            // length 0, or 416).
             let head_unusable =
                 matches!(status, 405 | 501) || !has_length || facts.total == Some(0);
             if head_is_final || !head_unusable {
@@ -981,25 +953,8 @@ pub fn probe(
 }
 
 /// May this response's body be streamed into the file?
-/// The pre-body judgment: the
-/// status and headers are known BEFORE a single body byte
-/// is read, so they are judged there —
-///
-/// - ranged request: only a 206 whose `Content-Range`
-///   start AND end equal the requested range and whose
-///   total equals `expected_total` (when the task knows
-///   one). Through 0.32 only the start was ever compared,
-///   and only after the body had already been written to
-///   disk and counted — an error page could be spliced into
-///   a "completed" file, and two versions of a file could
-///   be spliced into each other.
-/// - whole-file request: only a 200.
-///
-/// Anything else surfaces as an outcome with NO bytes
-/// streamed; the caller judges the status (200-to-ranged =
-/// range death, 416, retries) exactly as before, but no
-/// unjudged byte can ever reach the file or the progress
-/// count.
+/// The pre-body judgment: the status and headers are known
+/// BEFORE a single body byte is read, so they are judged here.
 fn body_may_stream(
     status: u16,
     headers: &[(String, String)],
@@ -1041,9 +996,10 @@ fn body_may_stream(
 /// refused) and their bodies are never read; `Range` and a
 /// per-hop recomputed `Cookie` are sent on every hop, while
 /// `If-Range` — the ORIGINAL resource's validator — is sent
-/// only to the origin (the comparison
-/// became the full scheme/host/port tuple in).
+/// only to the origin (compared as the full
+/// scheme/host/port tuple).
 #[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
 pub fn fetch_range(
     url: &str,
     range: Option<(u64, u64)>,
@@ -1055,12 +1011,8 @@ pub fn fetch_range(
     sink: &mut dyn FnMut(&[u8]) -> Result<(), String>,
 ) -> Result<FetchOutcome, FetchError> {
     let session = open_session()?;
-    // If-Range scoping compares the full origin
-    // tuple (scheme, host, port). Through 0.35.1 it compared
-    // the port-stripped host only, so the original validator
-    // could be sent to the same hostname on a different port
-    // or scheme — a different service that happens to share
-    // the name.
+    // If-Range scoping compares the full origin tuple (scheme,
+    // host, port).
     let origin = split_url(url);
     let mut current = url.to_string();
     let mut hops = 0usize;
@@ -1103,17 +1055,7 @@ pub fn fetch_range(
             headers: resp.headers.clone(),
         };
         if body_may_stream(resp.status, &resp.headers, range, expected_total) {
-            // the stream carries a hard byte
-            // budget. The headers were validated against the
-            // requested range before streaming, but through
-            // 0.35.1 nothing counted the body itself: a server
-            // answering 206 with a CORRECT Content-Range and
-            // then an endless body streamed forever — and the
-            // resume spot-check's sink buffered it all in RAM.
-            // A bounded range now aborts the moment the server
-            // sends one byte more than it promised, with the
-            // same sentinel the manager's own sink cap uses, so
-            // failure classification is unchanged.
+            // The stream carries a hard byte budget.
             match range {
                 Some((start, end)) if end != u64::MAX && end >= start => {
                     let budget = end - start + 1;
@@ -1207,7 +1149,7 @@ mod tests {
 
     #[test]
     fn split_url_refuses_raw_controls_and_spaces() {
-        // a raw CR/LF/space/DEL anywhere in the
+        // A raw CR/LF/space/DEL anywhere in the
         // URL is refused at the transport choke point.
         assert!(split_url("https://example.com/a b").is_none());
         assert!(split_url("https://example.com/a\r\nb").is_none());
@@ -1233,7 +1175,7 @@ mod tests {
 
     #[test]
     fn referer_is_full_only_on_its_own_origin() {
-        // full referer same-origin; origin-only
+        // Full referer same-origin; origin-only
         // everywhere else (different host, port, or scheme).
         let page = "https://soft98.ir/dl/page?token=SECRET";
         assert_eq!(

@@ -16,9 +16,6 @@
 //!   parsing;
 //! - the favicon cache (`core::icons`): URI-map construction
 //!   over a full cache.
-//!
-//! Run: cargo run --release --locked --no-default-features --example perf_bench
-//! Every figure is a median of repeated batch timings on this host.
 
 use pico_core::core::detect::{
     normalize_targets, signature, Listener, ScanOutcome, Service, ServiceKind,
@@ -42,7 +39,7 @@ fn median_us(mut samples: Vec<Duration>) -> f64 {
 
 /// Time `f` in batches; return median microseconds PER CALL.
 fn bench<F: FnMut()>(name: &str, batches: usize, iters: usize, mut f: F) {
-    // warmup
+    // Warmup
     f();
     let mut per_call = Vec::new();
     for _ in 0..batches {
@@ -83,7 +80,7 @@ fn bench_shield() {
          @@||good.example^$domain=example.com\n\
          example.com##.ad-banner\n$genericblock\n$generichide"
         .to_string()];
-    let refs: Vec<&str> = lists.iter().map(|s| s.as_str()).collect();
+    let refs: Vec<&str> = lists.iter().map(std::string::String::as_str).collect();
     let t = Instant::now();
     let engine = ShieldEngine::compile(&refs);
     println!(
@@ -480,9 +477,7 @@ fn bench_downloads() {
             std::hint::black_box(card_view(&views, 0));
         });
         let coord = Coordinator::new(
-            FakeBackend {
-                views: views.clone(),
-            },
+            FakeBackend { views },
             DlSettings {
                 default_connections: 8,
                 max_concurrent: 3,
@@ -537,7 +532,7 @@ fn bench_detect() {
         cards: (0..20)
             .map(|i| Service {
                 port: 3000 + i,
-                pid: Some(100 + i as u32),
+                pid: Some(100 + u32::from(i)),
                 process: Some("node".to_string()),
                 title: Some(format!("Dev app {i}")),
                 label: format!("Dev app {i}"),
@@ -560,7 +555,7 @@ fn bench_detect() {
     });
 }
 
-// ---------------------------------------------------------------- nav save / load (Worker F, research 07 §5.4)
+// ---------------------------------------------------------------- nav save / load
 
 fn bench_nav_save_load() {
     let store = full_store();
@@ -570,7 +565,7 @@ fn bench_nav_save_load() {
     let path = dir.join("nav.json");
     pico_core::core::navstore::save_to(&path, &store).unwrap();
     // The startup load path: read + parse + sanitize the
-    // pretty file at store caps (research 07 §4 gap 1).
+    // pretty file at store caps.
     bench_total(
         "nav load_from_checked (read+parse+sanitize, full store)",
         7,
@@ -582,14 +577,14 @@ fn bench_nav_save_load() {
             ));
         },
     );
-    // The per-navigation write path at cap (research 07
+    // The per-navigation write path at cap
     // §5.1's measured pair, pinned as its own section):
     // save_merged plus the title-note find.
     bench_total("nav save_merged (per-navigation write path)", 5, || {
         pico_core::core::navstore::save_merged(&path, &store, NOW).unwrap();
     });
     {
-        let mut s = store.clone();
+        let mut s = store;
         let tail_url = s.history.last().unwrap().url.clone();
         bench_total(
             "nav note_title tail entry x100 (write path pair)",
@@ -604,7 +599,7 @@ fn bench_nav_save_load() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// ---------------------------------------------------------------- icons (Worker F, research 07 §5.4)
+// ---------------------------------------------------------------- icons
 
 fn bench_icons() {
     use pico_core::core::icons::IconCache;
@@ -627,7 +622,7 @@ fn bench_icons() {
     let urls: Vec<String> = (0..2200)
         .map(|i| format!("https://host{}.example.com/articles/{}", i % 512, i))
         .collect();
-    let url_refs: Vec<&str> = urls.iter().map(|s| s.as_str()).collect();
+    let url_refs: Vec<&str> = urls.iter().map(std::string::String::as_str).collect();
     bench_total(
         "icons preload 2200 urls / 512 hosts (fresh cache)",
         5,
@@ -647,7 +642,7 @@ fn bench_icons() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// ---------------------------------------------------------------- downloads load (Worker F, research 07 §5.4)
+// ---------------------------------------------------------------- downloads load
 
 fn bench_downloads_load() {
     use pico_core::core::download::{load_tasks, save_task, TaskState, TaskStatus};

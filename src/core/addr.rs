@@ -18,7 +18,7 @@
 //! - A `file:` URL must have an empty or `localhost` authority; a
 //!   remote authority is a network path in disguise.
 //!
-//! v22 addition: [`route_new_window`] — the pure routing decision
+//! [`route_new_window`] — the pure routing decision
 //! for `window.open` / `target=_blank` requests.
 //! It lives here, with the rest of the URL policy, so the shell's
 //! handler is a one-line forward and the whole matrix is unit
@@ -61,11 +61,7 @@ fn scheme_prefix(s: &str) -> Option<&str> {
         return None;
     }
     let mut chars = prefix.chars();
-    if !chars
-        .next()
-        .map(|c| c.is_ascii_alphabetic())
-        .unwrap_or(false)
-    {
+    if !chars.next().is_some_and(|c| c.is_ascii_alphabetic()) {
         return None;
     }
     if !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) {
@@ -105,7 +101,7 @@ pub fn is_safe_local_path(path: &Path) -> bool {
         return false;
     }
     let lower = s.to_ascii_lowercase();
-    // the namespace and UNC classification
+    // The namespace and UNC classification
     // below runs on a separator-squashed view of the path.
     // Windows (and std's prefix parser) treat `/` and `\` as
     // the same separator, so the NT-namespace prefixes can
@@ -132,10 +128,7 @@ pub fn is_safe_local_path(path: &Path) -> bool {
             && (b.len() == 2 || b[2] == b'\\' || b[2] == b'/');
     }
     let b = s.as_bytes();
-    if b.len() >= 2 && (b[0] == b'\\' || b[0] == b'/') && (b[1] == b'\\' || b[1] == b'/') {
-        return false;
-    }
-    true
+    !(b.len() >= 2 && (b[0] == b'\\' || b[0] == b'/') && (b[1] == b'\\' || b[1] == b'/'))
 }
 
 fn valid_port(text: &str) -> Option<u16> {
@@ -148,7 +141,7 @@ fn valid_port(text: &str) -> Option<u16> {
     }
 }
 
-/// a URL tail (path/query/fragment) that
+/// A URL tail (path/query/fragment) that
 /// will be carried verbatim into a minted URL must not
 /// contain whitespace, controls, or backslashes — the same
 /// refusal `web_origin` and the bare-port branch already
@@ -159,13 +152,8 @@ fn tail_dirty(tail: &str) -> bool {
 }
 
 fn parse_host_port(s: &str) -> Option<Target> {
-    // refuse a dirty tail up front (see
-    // `tail_dirty`) — every branch below mints
-    // `http(s)://{s}` with the tail verbatim, and
-    // `localhost/my page.html` / `example.com:8080/a\b` used
-    // to mint URLs this module's own navigation allowlist
-    // then rejected. Refusing lets the caller fall through
-    // (to search), like the bare-port branch does.
+    // Refusing lets the caller fall through (to search), like
+    // the bare-port branch does.
     let tail_at = s.find(['/', '?', '#']).unwrap_or(s.len());
     if tail_dirty(&s[tail_at..]) {
         return None;
@@ -179,9 +167,6 @@ fn parse_host_port(s: &str) -> Option<Target> {
         }
         let rest = &s[close + 1..];
         if rest.is_empty() || matches!(rest.chars().next(), Some('/' | '?' | '#')) {
-            // No port: bare host, or host + path/query/fragment
-            // (— the suffix forms used to fall
-            // through to a Google search).
             return Some(Target::Url(format!("http://{s}")));
         }
         let port_and_tail = rest.strip_prefix(':')?;
@@ -215,10 +200,7 @@ fn parse_host_port(s: &str) -> Option<Target> {
     // `*.localhost` is local too (the Shield
     // and Lite already classify it so) — a dev server on
     // `app.localhost:5173` is plain http, like `localhost`.
-    if lower == "localhost"
-        || lower.ends_with(".localhost")
-        || host.parse::<std::net::Ipv4Addr>().is_ok()
-    {
+    if is_local_only_host(&lower) || host.parse::<std::net::Ipv4Addr>().is_ok() {
         return Some(Target::Url(format!("http://{s}")));
     }
     // A dotted or single-label host with an explicit port: keep
@@ -230,6 +212,28 @@ fn parse_host_port(s: &str) -> Option<Target> {
         return Some(Target::Url(format!("https://{s}")));
     }
     None
+}
+
+/// Host names that only ever resolve on this machine or the local
+/// network (`localhost`, `*.localhost`, mDNS `.local`, and the
+/// reserved `.test`, `.internal`, `.home.arpa`, `.lan` and
+/// `.localdomain` suffixes). No public CA issues certificates for
+/// them, so an address typed without a scheme opens over plain http.
+/// `lower` must already be ASCII-lowercased.
+fn is_local_only_host(lower: &str) -> bool {
+    const SUFFIXES: [&str; 7] = [
+        ".localhost",
+        ".local",
+        ".test",
+        ".internal",
+        ".home.arpa",
+        ".lan",
+        ".localdomain",
+    ];
+    lower == "localhost"
+        || SUFFIXES
+            .iter()
+            .any(|suffix| lower.len() > suffix.len() && lower.ends_with(suffix))
 }
 
 /// True when the input is an explicit host:port (or bare :port)
@@ -250,13 +254,11 @@ fn explicit_port_malformed(s: &str) -> bool {
             if let Some(port) = rest.strip_prefix(':') {
                 return valid_port(port).is_none();
             }
-            // a bracketed host followed by
-            // junk that is not ':' (a port), '/', '?' or '#'
-            // (already split off into `head` above) — e.g.
-            // `[::1]8080`, `[::1]xyz` — is a malformed
-            // host:port claim, not a search term. Through
-            // 0.30.1 it escaped this refusal and fell through
-            // the whole parser into a Google search.
+            // A bracketed host followed by junk that is not
+            // ':' (a port), '/', '?' or '#' (already split off
+            // into `head` above) — e.g. `[::1]8080`,
+            // `[::1]xyz` — is a malformed host:port claim, not
+            // a search term.
             return true;
         }
         return false;
@@ -306,7 +308,7 @@ fn is_drive_path(s: &str) -> bool {
 /// anything malformed or carrying raw whitespace, controls, or
 /// backslashes (which browsers may reinterpret).
 pub fn web_origin(url: &str) -> Option<(String, String, u16)> {
-    // invisible format characters (the
+    // Invisible format characters (the
     // shared set in core::redact) refuse the URL outright,
     // exactly like controls — a host containing U+FEFF or a
     // tag character is not the host it renders as, and must
@@ -334,11 +336,6 @@ pub fn web_origin(url: &str) -> Option<(String, String, u16)> {
     let (host, port) = if let Some(stripped) = host_port.strip_prefix('[') {
         let close = stripped.find(']')?;
         let host = &stripped[..close];
-        // the host is rendered
-        // from the PARSED address (its canonical
-        // compressed form), not the as-written literal —
-        // `[0:0:0:0:0:0:0:1]` and `[::1]` are one origin,
-        // and the literal spellings used to split it.
         let parsed = host.parse::<std::net::Ipv6Addr>().ok()?;
         let tail = &stripped[close + 1..];
         let port = if tail.is_empty() {
@@ -370,12 +367,10 @@ pub fn web_origin(url: &str) -> Option<(String, String, u16)> {
 pub fn is_allowed_navigation_url(url: &str) -> bool {
     url == START_URL
         || url == "pico://start/"
-        // the downloads page is the second internal
+        // The downloads page is the second internal
         // document; same exact-spelling rule as the start page.
         || url == "pico://downloads"
         || url == "pico://downloads/"
-        // 0.41.0 (Workstream B): the history page is the third
-        // internal document; same exact-spelling rule.
         || url == "pico://history"
         || url == "pico://history/"
         || web_origin(url).is_some()
@@ -387,20 +382,6 @@ pub fn is_allowed_navigation_url(url: &str) -> bool {
 /// to `https://pico.<host>/...` before the URL reaches Pico's
 /// handlers; both spellings must compare equal for the internal
 /// pages.
-///
-/// the fold applies ONLY to Pico's own internal
-/// hosts (`chrome`, `start`, `recent`, `social`, `pick-*`, and
-/// v24's `recent-remove` / `recents-clear` / `recents-visibility`
-/// — single DNS labels with no dot). v14 folded *any*
-/// `https://pico.*` URL, which made real websites on `pico.*`
-/// domains (e.g. `https://pico.dev/`) unbrowsable. A host
-/// containing a dot, or not in the internal set, is a real web
-/// address and is returned unchanged.
-///
-/// `stats-reset` joins the list — the
-/// savings band's Reset anchor (`pico://stats-reset`) needs
-/// the same fold as the v24 recents actions, or its legacy
-/// transport dead-ends on the unfolded rewrite.
 pub fn normalize_pico_url(u: &str) -> String {
     for prefix in ["https://pico.", "http://pico."] {
         if let Some(rest) = u.strip_prefix(prefix) {
@@ -452,7 +433,7 @@ pub enum NewWindowRoute {
     Deny(&'static str),
 }
 
-/// The new-window routing decision (v22).
+/// The new-window routing decision.
 ///
 /// Rules, in order:
 /// 1. The URL is folded through [`normalize_pico_url`] first, so
@@ -474,7 +455,7 @@ pub fn route_new_window(raw_url: &str) -> NewWindowRoute {
     if crate::core::action::is_action_url(&url) {
         return NewWindowRoute::Deny("internal-action-url");
     }
-    // a page must not mint a tab whose address
+    // A page must not mint a tab whose address
     // bar leads with a trusted-looking credentialed prefix
     // (`https://google.com:…@evil…`). Typed credentialed URLs
     // are the user's own act and are unaffected — this gate is
@@ -482,21 +463,19 @@ pub fn route_new_window(raw_url: &str) -> NewWindowRoute {
     if has_userinfo(&url) {
         return NewWindowRoute::Deny("credentialed-url");
     }
-    // a page must not mint a tab showing the
-    // downloads page — it renders the user's download
-    // history. The start page is the one deliberate exception
-    // (pinned in newwindow_tests); every other `pico://`
-    // document is refused by the allowlist fallthrough below
-    // with "scheme-not-allowed", but the downloads spellings
-    // ARE in the shared navigation allowlist (typed input and
-    // Pico's own UI admit them), so they need this explicit
-    // refusal here. (Pre-0.40.1 they rode the allowlist into
-    // OpenTab.) Any future internal page added to the
-    // allowlist needs the same treatment in this function.
+    // A page must not mint a tab showing the downloads page —
+    // it renders the user's download history. The start page
+    // is the one deliberate exception (pinned in
+    // newwindow_tests); every other `pico://` document is
+    // refused by the allowlist fallthrough below with
+    // "scheme-not-allowed", but the downloads spellings ARE in
+    // the shared navigation allowlist (typed input and Pico's
+    // own UI admit them), so they need this explicit refusal
+    // here.
     if url == "pico://downloads" || url == "pico://downloads/" {
         return NewWindowRoute::Deny("internal-page");
     }
-    // 0.41.0: the history page gets the same treatment — it
+    // The history page gets the same treatment — it
     // renders the user's browsing record; no page may mint
     // a tab showing it.
     if url == "pico://history" || url == "pico://history/" {
@@ -513,17 +492,12 @@ pub fn route_new_window(raw_url: &str) -> NewWindowRoute {
     NewWindowRoute::Deny("scheme-not-allowed")
 }
 
-/// Where an address-bar submission goes (defect D5).
+/// Where an address-bar submission goes.
 ///
-/// Through v25, submitting the address bar while the start tab
-/// was active opened ANOTHER tab and left the start tab sitting
-/// there — the user's words: "it should search there instead of
-/// making another tab for no reason." v26 converts the start
-/// tab in place: it becomes the content tab for the submitted
-/// target. Start-page *cards* (services, recents, socials) are
-/// launcher actions, not address-bar submissions, and keep
-/// their open-in-new-tab behavior — the distinction is pinned
-/// here and in tests/action_tests.rs.
+/// Start-page *cards* (services, recents, socials) are launcher
+/// actions, not address-bar submissions, and keep their
+/// open-in-new-tab behavior — the distinction is pinned here
+/// and in tests/action_tests.rs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubmitRoute {
     /// Start tab + web target: convert the start tab into a
@@ -535,9 +509,6 @@ pub enum SubmitRoute {
     /// Content tab + web target: navigate the current tab (the
     /// long-standing behavior).
     LoadCurrent,
-    /// Content tab + file target: open the file in a new tab
-    /// (the long-standing `open_path` behavior; only the start
-    /// tab's submissions changed in v26).
     OpenFileInNewTab,
 }
 
@@ -565,16 +536,14 @@ fn is_start_spelling(candidate: &str) -> bool {
     base.trim_end_matches('/') == START_URL
 }
 
-/// A managed internal page named by typed address-bar input
-/// (0.41.0, Workstream B — the routing fix). The downloads
-/// and history pages are MANAGED documents: their command
-/// verbs are gated on the tab KIND the shell assigns when
-/// it opens them, so loading their URL into a normal tab
+/// The downloads and history pages are MANAGED documents: their
+/// command verbs are gated on the tab KIND the shell assigns
+/// when it opens them, so loading their URL into a normal tab
 /// would strand the user on a page whose every control is
 /// gate-denied. Typed (or otherwise submitted) spellings
 /// therefore route to the shell's openers
-/// (`open_downloads_page` / `open_history_page`), never to
-/// a bare load — `navigate_active` consults this classifier
+/// (`open_downloads_page` / `open_history_page`), never to a
+/// bare load — `navigate_active` consults this classifier
 /// before the generic parse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TypedInternalPage {
@@ -592,13 +561,7 @@ pub enum TypedInternalPage {
 /// scheme as it always has).
 pub fn typed_internal_page(raw: &str) -> Option<TypedInternalPage> {
     let s = clean_input(raw)?;
-    // the comparison is
-    // case-SENSITIVE, like every sibling gate — through
-    // 0.41.0 this one classifier lowercased the folded
-    // string first, so `PICO://DOWNLOADS` classified as
-    // a managed page here while the navigation wall
-    // refused the same spelling everywhere else. (The
-    // only caller is the user's own typed input, so this
+    // (The only caller is the user's own typed input, so this
     // was an inconsistency, not a bypass.)
     let folded = normalize_pico_url(&s);
     let base = folded
@@ -623,21 +586,15 @@ pub fn parse_input(raw: &str) -> Option<Target> {
         return None;
     }
 
-    // wry's folded spelling of
-    // the start URL, typed by hand — `https://pico.start/` —
-    // is the start page, not a website. Fold it BEFORE the
-    // http branch below can claim it as a web URL: through
-    // 0.30 it routed as one, dead-ending on content tabs and
-    // stranding a converted start tab, and the shell's M1
-    // go-home guard never saw it because it compares against
-    // the canonical form. The fold only knows Pico's internal
-    // hosts, so real `pico.*` sites are untouched.
+    // Wry's folded spelling of the start URL, typed by hand —
+    // `https://pico.start/` — is the start page, not a
+    // website. The fold only knows Pico's internal hosts, so
+    // real `pico.*` sites are untouched.
     {
         let folded = normalize_pico_url(&s);
-        // compare through
-        // `is_start_spelling`, so the folded form carrying a
-        // query, fragment or extra trailing slashes is the
-        // start page too.
+        // Compare through `is_start_spelling`, so the folded
+        // form carrying a query, fragment or extra trailing
+        // slashes is the start page too.
         if is_start_spelling(&folded) {
             return Some(Target::Url(START_URL.to_string()));
         }
@@ -645,12 +602,12 @@ pub fn parse_input(raw: &str) -> Option<Target> {
 
     if lower.starts_with("http://") || lower.starts_with("https://") {
         return if web_origin(&s).is_some() {
-            Some(Target::Url(s.clone()))
+            Some(Target::Url(s))
         } else {
             None
         };
     }
-    // same stripped comparison for the
+    // The same stripped comparison for the
     // direct `pico://start` spelling.
     if is_start_spelling(&lower) {
         return Some(Target::Url(START_URL.to_string()));
@@ -664,7 +621,7 @@ pub fn parse_input(raw: &str) -> Option<Target> {
     if is_drive_path(&s) {
         return Some(Target::File(PathBuf::from(&s)));
     }
-    // `localhost` with no port. the tail
+    // `localhost` with no port. The tail
     // guard from `parse_host_port` applies here too — the
     // whole input rides into the minted URL verbatim.
     if (lower == "localhost"
@@ -680,7 +637,7 @@ pub fn parse_input(raw: &str) -> Option<Target> {
     if explicit_port_malformed(&s) {
         return None;
     }
-    // host:port forms (localhost, IPv4, [IPv6], domains).
+    // Host:port forms (localhost, IPv4, [IPv6], domains).
     if let Some(t) = parse_host_port(&s) {
         return Some(t);
     }
@@ -698,7 +655,10 @@ pub fn parse_input(raw: &str) -> Option<Target> {
             let port = valid_port(&head)?;
             let rest = &t[head.len()..];
             let rest = if rest.is_empty() { "/" } else { rest };
-            if !has_whitespace(rest) {
+            // The tail rides into the minted URL verbatim, so it
+            // gets the same refusal as every other minted form:
+            // no whitespace, controls or backslashes.
+            if !tail_dirty(rest) {
                 return Some(Target::Url(format!("http://127.0.0.1:{port}{rest}")));
             }
         }
@@ -706,13 +666,10 @@ pub fn parse_input(raw: &str) -> Option<Target> {
     // Any remaining explicit scheme is not on the allowlist —
     // including a scheme-SHAPED word ("recipe: …"), which is
     // refused even when prose follows the colon: a single clean
-    // token before a colon is a scheme claim, not a sentence.
-    // A colon whose prefix contains whitespace AND whose payload
+    // token before a colon is a scheme claim, not a sentence. A
+    // colon whose prefix contains whitespace AND whose payload
     // is a single token is an obfuscated scheme ("java
-    // script:alert(1)") — refuse it too. But a MULTI-WORD prefix
-    // with whitespace after the colon as well ("how to: cook
-    // rice") is prose, not a scheme; v24 lets it fall through
-    // to the search tail below.
+    // script:alert(1)") — refuse it too.
     if let Some(colon) = s.find(':') {
         let prefix = &s[..colon];
         if scheme_prefix(&s).is_some()
@@ -727,16 +684,6 @@ pub fn parse_input(raw: &str) -> Option<Target> {
     if is_safe_local_path(&p) && p.exists() {
         return Some(Target::File(p));
     }
-    // v24 tail: what is left is one of —
-    //   * a plausible bare host ("example.com",
-    //     "sub.example.co.uk/path", a bare IPv4) → navigate;
-    //   * a file-name-shaped token ("LLM.html") → the FILE
-    //     logic's legacy tail (the https fallback it has always
-    //     had) — a file name is never turned into a search;
-    //   * anything else — a single label ("youtube") or any
-    //     prose with spaces ("how to cook rice") → a Google
-    //     search for exactly what was typed.
-    // Backslash-bearing remnants stay refused, as before.
     if s.contains('\\') {
         return None;
     }
@@ -746,20 +693,29 @@ pub fn parse_input(raw: &str) -> Option<Target> {
     // Bare loopback / unspecified IPv4 with no port goes over
     // plain HTTP, like its with-port form
     // typing `127.0.0.1` for a dev server must not attempt TLS
-    // to 443. (A bare PRIVATE address keeps the historical
-    // https interpretation — that half is pinned by test.)
+    // to 443.
     {
         let hostpart = s.split(['/', '?', '#']).next().unwrap_or_default();
         if let Ok(ip) = hostpart.parse::<std::net::Ipv4Addr>() {
-            if ip.is_loopback() || ip.is_unspecified() {
+            // Loopback, unspecified, private (RFC 1918), shared
+            // (RFC 6598) and link-local addresses are LAN devices
+            // and dev servers: none can hold a public certificate,
+            // so https would only fail. Public addresses keep https.
+            let shared = ip.octets()[0] == 100 && (ip.octets()[1] & 0xC0) == 64;
+            if ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_private()
+                || ip.is_link_local()
+                || shared
+            {
                 return Some(Target::Url(format!("http://{s}")));
             }
         }
-        // bare `*.localhost` (no port) is a
+        // Bare `*.localhost` (no port) is a
         // local dev host too — plain http, matching its
         // with-port form in `parse_host_port`.
         let lower_host = hostpart.to_ascii_lowercase();
-        if lower_host == "localhost" || lower_host.ends_with(".localhost") {
+        if is_local_only_host(&lower_host) {
             return Some(Target::Url(format!("http://{s}")));
         }
     }
@@ -769,7 +725,7 @@ pub fn parse_input(raw: &str) -> Option<Target> {
     Some(Target::Url(google_search_url(&s)))
 }
 
-/// The one search URL shape Pico builds (v24): the
+/// The one search URL shape Pico builds: the
 /// user's own typed text, percent-encoded, as the `q` of a
 /// Google search. Nothing else is ever appended — no client id,
 /// no referral parameters.
@@ -789,7 +745,7 @@ fn percent_encode_query(q: &str) -> String {
     for b in q.bytes() {
         match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char)
+                out.push(b as char);
             }
             _ => {
                 out.push('%');
@@ -804,8 +760,7 @@ fn percent_encode_query(q: &str) -> String {
 /// Is this (whitespace-free, backslash-free) input shaped like a
 /// host a user would navigate to? A bare IPv4, or ≥2 well-formed
 /// DNS labels whose final label is an alphabetic TLD of ≥2
-/// characters. A single label ("youtube") is NOT a host — v24
-/// searches it instead.
+/// characters.
 fn is_plausible_bare_host(s: &str) -> bool {
     let host = s.split(['/', '?', '#']).next().unwrap_or_default();
     if host.is_empty() || host.starts_with('.') || host.ends_with('.') {
@@ -831,11 +786,6 @@ fn is_plausible_bare_host(s: &str) -> bool {
     tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic())
 }
 
-/// File-name extensions the address bar treats as FILE-family
-/// tokens, never as search terms (v24): a typed
-/// "LLM.html" belongs to the file logic — the existing-file
-/// check above first, the legacy https tail after — exactly as
-/// it behaved before search existed.
 const FILE_EXTENSIONS: &[&str] = &[
     "html", "htm", "xhtml", "shtml", "css", "js", "mjs", "json", "txt", "md", "pdf", "png", "jpg",
     "jpeg", "gif", "svg", "webp", "ico", "xml", "csv", "zip", "mp3", "mp4", "wav",
@@ -862,11 +812,11 @@ pub fn file_url_to_path(url: &str) -> Option<PathBuf> {
         return None;
     }
     let after = &url["file://".len()..];
-    // file:////server/share is a UNC path wearing a URL costume.
+    // File:////server/share is a UNC path wearing a URL costume.
     if after.starts_with("//") {
         return None;
     }
-    // the drive-letter form with BACKSLASH
+    // The drive-letter form with BACKSLASH
     // separators (`file://C:\…`), as some Windows tools emit
     // it. Normalise the separators and let the ONE pipeline
     // below handle the result, so percent-decoding and the
@@ -973,7 +923,7 @@ mod tests {
             route_new_window("about:blank"),
             NewWindowRoute::Deny(_)
         ));
-        // wry's folded spelling of an action URL is still an action.
+        // Wry's folded spelling of an action URL is still an action.
         assert!(matches!(
             route_new_window("https://pico.social/telegram"),
             NewWindowRoute::Deny(_)
@@ -987,7 +937,7 @@ mod tests {
 
     #[test]
     fn start_spellings_with_query_fragment_or_extra_slashes_go_home() {
-        // the three newly accepted
+        // The three newly accepted
         // spellings — query, fragment and doubled trailing
         // slash — go home like the action dispatch's
         // comparison already allowed.
@@ -1011,7 +961,7 @@ mod tests {
 
     #[test]
     fn bracketed_host_followed_by_junk_is_refused() {
-        // the C8 bad-port matrix grows
+        // The C8 bad-port matrix grows
         // the junk-after-bracket forms — a bracketed host
         // followed by anything that is not ':', '/', '?' or
         // '#' is malformed, not a Google search.
@@ -1031,7 +981,7 @@ mod tests {
 
     #[test]
     fn invisible_format_characters_are_refused_in_typed_input() {
-        // zero-width and tag characters
+        // Zero-width and tag characters
         // in typed input are refused by clean_input, and a
         // host carrying one has no web origin.
         assert_eq!(parse_input("https://example.com\u{200B}/"), None);

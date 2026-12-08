@@ -1,23 +1,11 @@
 //! Manifest-free DPI awareness.
 //!
-//! Pico ships with NO embedded manifest (see BUILD_NOTES.md for
-//! the forensic rationale: a hand-built `.rsrc` is what made v11
-//! fail with "side-by-side configuration is incorrect" on the
-//! user's Windows, while the manifest-less v1/v2 binaries
-//! launched fine). The one job the manifest used to do —
-//! declaring Per-Monitor V2 DPI awareness — is done here at
-//! runtime instead, before the tao `EventLoop` exists:
-//!
 //! 1. `SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)`
 //! 2. `SetProcessDpiAwareness(PROCESS_PER_MONITOR_DPI_AWARE)`
 //! 3. `SetProcessDPIAware()`
 //!
-//! First success wins. tao 0.34's Windows backend runs the same
-//! ladder in `become_dpi_aware()` when the event loop is created;
-//! if our earlier call already set the awareness, tao's later
-//! calls fail harmlessly (ERROR_ACCESS_DENIED) and are ignored
-//! there. The outcome is recorded in a static so `app::run` can
-//! write it to pico.log once logging is up.
+//! The outcome is recorded in a static so `app::run` can write it
+//! to pico.log once logging is up.
 
 use std::sync::OnceLock;
 
@@ -25,7 +13,7 @@ static OUTCOME: OnceLock<String> = OnceLock::new();
 
 /// Which rung of the ladder succeeded (or why none did).
 pub fn outcome() -> &'static str {
-    OUTCOME.get().map(String::as_str).unwrap_or("not attempted")
+    OUTCOME.get().map_or("not attempted", String::as_str)
 }
 
 /// Attempt the DPI ladder. Call once, before creating the
@@ -38,8 +26,6 @@ pub fn enable() {
         SetProcessDpiAwareness, SetProcessDpiAwarenessContext,
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, PROCESS_PER_MONITOR_DPI_AWARE,
     };
-    // In windows-sys 0.59 the legacy rung lives in
-    // WindowsAndMessaging.
     use windows_sys::Win32::UI::WindowsAndMessaging::SetProcessDPIAware;
 
     let result = unsafe {
@@ -57,7 +43,6 @@ pub fn enable() {
                 "SetProcessDpiAwareness(PROCESS_PER_MONITOR_DPI_AWARE) succeeded"
             } else {
                 let e2 = GetLastError();
-                // Rung 3: legacy system-DPI awareness (Vista+).
                 if SetProcessDPIAware() != 0 {
                     "SetProcessDPIAware() succeeded"
                 } else {

@@ -41,14 +41,14 @@ impl CtxKind {
     /// 0 = Page, 1 = Image, 2 = SelectedText, 3 = Audio,
     /// 4 = Video; anything else (a future kind, a bad cast)
     /// degrades to Page.
-    pub fn from_webview2(v: i32) -> CtxKind {
+    pub fn from_webview2(v: i32) -> Self {
         match v {
-            0 => CtxKind::Page,
-            1 => CtxKind::Image,
-            2 => CtxKind::SelectedText,
-            3 => CtxKind::Audio,
-            4 => CtxKind::Video,
-            _ => CtxKind::Page,
+            0 => Self::Page,
+            1 => Self::Image,
+            2 => Self::SelectedText,
+            3 => Self::Audio,
+            4 => Self::Video,
+            _ => Self::Page,
         }
     }
 }
@@ -87,8 +87,8 @@ impl CtxItem {
     /// The separator row: the one constructor for a `sep`
     /// item, so every separator in every menu has exactly
     /// the same shape.
-    pub fn sep() -> CtxItem {
-        CtxItem {
+    pub fn sep() -> Self {
+        Self {
             id: "",
             label: "",
             shortcut: None,
@@ -183,12 +183,8 @@ fn present(url: &Option<String>) -> bool {
 ///   is a selection, and nothing when there is not.
 /// - inspect: always, always last, always enabled.
 ///
-/// Audio and Video targets get nav + inspect only this
-/// round: no source group is modelled for them yet, and a
-/// media element's incidental link/selection state must not
-/// leak other groups in. Consecutive present groups are
-/// separated by exactly one separator row, and a separator
-/// always precedes inspect.
+/// Consecutive present groups are separated by exactly one
+/// separator row, and a separator always precedes inspect.
 pub fn menu_items(target: &CtxTarget, can_back: bool, can_forward: bool) -> Vec<CtxItem> {
     let mut groups: Vec<Vec<CtxItem>> = Vec::new();
     groups.push(vec![
@@ -266,7 +262,7 @@ const ANCHOR_SNAP_DIP: f64 = 48.0;
 /// - C: `(loc.x, loc.y)` — window-relative DIP.
 ///
 /// If `cursor` is Some and the closest candidate is within
-/// [`ANCHOR_SNAP_DIP`], that candidate wins; otherwise —
+/// `ANCHOR_SNAP_DIP`, that candidate wins; otherwise —
 /// no cursor, or none of the readings is anywhere near it —
 /// A is returned: view-relative DIP is the documented-most
 /// reading and the safe default. Ties go to the earliest
@@ -554,9 +550,6 @@ mod tests {
     #[test]
     fn audio_and_video_are_nav_and_inspect_only() {
         for kind in [CtxKind::Audio, CtxKind::Video] {
-            // Even a maximally-loaded media target — link,
-            // source, selection, editable, clipboard — leaks
-            // no other group in this round.
             let mut t = base();
             t.kind = kind;
             t.link_url = Some("https://example.com/x".to_string());

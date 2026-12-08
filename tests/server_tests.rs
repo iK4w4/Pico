@@ -19,7 +19,7 @@ struct Fixture {
 }
 
 fn fixture(tag: &str) -> Fixture {
-    let base = std::env::temp_dir().join(format!("pico-v15-srv-{tag}-{}", std::process::id()));
+    let base = std::env::temp_dir().join(format!("pico-srv-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     let site = base.join("site");
     std::fs::create_dir_all(site.join("sub")).expect("mkdir site");
@@ -105,7 +105,7 @@ fn serves_file_with_security_headers_and_no_cors() {
     assert_eq!(status_of(&resp), 200);
     assert_eq!(body_of(&resp), "console.log(1);");
     assert_eq!(header_of(&resp, "X-Content-Type-Options"), Some("nosniff"));
-    // Area 06 F2: file responses are `no-cache` + validators
+    // File responses are `no-cache` + validators
     // (revalidate, don't re-download), not `no-store`.
     assert_eq!(header_of(&resp, "Cache-Control"), Some("no-cache"));
     assert!(
@@ -132,7 +132,7 @@ fn html_gets_live_reload_script_for_its_own_root() {
     let fx = fixture("inject");
     let resp = get(&fx, &format!("/r/{}/index.html", fx.root));
     assert_eq!(status_of(&resp), 200);
-    // Area 06 F3: the client arrives as a served file via
+    // The client arrives as a served file via
     // <script src>, not inline code (a page CSP with
     // script-src 'self' blocks inline scripts, not ours).
     let expected = format!("<script src=\"/__pico/reload.js/{}\"></script>", fx.root);
@@ -214,7 +214,7 @@ fn host_header_wall() {
         &format!("GET {path} HTTP/1.1\r\nConnection: close\r\n\r\n"),
     );
     assert_eq!(status_of(&resp), 400);
-    // localhost IS an accepted name (dev servers print it), ::1 is a
+    // Localhost IS an accepted name (dev servers print it), ::1 is a
     // loopback name, and a portless loopback Host is tolerated (the
     // wall's job is refusing *foreign* names, which the cases above
     // prove).
@@ -290,7 +290,7 @@ fn traversal_corpus_never_escapes_the_root() {
 
 #[test]
 fn non_get_error_responses_on_reserved_paths_send_their_body() {
-    // AUDIT 0.40.2: the events and reserved-prefix error arms
+    // The events and reserved-prefix error arms
     // sit BEFORE the method gate, and their `send_body` was
     // `method == "GET"` — a POST got a Content-Length for a
     // body that was never sent (a truncated response). Only
@@ -324,7 +324,7 @@ fn non_get_error_responses_on_reserved_paths_send_their_body() {
 }
 
 // ---------------------------------------------------------------------------
-// Keep-alive (AUDIT M4)
+// Keep-alive
 // ---------------------------------------------------------------------------
 
 struct Response {
@@ -452,7 +452,7 @@ fn silent_peer_is_cut_by_timeout() {
 }
 
 // ---------------------------------------------------------------------------
-// Range (AUDIT M3)
+// Range
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -465,7 +465,7 @@ fn range_parser_matrix() {
     assert_eq!(parse_range("bytes=-2000", 1000), Slice(0, 999));
     assert_eq!(parse_range("bytes=999-999", 1000), Slice(999, 999));
     assert_eq!(parse_range("bytes=1000-", 1000), Unsatisfiable);
-    // Area 06 F9 (RFC 9110 §14): invalid range-sets are
+    // RFC 9110 §14: invalid range-sets are
     // IGNORED (serve 200), never 416 — 416 is only for valid
     // range-sets with no overlap.
     assert_eq!(parse_range("bytes=5-3", 1000), Ignore);
@@ -520,7 +520,7 @@ fn range_is_suppressed_for_injectable_html() {
 }
 
 // ---------------------------------------------------------------------------
-// SSE per-root isolation + lifecycle (AUDIT M1/M2)
+// SSE per-root isolation + lifecycle
 // ---------------------------------------------------------------------------
 
 fn sse_connect(fx: &Fixture, root: u64) -> TcpStream {
@@ -579,8 +579,8 @@ fn sse_broadcast_reaches_only_its_own_root() {
 }
 
 #[test]
-fn v29_dropped_root_refuses_late_subscribes() {
-    // A5-6: a subscribe that lands after its root was dropped
+fn dropped_root_refuses_late_subscribes() {
+    // A subscribe that lands after its root was dropped
     // must be refused (tombstone), not parked forever in a
     // resurrected map entry.
     let hub = pico_core::core::server::ReloadHub::new();
@@ -635,7 +635,7 @@ fn reserved_pico_paths_never_hit_the_filesystem() {
 
 #[test]
 fn url_parts_handles_r_inside_paths() {
-    // AUDIT L14: a file path that itself contains "/r/" segments must
+    // A file path that itself contains "/r/" segments must
     // parse structurally, not by substring splitting.
     let fx = fixture("urlparts");
     let url = fx.server.url_for(fx.root, "sub/r/page.html");
@@ -656,7 +656,7 @@ fn url_parts_handles_r_inside_paths() {
 #[test]
 fn registering_a_missing_folder_fails() {
     let server = FileServer::start().expect("server");
-    let missing = std::env::temp_dir().join("pico-v15-definitely-missing-xyz");
+    let missing = std::env::temp_dir().join("pico-definitely-missing-xyz");
     assert!(server.register_root(&missing).is_err());
 }
 
@@ -720,9 +720,7 @@ fn connection_cap_sheds_load_and_recovers() {
     // observable outcomes are correct refusals: RST (the drop raced
     // the probe's request bytes, so the close carries unread data),
     // clean EOF (FIN before the bytes landed), or silence until the
-    // read timeout (the probe never left the listen backlog). The
-    // v15 test asserted `read().is_err()`, which only two of the
-    // three produce — it flaked on loaded hosts (AUDIT V16-3).
+    // read timeout (the probe never left the listen backlog).
     // Assert the real invariant instead: not one response byte.
     let mut received = 0usize;
     let mut buf = [0u8; 64];
@@ -772,11 +770,6 @@ fn sse_subscriber_cap_is_enforced_per_root() {
     assert_eq!(status_of(&resp), 503);
     drop(conns);
 }
-
-// ---------------------------------------------------------------------------
-// Host-wall parser matrix (v15 re-run of the threat model): the pure
-// parser is where duplicate/absolute-form/whitespace tricks die.
-// ---------------------------------------------------------------------------
 
 #[test]
 fn host_wall_parser_matrix() {
@@ -835,12 +828,6 @@ fn host_wall_parser_matrix() {
         assert!(!validate_host_header(no, port), "Host {no:?} must fail");
     }
 }
-
-// ---------------------------------------------------------------------------
-// HEAD body discipline (AUDIT V22-1/V22-2): a HEAD response must
-// carry headers only, on EVERY path — v21 wrote the 416 body and
-// the events-endpoint error bodies even for HEAD.
-// ---------------------------------------------------------------------------
 
 #[test]
 fn head_range_unsatisfiable_has_no_body() {
@@ -910,19 +897,19 @@ fn head_responses_match_get_headers_without_bodies() {
 }
 
 // ---------------------------------------------------------------------------
-// AUDIT 0.31 (A4-F1): is_served_url — Pico-served detection is
+// is_served_url — Pico-served detection is
 // a PARSE, not a string match against the canonical prefix.
 // ---------------------------------------------------------------------------
 
 #[test]
-fn v31_is_served_url_alias_matrix() {
+fn is_served_url_alias_matrix() {
     let port = 49152u16;
     // Canonical form.
     assert!(is_served_url(
         &format!("http://127.0.0.1:{port}/r/123/page.html"),
         port
     ));
-    // localhost spelling of the same server.
+    // Localhost spelling of the same server.
     assert!(is_served_url(
         &format!("http://localhost:{port}/r/123/page.html"),
         port
@@ -946,7 +933,7 @@ fn v31_is_served_url_alias_matrix() {
         &format!("http://127.0.0.1:{}/r/123/page.html", port + 1),
         port
     ));
-    // https is not the static server's scheme.
+    // Https is not the static server's scheme.
     assert!(!is_served_url(
         &format!("https://127.0.0.1:{port}/r/123/page.html"),
         port
@@ -980,12 +967,12 @@ fn v31_is_served_url_alias_matrix() {
 }
 
 // ---------------------------------------------------------------------------
-// AUDIT 0.31 (A5-L1): the hub's dropped-check + subscribe are
+// The hub's dropped-check + subscribe are
 // atomic under one lock.
 // ---------------------------------------------------------------------------
 
 #[test]
-fn v31_reload_hub_drop_is_atomic_against_subscribe() {
+fn reload_hub_drop_is_atomic_against_subscribe() {
     let hub = pico_core::core::server::ReloadHub::new();
     // Subscribe first, then drop: the live subscription is
     // swept (its channel disconnects) and the count is zero.
@@ -1007,7 +994,7 @@ fn v31_reload_hub_drop_is_atomic_against_subscribe() {
 }
 
 // ---------------------------------------------------------------------------
-// Area 06: F1 deny list, F2 validators, F3 served reload
+// F1 deny list, F2 validators, F3 served reload
 // client, F6/F7 watcher, F8 MIME, F9 Range-ignore.
 // ---------------------------------------------------------------------------
 
@@ -1021,7 +1008,7 @@ fn site_file(fx: &Fixture, rel: &str, contents: &str) {
 
 #[test]
 fn sensitive_files_inside_a_root_are_404() {
-    // Area 06 F1: Vite's default deny set, adapted. A served
+    // Vite's default deny set, adapted. A served
     // page is same-origin with its whole root, so these must
     // be refused as if absent.
     let fx = fixture("deny");
@@ -1065,7 +1052,6 @@ fn sensitive_files_inside_a_root_are_404() {
 
 #[test]
 fn conditional_requests_revalidate_to_304() {
-    // Area 06 F2: ETag / If-Modified-Since round-trips.
     let fx = fixture("validators");
     let port = fx.server.port();
     let path = format!("/r/{}/app.js", fx.root);
@@ -1116,7 +1102,6 @@ fn conditional_requests_revalidate_to_304() {
         304,
         "If-None-Match wins over If-Modified-Since"
     );
-    // An edit changes the ETag: the old one no longer matches.
     site_file(&fx, "app.js", "console.log(2); // longer");
     let resp = req(&format!("If-None-Match: {etag}"));
     assert_eq!(status_of(&resp), 200, "edited file must not 304");
@@ -1124,7 +1109,7 @@ fn conditional_requests_revalidate_to_304() {
 
 #[test]
 fn injected_html_validator_covers_the_injected_bytes() {
-    // Area 06 F2: the page's ETag is a hash of the exact
+    // The page's ETag is a hash of the exact
     // injected bytes — a same-length edit still changes it.
     let fx = fixture("htmlvalidators");
     let port = fx.server.port();
@@ -1176,7 +1161,7 @@ fn resp_header<'a>(r: &'a Response, name: &str) -> Option<&'a str> {
 
 #[test]
 fn if_range_only_resumes_against_a_matching_validator() {
-    // Area 06 F2 (RFC 9110 §13.1.5): a stale If-Range drops
+    // RFC 9110 §13.1.5: a stale If-Range drops
     // the range and re-sends the whole (new) representation.
     let fx = fixture("ifrange");
     let port = fx.server.port();
@@ -1219,7 +1204,7 @@ fn if_range_only_resumes_against_a_matching_validator() {
 
 #[test]
 fn invalid_range_sets_are_ignored_not_416() {
-    // Area 06 F9 over the wire: bytes=500-200 and bytes=-0
+    // Over the wire: bytes=500-200 and bytes=-0
     // serve the full body with 200.
     let fx = fixture("rangeignore");
     let port = fx.server.port();
@@ -1238,7 +1223,7 @@ fn invalid_range_sets_are_ignored_not_416() {
 
 #[test]
 fn reload_client_is_served_as_a_file() {
-    // Area 06 F3: /__pico/reload.js/<root> serves the client;
+    // /__pico/reload.js/<root> serves the client;
     // unknown roots 404; the events endpoint path is inside
     // the served JS, not inline in pages.
     let fx = fixture("reloadjs");
@@ -1258,7 +1243,7 @@ fn reload_client_is_served_as_a_file() {
 
 #[test]
 fn mime_table_covers_media_and_data_formats() {
-    // Area 06 F8: under nosniff these types decide whether
+    // Under nosniff these types decide whether
     // captions / HLS / DASH / audio previews work at all.
     let cases: &[(&str, &str)] = &[
         ("caps.vtt", "text/vtt"),
@@ -1296,7 +1281,7 @@ fn mime_table_covers_media_and_data_formats() {
 
 #[test]
 fn watcher_relevance_filters_editor_temp_files() {
-    // Area 06 F7 (+ the pre-existing directory ignores).
+    // Editor save artifacts, plus the directory ignores.
     use std::path::Path;
     for rel in [
         "index.html",
@@ -1323,11 +1308,9 @@ fn watcher_relevance_filters_editor_temp_files() {
 
 #[test]
 fn watch_batch_waits_for_a_quiet_period() {
-    // Area 06 F6: an event arriving 100 ms after the first
-    // (inside the old fixed 120 ms window's spirit, but the
-    // point is the SLIDING window) joins the same batch, and
-    // the batch closes only after ~200 ms of silence.
     let (tx, rx) = std::sync::mpsc::channel::<(u64, Vec<PathBuf>)>();
+    // Keep a sender alive for the whole batch so the receiver
+    // times out on quiet rather than on disconnect.
     let sender = tx.clone();
     let t = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(100));
@@ -1337,6 +1320,7 @@ fn watch_batch_waits_for_a_quiet_period() {
     let batch = collect_watch_batch(&rx, (7, vec![PathBuf::from("a.css")]));
     let elapsed = started.elapsed();
     let _ = t.join();
+    drop(tx);
     assert_eq!(batch.len(), 2, "the trailing event joins the batch");
     assert!(
         elapsed >= Duration::from_millis(250),
@@ -1350,10 +1334,10 @@ fn watch_batch_waits_for_a_quiet_period() {
 
 #[test]
 fn watch_batch_caps_a_continuous_stream() {
-    // Area 06 F6: events every 50 ms forever must still close
+    // Events every 50 ms forever must still close
     // the batch at the ~1 s hard cap.
     let (tx, rx) = std::sync::mpsc::channel::<(u64, Vec<PathBuf>)>();
-    let sender = tx.clone();
+    let sender = tx;
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop2 = stop.clone();
     let t = std::thread::spawn(move || {
@@ -1376,4 +1360,24 @@ fn watch_batch_caps_a_continuous_stream() {
         elapsed >= Duration::from_millis(900) && elapsed < Duration::from_secs(3),
         "cap is ~1 s, took {elapsed:?}"
     );
+}
+
+#[test]
+fn http_dates_reject_impossible_calendar_days_and_trailing_junk() {
+    use pico_core::core::server::{format_http_date, parse_http_date};
+    assert_eq!(
+        parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT"),
+        Some(784_111_777)
+    );
+    assert_eq!(
+        format_http_date(784_111_777),
+        "Sun, 06 Nov 1994 08:49:37 GMT"
+    );
+    // 2024 is a leap year, 2100 is not, 2000 is.
+    assert!(parse_http_date("Thu, 29 Feb 2024 00:00:00 GMT").is_some());
+    assert!(parse_http_date("Tue, 29 Feb 2000 00:00:00 GMT").is_some());
+    assert_eq!(parse_http_date("Mon, 29 Feb 2100 00:00:00 GMT"), None);
+    assert_eq!(parse_http_date("Fri, 30 Feb 2024 00:00:00 GMT"), None);
+    assert_eq!(parse_http_date("Thu, 31 Apr 2025 00:00:00 GMT"), None);
+    assert_eq!(parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT extra"), None);
 }

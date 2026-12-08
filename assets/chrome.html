@@ -7,31 +7,6 @@
 <style>
 /*__SHARED_CSS__*/
 
-/* Chrome layout (merged header; neumorphic material): ONE top
-   row + a slim address row + a feather strip. The heights MUST
-   keep matching the Rust-side constants in src/core/layout.rs —
-   the single source of truth: top row 40 + address row 46 =
-   CHROME_H 86; the solid (opaque) paint stops at SOLID_H 74; the
-   bottom FEATHER_H 12 is a transparent gradient over the content
-   (the content rect starts at 74, underneath this WebView). The
-   body itself is TRANSPARENT: the chrome WebView's controller
-   background is transparent too (wry `with_transparent` in
-   app.rs — a deliberate, documented exception to the v14
-   explicit-background rule; the themed tao window background is
-   what shows through, so a dead chrome document still yields
-   themed color, never a black void).
-   The header is ONE SLAB of the shared material — both rows
-   paint var(--surface), which IS var(--bg); no seam, line or
-   shadow exists between the rows. Controls are shaped ONLY by
-   the --neu-* dual-shadow tokens from the shared CSS: no borders
-   anywhere (the loading spinner's ring is the single functional
-   exception), and focus is the --neu-focus glow.
-   Spacing discipline: every margin/padding/gap from the scale
-   {0, 2, 4, 6, 8, 12, 16}, every radius from the --r-* tokens —
-   contract tests grep for strays. The ONE spacing exception is
-   #navbar's vertical padding (1px/13px), which is geometry, not
-   rhythm: it centers the 32 DIP content box in the 34 DIP solid
-   zone. */
 html, body { height: 86px; overflow: hidden; user-select: none; background: transparent; }
 
 #shell { position: relative; height: 86px; }
@@ -58,8 +33,6 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
   width: 22px; height: 22px; border-radius: 50%;
   background: var(--accent); color: var(--accent-text);
   display: grid; place-items: center; font-size: 12px; font-weight: 800;
-  /* v27 glow: the brand mark carries the theme's soft glow —
-     one of the approved --glow selector sites. */
   box-shadow: var(--neu-raised-sm), var(--glow-soft);
 }
 /* The version badge: a small raised pill of the slab itself,
@@ -177,13 +150,6 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
 .tab:hover .x, .tab:focus-visible .x, .tab[aria-selected="true"] .x { opacity: 1; }
 .tab .x:hover { box-shadow: var(--neu-raised-sm); color: var(--text); }
 .tab .x:active { box-shadow: var(--neu-pressed); color: var(--text); }
-/* Tab drag (0.41.0): past the movement threshold the
-   dragged tab dims (it is "in the hand") and the drop
-   indicator — a 2px accent line in the strip, positioned
-   by the drag code at the current gap — shows where the
-   tab will land. The indicator is an accent BACKGROUND,
-   not a border (the no-borders contract), and neither
-   rule touches a --glow token (the census is frozen). */
 .tab.dragging { opacity: 0.5; }
 #tab-drop {
   position: absolute; left: 0; top: 6px; height: 34px; width: 2px;
@@ -219,13 +185,6 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
   padding: 1px 12px 13px;
   background: linear-gradient(to bottom, var(--surface) 0, var(--surface) 34px, transparent 34px);
 }
-/* v27 (Workstream B): the address row is arranged in
-   functional clusters separated by neumorphic grooves —
-   navigation [back fwd reload home open] · the address well ·
-   filtering [shield lite + their counters] · send/appearance
-   [teleport palette mode]. DOM order == visual order == focus
-   order. The groove is a 2px pressed slit in the slab: the
-   --neu-pressed pair on a hairline box, no border, no fill. */
 .cluster { display: flex; align-items: center; gap: 8px; flex: none; }
 .vsep {
   width: 2px; height: 20px; border-radius: var(--r-pill); flex: none;
@@ -254,11 +213,6 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
 .nbtn:active { box-shadow: var(--neu-pressed); }
 .nbtn:disabled { opacity: 0.38; cursor: default; box-shadow: none; }
 .nbtn:disabled:hover { box-shadow: none; color: var(--muted); }
-/* The address well: a well pressed INTO the slab — the shared
-   .well class gives it the --neu-inset pair, and it has NO
-   border at all. Focus adds ONLY the --neu-focus glow — a soft
-   accent halo (<= 0.18 alpha) layered over the unchanged
-   inset pair — cross-faded in 120ms; the box never moves. */
 #addr-wrap {
   flex: 1; display: flex; align-items: center; gap: 8px; height: 32px;
   border-radius: var(--r-pill);
@@ -273,19 +227,12 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
   flex: 1; border: none; background: none; color: var(--text);
   font: inherit; font-size: 13px; line-height: 32px; outline: none; min-width: 0;
   user-select: text;
-  /* 0.32.3: the caret speaks the theme too — the accent,
-     never the platform default. */
   caret-color: var(--accent);
 }
 #addr::placeholder { color: var(--faint); }
 /* The input itself never draws a focus ring: the wrap's
    :focus-within glow IS the address bar's focus indication. */
 #addr:focus-visible { box-shadow: none; }
-/* Bookmark star (0.41.0): a quiet glyph button inside the
-   address well. OFF = faint outline; ON (aria-pressed) =
-   the star FILLS with the accent — the filled state is
-   the whole signal, mirrored from the snapshot's
-   `bookmarked` field like every other latch in this bar. */
 #bookmark-star {
   flex: none; width: 24px; height: 24px; border-radius: var(--r-pill);
   display: grid; place-items: center; color: var(--faint);
@@ -295,13 +242,6 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
 #bookmark-star:active { color: var(--accent); }
 #bookmark-star[aria-pressed="true"] { color: var(--accent); }
 #bookmark-star[aria-pressed="true"] svg.ic { fill: var(--accent); }
-/* Suggestions dropdown (0.41.0): ONE card under the
-   address bar — bookmark matches first, then history by
-   frecency, then the raw typed input as the final "go"
-   row (the order is core's; this page only paints it).
-   An overlay in the panel family: the app grows the
-   chrome rect while it is open (layout::SUGGEST_H), and
-   the card is top-anchored, never bottom-anchored. */
 #suggest {
   position: fixed; top: 80px; left: 12px; right: 12px; z-index: 6;
   display: none; flex-direction: column; gap: 2px;
@@ -324,13 +264,6 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
   flex: none; width: 16px; height: 16px; display: grid; place-items: center;
   color: var(--faint);
 }
-/* Favicon (0.41.2): when the row's payload carries the
-   host's real icon it paints over the kind glyph inside
-   the same fixed 16px slot (opaque surface backing, so
-   the glyph never bleeds through). No icon, a bad icon
-   field, or an image error leaves the glyph — the slot
-   size never depends on the image, so rows never
-   shift. */
 .sug-img {
   position: absolute; top: 0; right: 0; bottom: 0; left: 0;
   width: 16px; height: 16px; object-fit: contain;
@@ -347,16 +280,6 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .sug-row.go .sug-title { color: var(--accent); font-weight: 650; }
-/* Text selection (0.32.3): through 0.32.2 a selected URL
-   painted the platform default — one solid OS-blue block,
-   white text, edge to edge — foreign to every palette.
-   The tint is the theme's own --selection token (the
-   accent at an alpha derived to keep --text at AA on the
-   composite, pinned per palette in core::themes), and the
-   selected text keeps the theme's text color. The rule is
-   document-wide: the shell's other inputs (the downloads
-   Add-URL field, the Teleport URL) select in the same
-   language. */
 ::selection { background: var(--selection); color: var(--text); }
 .badges { display: flex; align-items: center; gap: 8px; flex: none; }
 /* Shield toggle: a latching neumorphic switch in the address
@@ -375,8 +298,6 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
   content: ""; position: absolute; top: 4px; right: 4px;
   width: 8px; height: 8px; border-radius: 50%; background: var(--warn);
 }
-/* Lite toggle (v25): the Shield's latching language exactly —
-   pressed + accent while ON, raised + muted while OFF. */
 #lite { color: var(--muted); }
 #lite[aria-pressed="true"] { box-shadow: var(--neu-pressed), var(--glow); color: var(--accent); }
 #lite[aria-pressed="false"] { box-shadow: var(--neu-raised-sm); }
@@ -387,12 +308,6 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
 /* While the theme picker is open its button reads pressed. */
 #palette[aria-expanded="true"] { box-shadow: var(--neu-pressed), var(--glow); color: var(--accent); }
 
-/* Teleport backdrop (v26): dims the CHROME area under the
-   centered card. It lives entirely inside the chrome rect —
-   the content webview is a separate HWND below and is NOT
-   dimmed (a chrome document cannot paint over it); the card
-   itself is the focus. Clicking the backdrop closes the
-   panel, like every other dismiss path. */
 #tp-backdrop, #pp-backdrop {
   position: fixed; left: 0; right: 0; top: 86px; bottom: 0; z-index: 5;
   background: var(--backdrop);
@@ -400,15 +315,6 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
 }
 #tp-backdrop.on, #pp-backdrop.on { display: block; }
 
-/* Theme picker panel (v27): the Teleport card's mechanics —
-   a centered sheet hanging from under the address row inside
-   the panel extension of the chrome rect. A grid of palette
-   cards: six palette dots + the theme's name; the current
-   theme's card is pressed + glowing; a click applies the
-   theme INSTANTLY (one theme_set command — the next snapshot
-   repaints every surface from the new token block, no reload
-   anywhere). The two centered panels are mutually exclusive;
-   the app enforces it and so does this page's open-state. */
 /* The panel family (theme picker, downloads popover,
    teleport card): ONE shared shape — card, head, title and
    close button are declared once here; each panel keeps
@@ -464,45 +370,17 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
 .pcard .pdots { display: flex; gap: 4px; }
 .pcard .pdot {
   width: 14px; height: 14px; border-radius: 50%; flex: none;
-  /* A3-F2: a subtle neutral inset ring so pale dots on pale
-     cards and deep dots on deep cards stay visible as six
-     distinct dots in every derivation. The ring lives in a
-     --neu-* token (the shadow-vocabulary contract admits only
-     token references in box-shadow declarations). */
   box-shadow: var(--neu-pdot-ring), var(--neu-raised-sm);
 }
 
-/* Downloads popover (0.32.2): a compact dropdown anchored
-   under the toolbar's right cluster — NO backdrop, nothing
-   dims; dismissal is the toolbar toggle, Escape, an outside
-   pointerdown, or a committed navigation (app side). The
-   geometry numbers below are the contract shared with
-   src/core/layout.rs (DL_POPOVER_* / DL_ROW_* / DL_LIST_MAX_H
-   there): top 80, width 360, padding 12, gap 8, header 32,
-   add row 30, row 78, row gap 6, list max-height 386 — keep
-   both places in sync. Rows are keyed by task id and
-   reconciled in place like the tab strip; every dynamic
-   string (names, hosts, details — network data) is placed
-   with textContent only, and the size/detail lines arrive
-   preformatted from Rust: this page formats nothing itself.
-   The row-action icons are STATIC markup (JS string
-   constants), never built from task data. */
 #dpanel {
   top: 80px; right: 12px;
   width: 360px;
-  /* The card never outgrows the window — at
-     the 500-DIP minimum height the uncapped card ran off
-     the bottom and took the footer
-     with it; capped, the list shrinks and scrolls instead
-     (see #dl-list's min-height). On tall windows the cap
-     never binds (the layout.rs geometry is unchanged). */
   max-height: calc(100vh - 88px);
   padding: 12px;
 }
 #dpanel.on { animation: panel-in 120ms ease; }
 #dpanel .panel-head { flex: none; }
-/* Aggregate speed (0.35): the summed meter of every
-   downloading task, shown only while 2+ are downloading. */
 #dl-agg { font-size: 12px; color: var(--muted); flex: none; }
 #dpanel .dp-conn-label {
   font-size: 11px; font-weight: 600; color: var(--muted); letter-spacing: 0;
@@ -567,8 +445,6 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
 }
 .dl-fill { height: 100%; width: 0; border-radius: var(--r-pill); background: var(--accent); }
 .dl-fill.indet { opacity: 0.35; }
-/* Line 3 of a row (0.35): the progress line + the
-   per-task conn select, on ONE flex line. */
 .dl-prog { display: flex; align-items: center; gap: 6px; height: 22px; }
 .dl-prog-text {
   flex: 1; min-width: 0; font-size: 12px; color: var(--muted);
@@ -581,11 +457,6 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
   margin-top: 0;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
-/* Retry countdown line (0.41.3): the popover row carries
-   it on its OWN line beside the progress line, like the
-   downloads page's .dlp-retry — the error line's 15px
-   rhythm, in the muted voice (a countdown is not an
-   error). */
 .dl-retry {
   font-size: 11px; line-height: 15px; color: var(--muted);
   margin-top: 0;
@@ -600,8 +471,6 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
 }
 .dl-icon-btn:hover { color: var(--text); }
 .dl-icon-btn:active { box-shadow: var(--neu-pressed); }
-/* Popover footer (0.33): the bridge to the full Downloads
-   page — part of the panel, visible whenever it is open. */
 #dpanel .dp-foot { display: flex; flex: none; gap: 8px; align-items: center; }
 #dl-all {
   flex: 1; height: 28px; padding: 4px 8px;
@@ -611,9 +480,6 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
   transition: box-shadow 120ms ease;
 }
 #dl-all:active { box-shadow: var(--neu-pressed); }
-/* Footer companions (0.35): Clear finished (only while a
-   done task exists — toggled in syncDownloads) and the
-   downloads-folder icon button. Footer height stays 28. */
 #dl-clear-finished {
   flex: none; height: 28px; padding: 4px 8px;
   border-radius: var(--r-md); font-size: 12px; font-weight: 600;
@@ -635,9 +501,6 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
 }
 #dl-open-folder:hover { color: var(--text); }
 #dl-open-folder:active { box-shadow: var(--neu-pressed); }
-/* Failed-downloads badge (0.33): a small warn pill beside
-   the active-count badge, present only while the snapshot's
-   downloadsFailedBadge is above zero. */
 .dl-fail-badge {
   display: none; align-items: center;
   font-size: 11px; font-weight: 700; line-height: 13px; color: var(--on-warn);
@@ -646,18 +509,6 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
 }
 .dl-fail-badge.on { display: inline-flex; }
 
-/* Download toast (0.32.3): the "started / blocked" glance.
-   A small pill at the popover's anchor (top 80, right 12 —
-   the DL_TOAST_* contract in core::layout; the app extends
-   the chrome rect by exactly the pill's height while the
-   notice is open, so the pill is never clipped by the
-   HWND). It is app-owned state mirrored from the snapshot
-   like the panels: Rust decides when it is open (born open
-   on a new task or a refused capture, closed by the 4 s
-   expiry, by any panel opening, or by the toast's own
-   click — which opens the Downloads panel instead). The
-   blocked variant leads in the theme's warn color. Every
-   string in it is network data and arrives via textContent. */
 #dl-toast {
   position: fixed; top: 80px; right: 12px; z-index: 7;
   max-width: 360px;
@@ -688,9 +539,6 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
 #dl-toast.shell-notice .dt-name {
   white-space: normal; overflow: visible; text-overflow: clip;
 }
-/* The badge pulse (0.32.3): one scale beat when a new
-   task appears — driven by the snapshot's notice sequence
-   changing, never by a timer in this page. */
 @keyframes dl-pulse {
   0% { transform: scale(1); }
   35% { transform: scale(1.3); }
@@ -698,18 +546,6 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
 }
 #dl-count.pulse { animation: dl-pulse 600ms ease; }
 
-/* Context menu (0.34.1): the content page's right-click
-   menu, rendered in the chrome face at the snapshot's
-   anchor point. The geometry numbers below are the
-   contract shared with src/core/layout.rs (CTX_MENU_W
-   236, row 30, separator total 9, vertical padding 6
-   there) — keep both places in sync. The menu is a pure
-   renderer: the snapshot carries the item list (this page
-   never hardcodes it), every label/shortcut string is
-   placed with textContent only, and a pick or a dismissal
-   is the only thing that crosses IPC. It sits above every
-   other overlay (z-index 8), so Escape and outside
-   pointerdowns reach it first. */
 #ctxmenu {
   position: fixed; width: 236px; z-index: 8;
   display: none; flex-direction: column; padding: 6px 6px;
@@ -717,13 +553,6 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
   box-shadow: var(--neu-raised);
 }
 #ctxmenu.on { display: flex; }
-/* Tab context menu (0.41.0): the tab strip's right-click
-   menu — the content menu's card, verbatim material and
-   geometry (236 wide, rows reuse .ctx-row / .ctx-sep),
-   in its own element because its open state, its stored
-   tab and its picks (tabcmd bodies, not ctx_pick) are
-   its own. The app positions it and grows the chrome
-   rect to contain it, like the content menu's. */
 #tabmenu {
   position: fixed; width: 236px; z-index: 8;
   display: none; flex-direction: column; padding: 6px 6px;
@@ -750,18 +579,6 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
   background: var(--surface); box-shadow: var(--neu-pressed);
 }
 
-/* Teleport panel (v26, defect D3): a CENTERED card. Through
-   v25 it was a 264px dropdown pinned to the right edge —
-   on an ultrawide window that put a small QR in the far
-   corner, hard to aim a phone at. Now: a 400px card centered
-   horizontally in the window, hanging from just under the
-   address row, with the QR at 264px. It lives in the chrome
-   document but paints in the panel extension of the chrome
-   rect (the app grows the chrome HWND downward while it is
-   open — the content underneath never moves).
-   The QR well is WHITE in both themes — a QR's quiet zone is
-   part of the symbol, and scanners expect the contrast; the
-   one deliberate non-material surface in the app. */
 #tpanel {
   top: 80px; left: 50%; transform: translateX(-50%);
   width: 400px; max-height: min(486px, calc(100vh - 90px)); overflow-y: auto;
@@ -805,14 +622,6 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
    ends at — so there is no banding line at the seam. The
    shade layer is the --feather-shade TOKEN: soft blue-gray in
    the light theme, deeper black in the dark. */
-/* Anchored by TOP, never bottom. Through v25
-   this strip (and #errbar) were bottom-anchored to the chrome
-   VIEWPORT — when the Teleport panel grew the chrome rect,
-   the viewport grew with it and both strips re-pinned ~424px
-   too low, painting the feather's dark shade as a black band
-   across the page. The feather belongs to rows 74-86 of the
-   header by contract; top-anchoring makes that true at every
-   chrome height. */
 #feather {
   position: fixed; left: 0; right: 0; top: 74px; height: 12px; z-index: 3;
   pointer-events: none;
@@ -870,8 +679,6 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
     </div>
 
     <div id="navbar">
-      <!-- v27 Workstream B: functional clusters, groove-separated.
-           DOM order == visual order == focus order. -->
       <div class="cluster" role="group" aria-label="Navigation">
         <button class="nbtn" id="back" title="Back (Alt+Left)" aria-label="Back">
           <svg viewBox="0 0 24 24" class="ic"><path d="M15 5l-7 7 7 7"/></svg>
@@ -1008,9 +815,6 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
 <script>
 "use strict";
 /*__DLROWS__*/
-/* Pico v26 chrome. This page is a pure renderer: it sends typed
-   commands and draws the snapshots Rust pushes via window.__pico.
-   All page/tab strings reach the DOM through textContent only. */
 var boot = "b" + Date.now().toString(36) + Math.floor(Math.random() * 1e9).toString(36);
 var req = 0;
 var state = null;
@@ -1023,12 +827,7 @@ function send(obj) {
 }
 
 var addrDirty = false;
-/* A6-F9: the tab a dirty address draft belongs to — a draft
-   must never follow the user across a tab switch. */
 var addrDirtyTabId = null;
-/* A1-F2: the active tab at the last render — the active tab
-   is scrolled into view only when this actually changes, so
-   a manual tabstrip scroll survives ordinary snapshots. */
 var lastActiveTabId = null;
 var tabstrip = document.getElementById("tabstrip");
 var newtabBtn = document.getElementById("newtab");
@@ -1050,23 +849,6 @@ function syncTabEl(el, tab) {
   if (tt) tt.textContent = tab.title || "Tab";
 }
 
-/* --- Movable tabs (0.41.0) ------------------------------------------
-   The tab vocabulary (core::tabcmd) rides the chrome
-   transport like the nav/dl vocabularies: sendTab wraps
-   payloads into the canonical body {"kind":"tab",
-   "action":"<verb>", ...args} and send adds the
-   v/boot/req framing (chrome-surface tab bodies dedupe
-   exactly like nav/dl bodies do). ORDER IS APP STATE:
-   this page never reorders its own strip — a drag only
-   tracks the tab immediately RIGHT of the painted drop
-   indicator (its id, or null at the end of the strip)
-   and posts it as the drop's `before`; the app resolves
-   the landing from that neighbour (core's
-   final_from_neighbor), so a tab opening or closing
-   between the last pointermove and the drop cannot
-   shift the landing the way the bare gap index this
-   page used to post could (0.41.3, Front B B-3). The
-   next snapshot re-renders the strip in the new order. */
 function sendTab(payload) {
   var obj = { kind: "tab" };
   for (var k in payload) obj[k] = payload[k];
@@ -1229,12 +1011,6 @@ function makeTab(tab) {
   var fav = document.createElement("span"); fav.className = "favicon";
   var spin = document.createElement("span"); spin.className = "spin";
   var tt = document.createElement("span"); tt.className = "tt";
-  /* Polish A3: the close control is NOT a nested interactive
-     element — it is a plain span (no role, no listener); the
-     TAB's own delegated click handler below recognizes a
-     press on it (closest(".x")) and closes, keeping the old
-     stopPropagation behaviour by simply not activating.
-     Keyboard users close with Ctrl+W / Delete, as before. */
   var x = document.createElement("span"); x.className = "x"; x.title = "Close tab";
   x.setAttribute("aria-hidden", "true");
   x.innerHTML = '<svg viewBox="0 0 24 24" class="ic"><path d="M5 5l14 14M19 5L5 19"/></svg>'; /* constant markup only */
@@ -1255,16 +1031,6 @@ function makeTab(tab) {
   el.addEventListener("auxclick", function (ev) {
     if (ev.button === 1) send({ t: "close_tab", tab: tab.id });
   });
-  /* Drag to reorder (0.41.0): pointer-based, thresholded.
-     A press on the close × never starts a drag. Past the
-     threshold the tab dims, the gap indicator paints,
-     and pointer capture keeps the move/up on this element
-     wherever the pointer roams in the strip. pointerup
-     commits (one `move` body naming the indicator's
-     right-hand neighbour); pointercancel
-     — the pointer leaving the window, the OS taking the
-     gesture — restores without a word to the app, as do
-     Escape and a window blur (both handled globally). */
   el.addEventListener("pointerdown", function (ev) {
     if (ev.button !== 0) return;
     /* A second pointer (a
@@ -1314,10 +1080,6 @@ function makeTab(tab) {
   }
   el.addEventListener("pointerup", function () { finishPointerDrag(true); });
   el.addEventListener("pointercancel", function () { finishPointerDrag(false); });
-  /* The tab's context menu (0.41.0): the app owns it —
-     this handler only reports the right-click (tab +
-     point); the menu card arrives in the snapshot's
-     tabContextMenu and its picks return as tab bodies. */
   el.addEventListener("contextmenu", function (ev) {
     ev.preventDefault();
     tabMenuTabId = tab.id;
@@ -1355,21 +1117,6 @@ function makeTab(tab) {
   return el;
 }
 
-/* Per-section render guards (blast radius).
-   A snapshot application is a sequence of independent
-   section renders (tabs, picker, teleport, downloads,
-   context menu, …). Through 0.34.1 an exception in ANY of
-   them aborted the whole application at that point: every
-   section after it silently kept its previous paint, and
-   nothing anywhere said so. Now the separable sections run
-   under guardSection: a throw is recorded in
-   window.__picoErrors, logged to the console, and painted
-   on the self-diagnosis strip — visible, never silent —
-   while the remaining sections still apply. The whole
-   application additionally runs under one outer guard in
-   window.__pico itself, so even a throw in the inline
-   sections (tabs/address) surfaces instead of vanishing.
-   A section that later succeeds clears its own error. */
 window.__picoErrors = {};
 function picoSectionError(name, err) {
   if (typeof console !== "undefined" && console.error) {
@@ -1410,10 +1157,6 @@ window.__pico = function (s) {
   }
 };
 
-/* picoApply section renderers (split for readability: the
-   snapshot applier used to be one ~280-line function; each
-   renderer below owns one surface and runs in the same
-   order picoApply always ran them). */
 
 /* Shell health, theme attributes and the version badge. */
 function applyShellChrome(s) {
@@ -1425,26 +1168,12 @@ function applyShellChrome(s) {
   var warn = document.getElementById("shellwarn");
   if (warn && warn.dataset.kind !== "error") warn.classList.remove("on");
   document.documentElement.setAttribute("data-theme", s.theme || "light");
-  /* v27 themes: the palette rides the same snapshot. Setting
-     two attributes IS the whole theme switch — every surface
-     is token-driven, so the new [data-palette] block applies
-     instantly with no reload and no flash of unstyled shell. */
   document.documentElement.setAttribute("data-palette", s.palette || "forest");
-  /* Badge shows the display version (0.32: the name the
-     user gives the release) — the static badge and the
-     snapshot-driven badge must agree. */
   document.getElementById("ver").textContent = String(s.version || "__PICO_VERSION__");
 }
 
 /* Tabs: keyed reconciliation of the strip. */
 function renderTabs(s) {
-  /* Tabs: KEYED reconciliation — an existing
-     tab's element is updated in place and only moved (via
-     insertBefore) when its position actually changes (A1-S1);
-     departed tabs are removed; new tabs are created. The v27
-     rebuild destroyed the focused tab element on every routine
-     snapshot, dropping keyboard focus to <body> and silently
-     killing arrow/Delete tab operations. */
   var scroll = tabstrip.scrollLeft;
   var existingTabs = {};
   var existingOrder = [];
@@ -1452,9 +1181,6 @@ function renderTabs(s) {
     existingTabs[el.dataset.tabId] = el;
     existingOrder.push(el);
   });
-  /* A1-F6: remember the tab element holding keyboard focus
-     (and its strip index) before reconciliation removes
-     anything, so focus can land on its replacement below. */
   var focusedTabEl = (document.activeElement && document.activeElement.classList &&
     document.activeElement.classList.contains("tab")) ? document.activeElement : null;
   var focusedTabIndex = focusedTabEl ? existingOrder.indexOf(focusedTabEl) : -1;
@@ -1470,16 +1196,6 @@ function renderTabs(s) {
     } else {
       tabEl = makeTab(tabRec);
     }
-    /* A1-S1: the element is already in place when it sits in
-       the strip directly after the previous tab of the new
-       order (or first, for the first tab) — skip the move
-       entirely then; otherwise append it into the strip.
-       (REMASTER 03-F5: the new-tab button is no longer a
-       strip child — it sits after the strip in the top row,
-       pinned outside the scroll area — so it can no longer
-       serve as the insertion anchor; appending into the
-       strip lands the tab in the same place, after the
-       previous tab of the new order.) */
     var tabInPlace = tabEl.parentNode === tabstrip &&
       (prevTabEl ? tabEl.previousElementSibling === prevTabEl
                  : (tabEl.previousElementSibling === null ||
@@ -1489,18 +1205,10 @@ function renderTabs(s) {
   }
   for (var goneId in existingTabs) {
     if (!seenTabs[goneId]) {
-      /* 0.41.3 (Front B S-1): the departed tab was the
-         one being dragged — retire the drag with it, so
-         no drop indicator strands and no drag state
-         lingers over a tab that no longer exists. */
       if (dragTab && String(dragTab.id) === goneId) endDrag();
       existingTabs[goneId].remove();
     }
   }
-  /* A1-F6: the focused tab was closed by this reconciliation —
-     move focus to the tab now at the same strip index (clamped
-     to the last tab), falling back to the active tab element,
-     instead of dropping focus to <body>. */
   if (focusedTabEl && !seenTabs[focusedTabId]) {
     var remainingTabs = tabstrip.querySelectorAll(".tab");
     var focusTarget = null;
@@ -1517,10 +1225,6 @@ function renderTabs(s) {
   }
   tabstrip.scrollLeft = scroll;
   var activeEl = tabstrip.querySelector('[aria-selected="true"]');
-  /* A1-F2: scroll the active tab into view ONLY when the
-     active tab id changed since the last render — otherwise
-     the scrollIntoView would defeat the scrollLeft restored
-     just above on every ordinary snapshot (badge updates…). */
   if (s.active !== lastActiveTabId) {
     lastActiveTabId = s.active;
     /* Focus follows activation: when DOM focus sits on a tab
@@ -1548,13 +1252,6 @@ function renderAddress(s) {
      any other state. The one-shot focus hint rides snapshots
      that follow a fresh tab's creation: focus + select, so
      typing replaces the prefilled text. */
-  /* A6-F9: the draft belongs to ONE tab — when the active tab
-     differs from the tab the dirty draft was typed in, the
-     draft is dropped and the input resyncs to the new tab's
-     address (it must not be submitted into the wrong tab).
-     A1-F4: a focus hint (fresh tab) likewise forces a resync
-     over a dirty draft in the already-focused input, so the
-     fresh tab shows its own address state, selected. */
   var draftWrongTab = addrDirty && addrDirtyTabId !== null &&
     addrDirtyTabId !== undefined && s.active !== addrDirtyTabId;
   var forceAddrResync = !!(s.focusAddr && document.activeElement === addr && addrDirty);
@@ -1604,10 +1301,6 @@ function renderStatus(s) {
   }
   var sh = document.getElementById("shield");
   sh.setAttribute("aria-pressed", s.shieldOn ? "true" : "false");
-  /* On but listless is NOT the protected look: the class
-     strips the pressed/glow treatment and shows the warn
-     dot instead (CSS above). Off, or on with an engine,
-     renders exactly as before. */
   sh.classList.toggle("shield-unavailable", !!(s.shieldOn && s.shieldAvailable === false));
   /* Polish F7: when Shield is on but no engine is installed
      (lists missing), the title/aria must say so — not "ON". */
@@ -1643,9 +1336,6 @@ function renderStatus(s) {
     lb.classList.remove("on");
     lb.textContent = "";
   }
-  /* Theme picker (v27): the catalogue + open state ride the
-     snapshot; the grid re-renders only when the catalogue or
-     the current palette changes. */
   guardSection("picker", function () { renderPicker(s); });
   var wantPpOpen = !!s.paletteOpen;
   if (wantPpOpen !== ppOpen) {
@@ -1656,14 +1346,6 @@ function renderStatus(s) {
     document.getElementById("palette").setAttribute("aria-expanded", ppOpen ? "true" : "false");
     if (!ppOpen) returnFocusIfOrphaned(ppReturnEl || document.getElementById("palette"), document.getElementById("ppanel"));
   }
-  /* Teleport (v26): the open state is
-     APP-OWNED and rides the snapshot (`teleportOpen`), exactly
-     like the picker's — Rust closes the panel on navigation,
-     tab switch and conversion, and the chrome now MIRRORS that
-     close instead of keeping a stale panel painted (which also
-     resurfaced over the picker and swallowed the next Teleport
-     click as a phantom "close"). Mirroring a Rust-side close
-     does not send `teleport_close` back: Rust already knows. */
   if (lastActive !== null && s.active !== lastActive && ppOpen) {
     closePalette();
   }
@@ -1692,16 +1374,9 @@ function renderStatus(s) {
     tpAwaiting = false;
     renderTeleport(s.teleport);
   }
-  /* Downloads (0.32): the count badge, the panel's open state
-     and the task list all ride the snapshot, exactly like
-     Teleport/palette — Rust owns the open state; this page
-     mirrors it (a Rust-side close is never echoed back). */
   guardSection("dl-render", function () { syncDownloads(s); });
   guardSection("context-menu", function () { syncContextMenu(s); });
   guardSection("tab-menu", function () { syncTabMenu(s); });
-  /* Bookmark star (0.41.0): filled iff the snapshot says
-     the ACTIVE tab's URL is bookmarked — a pure mirror,
-     like the Shield/Lite latches. */
   guardSection("bookmark", function () {
     starEl.setAttribute("aria-pressed", s.bookmarked ? "true" : "false");
     starEl.title = s.bookmarked
@@ -1734,13 +1409,6 @@ function picoApply(s) {
   renderStatus(s);
 }
 
-/* --- Teleport panel (v26) ---------------------------------------------
-   The panel is a pure renderer over the snapshot's teleport
-   payload: Rust resolves the URL and encodes the QR; this code
-   draws the matrix it is given (rows of "1"/"0" become one SVG
-   path — the matrix is data, never markup) and owns only the
-   panel's open/closed presentation state. Closing always tells
-   Rust (teleport_close) so the chrome bounds shrink back. */
 var tpOpen = false;
 var tpAwaiting = false;
 var lastActive = null;
@@ -1780,11 +1448,6 @@ function renderTeleport(tp) {
   urlInput.style.display = hasUrl ? "" : "none";
   copyBtn.style.display = hasUrl ? "" : "none";
   urlInput.value = tp.url || "";
-  /* The field never hides the URL's start —
-     the full string rides the tooltip, a click selects all
-     (below), and the scroll is pinned HOME after rendering:
-     an overflow that auto-scrolled to the end was part of
-     how the v25 field mis-showed the address. */
   urlInput.title = tp.url || "";
   urlInput.scrollLeft = 0;
   if (urlInput.setSelectionRange) {
@@ -1818,11 +1481,6 @@ document.getElementById("tp-copy").addEventListener("click", function () {
   var urlInput = document.getElementById("tp-url");
   var btn = document.getElementById("tp-copy");
   var text = urlInput.value;
-  /* "Copied" (and the Rust-side log line) only
-     on an actual success — the v27 handler reported success on
-     every path, including clipboard rejection + fallback
-     failure, leaving the user with an empty clipboard and a
-     confident button. */
   function done() {
     send({ t: "teleport_copy" });
     btn.textContent = "Copied";
@@ -1847,28 +1505,11 @@ document.getElementById("tp-copy").addEventListener("click", function () {
   }
 });
 
-/* --- Theme picker panel (v27) -----------------------------------------
-   A pure renderer like Teleport's: the snapshot carries the
-   catalogue (id, name, the six palette hexes) from the one
-   Rust-side table; this page draws cards from that data and
-   sends back only the chosen id. Dot colors are set as inline
-   styles built from those hex strings (our own constants —
-   they are data values, never markup). Opening/closing is
-   app-owned state (paletteOpen in the snapshot), so the two
-   centered panels can never both be open: the app closes one
-   when the other is requested, and the snapshot closes the
-   local UI of the loser. */
 var ppOpen = false;
 var ppRenderKey = "";
 
 function renderPicker(s) {
   if (!s.themes || !s.themes.length) return;
-  /* The rebuild key is the CATALOGUE (ids +
-     names + slot hexes), not the selection. A palette switch
-     used to rebuild the whole grid just to move `aria-pressed`,
-     destroying the focused card mid-interaction; the selection
-     now updates in place below, and a rebuild happens only when
-     the catalogue itself actually changes. */
   var key = s.themes.map(function (t) {
     return t.id + "|" + t.name + "|" + (t.slots || []).join(",");
   }).join(";");
@@ -1929,30 +1570,6 @@ document.getElementById("palette").addEventListener("click", function () {
 document.getElementById("pp-close").addEventListener("click", function () { closePalette(); });
 document.getElementById("pp-backdrop").addEventListener("click", function () { closePalette(); });
 
-/* --- Downloads panel (0.34) -----------------------------------------
-   Rebuilt on the shared DlRows renderer (spliced in above —
-   the same bytes the downloads page runs): the popover list
-   is DlRows.renderTaskList(snapshot, "popover") and every
-   task gesture is posted by DlRows.bindCommands through
-   sendDl, which wraps payloads into the canonical downloads
-   body {"kind":"dl","action":"<verb>", ...args} on the same
-   postMessage transport the other ChromeCmds use (send adds
-   the v/boot/req framing). The snapshot is THE downloads
-   snapshot {tasks, active_count, failed_unseen, settings,
-   notice}: it rides the chrome snapshot in `s.downloads`
-   when that field is an object with a tasks array; the
-   0.33 fragment shape (bare task array + downloadsActive /
-   downloadsFailedBadge / downloadsDefaultConn /
-   downloadsNotice siblings) is still accepted and folded
-   into the canonical shape here, and DlRows normalizes
-   either. The panel's open state stays app-owned
-   (`downloadsOpen`), mirrored exactly like teleportOpen /
-   paletteOpen — a Rust-side close is never echoed back.
-   Focus discipline: while a row's conn select is focused a
-   re-render restores that select's value + focus (its
-   change event carries the user's pick); the add-url input
-   is local state — snapshots never write it, and a
-   successful Add send clears it. */
 var dpOpen = false;
 /* Toast state: the sequence of the notice this page last
    rendered (a new sequence re-renders + pulses; the same
@@ -1985,20 +1602,6 @@ function sendDl(payload) {
   send(obj);
 }
 
-/* --- Bookmarks + suggestions (0.41.0) ------------------------------
-   The nav vocabulary (core::navcmd) rides the same chrome
-   transport as downloads: sendNav wraps payloads into the
-   canonical body {"kind":"nav","action":"<verb>", ...args}
-   and send adds the v/boot/req framing (chrome-surface nav
-   bodies dedupe exactly like dl bodies do). The star is a
-   pure mirror: its filled state comes from the snapshot's
-   `bookmarked` field; clicking it (or Ctrl+D) posts
-   bookmark-toggle and the NEXT snapshot confirms. The
-   suggestions dropdown is painted from the app's answer
-   push (window.__picoNavSuggestions): bookmark matches
-   first, then history by frecency — the ORDER is core's
-   (core::navstore), this page only appends the final "go"
-   row for the raw typed input and paints. */
 function sendNav(payload) {
   var obj = { kind: "nav" };
   for (var k in payload) obj[k] = payload[k];
@@ -2019,16 +1622,10 @@ var suggestQuery = "";     /* the query the painted rows answer */
 var suggestDraft = "";     /* the input text when the dropdown opened (Esc restores it) */
 var suggestTabId = null;   /* the tab the open dropdown belongs to */
 var suggestTimer = null;
-var suggestGen = 0;        /* bumped on every input event (0.41.2) */
+var suggestGen = 0;
 var suggestPaintGen = -1;  /* the generation the painted rows answer */
 
 function closeSuggest(notify) {
-  /* A pending debounce timer
-     dies with the close — through 0.41.0 Escape closed
-     the dropdown and the timer fired anyway 60ms later,
-     its answer passing both staleness guards (same
-     query, still focused) and reopening what the user
-     had just dismissed. */
   if (suggestTimer !== null) { clearTimeout(suggestTimer); suggestTimer = null; }
   if (!suggestOpen) return;
   suggestOpen = false;
@@ -2042,10 +1639,6 @@ function closeSuggest(notify) {
   if (notify) send({ t: "suggest_close" });
 }
 
-/* Favicon (0.41.2): a row's `icon` field is the host's
-   cached icon as a data URI, or null. Anything else —
-   missing, not a string, not a PNG data URI — degrades
-   to the kind glyph, never a broken row. */
 function sugIconUri(v) {
   return typeof v === "string" && v.indexOf("data:image/png;base64,") === 0 ? v : null;
 }
@@ -2132,11 +1725,6 @@ suggestListEl.addEventListener("mousedown", function (ev) {
 });
 
 function acceptSuggest(idx) {
-  /* Rows painted for an
-     older query are not acceptable — during the 60ms
-     debounce window the box already holds a newer
-     query, and accepting a stale row navigates
-     somewhere the user is no longer asking about. */
   if (suggestGen !== suggestPaintGen) return;
   var row = suggestRows[idx];
   if (!row) return;
@@ -2222,13 +1810,6 @@ function syncDownloads(s) {
   /* A panel opening retires a showing shell notice instead
      of painting over the panel. */
   if ((wantOpen || ppOpen || tpOpen) && shellNoticeShown) dismissShellNotice(true);
-  /* Toast: the notice mirrors like the panel — app-owned
-     open state plus a sequence number. A NEW sequence
-     (re)renders the pill and pulses the badge once; the
-     same sequence never re-triggers. The pill never paints
-     over the open panel. Expiry arrives as open:false.
-     Kinds (0.33): started / finished / failed / blocked —
-     failed and blocked carry the warn styling. */
   var notice = snap.notice;
   var toast = document.getElementById("dl-toast");
   if (notice && notice.open && !wantOpen) {
@@ -2315,21 +1896,10 @@ function syncDownloads(s) {
       defSel.value = String(defConn);
     }
   }
-  /* Task rows via the shared renderer's keyed
-     reconciliation (research 08 G1/R1+R2): unchanged rows
-     keep their DOM nodes, so a focused conn select is
-     never revalued or rebuilt — the old save/restore
-     scaffold is retired. While the popover is CLOSED the
-     list render is skipped entirely; it renders once on
-     open (badges/toast above read the snapshot, not the
-     list DOM, so nothing visible changes). */
   if (dpOpen) {
     DlRows.syncTaskList(document.getElementById("dl-list"), snap, "popover");
   }
   document.getElementById("dl-empty").classList.toggle("on", snap.tasks.length === 0);
-  /* Aggregate speed (0.35): with 2+ tasks downloading,
-     the header shows the SUM of the same speed_bps meter
-     values the rows print; otherwise it stays empty. */
   var aggEl = document.getElementById("dl-agg");
   var dlCount = 0;
   var dlSum = 0;
@@ -2374,9 +1944,6 @@ document.getElementById("downloads").addEventListener("click", function () {
   sendDl({ action: "open-panel" });
 });
 document.getElementById("dp-close").addEventListener("click", function () { closeDownloads(); });
-/* Toast click: dismiss the notice — the app opens the
-   downloads page in response (0.34: the single
-   dismiss-notice verb replaces the per-kind routing). */
 document.getElementById("dl-toast").addEventListener("click", function () {
   /* A shell notice dismisses ONLY: no downloads dismiss
      verb, no Downloads page. A download notice keeps the
@@ -2390,9 +1957,6 @@ document.getElementById("dl-toast").addEventListener("click", function () {
 document.getElementById("dl-all").addEventListener("click", function () {
   sendDl({ action: "open-page" });
 });
-/* Footer companions (0.35): clear-completed and the
-   id-less open-folder verb (the payload object must not
-   carry an id property at all). */
 document.getElementById("dl-clear-finished").addEventListener("click", function () {
   sendDl({ action: "clear-completed" });
 });
@@ -2443,20 +2007,6 @@ dlAddUrl.addEventListener("keydown", function (ev) {
   if (ev.key === "Enter") { ev.preventDefault(); submitDownloadAdd(); }
 });
 
-/* --- Context menu (0.34.1) ------------------------------------------
-   A pure renderer over the snapshot's `contextMenu` field:
-   null hides the menu; otherwise {x, y, items} anchors it
-   and lists its rows. The item list is Rust's — this page
-   renders whatever the snapshot carries and never hardcodes
-   an item. Rows are rebuilt only when the signature (x / y /
-   items as JSON) changes, so an unrelated snapshot does not
-   churn the open menu's DOM. Every label and shortcut is
-   placed with textContent only. An enabled row's click sends
-   {t:"ctx_pick", id}; a disabled row sends nothing.
-   Dismissal mirrors closeDownloads' habit: the local open
-   state is cleared, the face hides, and Rust is told with
-   {t:"ctx_close"} — a Rust-side close arriving as
-   contextMenu:null is mirrored silently, never echoed. */
 var ctxOpen = false;
 var ctxSig = "";
 
@@ -2564,24 +2114,6 @@ function syncContextMenu(s) {
   if (!wasOpen) focusFirstCtxRow(el);
 }
 
-/* --- Tab context menu (0.41.0) --------------------------------------
-   A pure renderer over the snapshot's `tabContextMenu`
-   field, the content menu's twin: null hides the menu;
-   otherwise {x, y, items} anchors it and lists its rows
-   (built by core::tabcmd from the tab's strip position
-   and its new-Pico plan — this page never hardcodes an
-   item or a label). Rows reuse the .ctx-row anatomy.
-   A pick is a TAB body naming the right-clicked tab
-   (tabMenuTabId): move_left/move_right ride the
-   `move-step` verb, open_new_pico the `open-in-new-pico`
-   verb, and reopen_closed the argument-free
-   `reopen-closed` verb (it acts on the shell's
-   closed-tab stack, not on the right-clicked tab). The pick hides the menu locally; the app retires
-   its own state when the pick executes and the next
-   snapshot confirms. A dismissal (Escape, outside
-   pointerdown) tells Rust with {t:"tab_menu_close"} — a
-   Rust-side close arriving as tabContextMenu:null is
-   mirrored silently, never echoed. */
 var tabCtxOpen = false;
 var tabCtxSig = "";
 
@@ -2702,12 +2234,7 @@ addr.addEventListener("input", function () {
      and any keyboard selection into them. */
   suggestGen++;
   suggestSel = -1;
-  /* A6-F9: record WHICH tab this draft belongs to. */
   addrDirtyTabId = state ? state.active : null;
-  /* 0.41.0 suggestions: ask core for matches (debounced —
-     the answer paints through __picoNavSuggestions and
-     drops itself if the box has moved on). An emptied
-     box closes the dropdown instead of querying. */
   if (suggestTimer !== null) clearTimeout(suggestTimer);
   var q = addr.value.trim();
   if (!q) {
@@ -2726,13 +2253,6 @@ addr.addEventListener("blur", function () {
   if (state) addr.value = state.address || "";
 });
 addr.addEventListener("keydown", function (ev) {
-  /* 0.41.0: while the suggestions dropdown is open it
-     owns the navigation keys. Enter with no selection
-     falls through to the plain submit below (the "go"
-     row's meaning); Escape closes and restores the
-     draft the user had when the dropdown opened, and
-     does NOT blur (that is the closed-dropdown Escape
-     behavior below). */
   if (suggestOpen) {
     if (ev.key === "ArrowDown") { ev.preventDefault(); moveSuggest(1); return; }
     if (ev.key === "ArrowUp") { ev.preventDefault(); moveSuggest(-1); return; }
@@ -2757,10 +2277,6 @@ addr.addEventListener("keydown", function (ev) {
     if (text) send({ t: "navigate", text: text });
     addr.blur();
   } else if (ev.key === "Escape") {
-    /* A1-F3: this Escape is the address input's own (revert
-       the draft) — keep it from ALSO reaching the document
-       handler, which would dismiss an open panel with the
-       same keypress. */
     ev.stopPropagation();
     addrDirty = false;
     addrDirtyTabId = null;
@@ -2770,24 +2286,12 @@ addr.addEventListener("keydown", function (ev) {
 });
 addr.addEventListener("focus", function () {
   addr.select();
-  /* 0.41.0: focusing the bar re-asks the star's state —
-     the answer rides the next snapshot's `bookmarked`
-     field (bookmark-query changes nothing itself). */
   sendNav({ action: "bookmark-query" });
 });
 
-/* A drag dies with the window's focus (0.41.0): the
-   pointer is gone, the drop must not land later. */
 window.addEventListener("blur", function () { if (dragTab) endDrag(); });
 
 document.addEventListener("keydown", function (ev) {
-  /* Escape cancels an in-flight tab drag first (0.41.0):
-     the drag restores, no body is sent. */
-  /* Escape cancels an ARMED
-     press too, not only an active drag — through
-     0.41.0 a sub-threshold press survived Escape and a
-     later 6px move started the drag the user had just
-     cancelled. */
   if (ev.key === "Escape" && dragTab) { endDrag(); return; }
   if (ev.key === "Escape" && suggestOpen) { closeSuggest(true); return; }
   if (ev.key === "Escape" && ctxOpen) { closeCtxMenu(); return; }
@@ -2803,14 +2307,6 @@ document.addEventListener("keydown", function (ev) {
     if (at && at.loading) { send({ t: "stop_load" }); return; }
   }
   var mod = ev.ctrlKey || ev.metaKey;
-  /* 0.41.0: Ctrl+Shift+PageUp / PageDown moves the ACTIVE
-     tab one position (clamped at the ends by core). No
-     collision: no other binding in this document names
-     PageUp/PageDown, and Ctrl+Shift+Tab (below) is the
-     cycling chord, a different key. When a CONTENT view
-     holds focus these keys never reach this document:
-     the app's accelerator registration forwards them as
-     a shell event instead (the Ctrl+J choke point). */
   if (mod && ev.shiftKey && (ev.key === "PageUp" || ev.key === "PageDown")) {
     ev.preventDefault();
     if (state) sendTab({ action: "move-step", tab: state.active, dir: ev.key === "PageUp" ? -1 : 1 });
@@ -2825,12 +2321,6 @@ document.addEventListener("keydown", function (ev) {
   else if (mod && (ev.key === "l" || ev.key === "L")) { ev.preventDefault(); addr.focus(); addr.select(); }
   else if (mod && (ev.key === "r" || ev.key === "R")) { ev.preventDefault(); send({ t: "reload" }); }
   else if (mod && (ev.key === "j" || ev.key === "J")) { ev.preventDefault(); sendDl({ action: "open-page" }); }
-  /* 0.41.0: Ctrl+D toggles the active tab's bookmark (the
-     star's keyboard twin — same nav verb, same dedupe);
-     Ctrl+H opens the managed history page. When a CONTENT
-     view holds focus these keys never reach this document:
-     the app's accelerator registration (the Ctrl+J choke
-     point) forwards them as shell events instead. */
   else if (mod && (ev.key === "d" || ev.key === "D")) { ev.preventDefault(); sendNav({ action: "bookmark-toggle" }); }
   else if (mod && (ev.key === "h" || ev.key === "H")) { ev.preventDefault(); send({ t: "history_page" }); }
   else if (ev.key === "F5") { ev.preventDefault(); send({ t: "reload" }); }

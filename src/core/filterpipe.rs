@@ -1,17 +1,10 @@
-//! The unified request-filter pipeline (defect D6).
+//! The unified request-filter pipeline.
 //!
-//! v25 composed its two filters as an afterthought in the COM
-//! handler: the Shield decided inside its runtime, then the
-//! handler read Lite's flag separately and ran a second,
-//! parallel classification with a *different* local-origin test
-//! (Lite: the whole 127.0.0.0/8 block; Shield: only 127.0.0.1).
 //! A page on 127.0.0.2 was "public" to one layer and "local" to
 //! the other; the two layers read their on/off atomics at
 //! different moments, so a toggle landing mid-handler could
 //! produce a decision neither state described; and Lite-era
 //! pages got no document layer at all when the Shield was off.
-//!
-//! v26 decides every request exactly once, here:
 //!
 //! * [`classify_origin`] is the ONE origin classifier — page
 //!   and request, Shield and Lite all read it. Loopback means
@@ -28,20 +21,13 @@
 //!   counts it. Double-counting is impossible by construction.
 //!
 //! The Shield's ABP rule semantics are untouched: the pipeline
-//! calls the same engine entry point the v25 runtime called.
+//! calls the same engine entry point the runtime called.
 //! What changed is composition, classification and counting —
 //! the layering — per the D6 order.
 //!
-//! (Lite semantics v2) extends the composition with
-//! two facts per request — whether the page is watch-shaped
-//! and whether the tab has designated a chosen video. On a
-//! watch-shaped page, or in a chosen tab, Media-class and
-//! stream-shaped requests are never Lite-blocked: blocking
-//! them was the v28 regression (the main video streams
-//! through exactly those shapes). Images and fonts stay
-//! Lite-blocked everywhere, so thumbnails and posters still
-//! die; the document play gate remains the guarantee that
-//! nothing unchosen can actually play.
+//! Images and fonts stay Lite-blocked everywhere, so thumbnails
+//! and posters still die; the document play gate remains the
+//! guarantee that nothing unchosen can actually play.
 
 use crate::core::shield::{host_of, is_local_host, ResourceType, ShieldEngine};
 
@@ -90,12 +76,8 @@ pub struct FilterState {
 /// the request URL, the page's live URL (the D7 single source
 /// of truth via the runtime's page state), the resource type
 /// *after* the main-frame reclassification (Document →
-/// Subdocument for iframes), and the HTTP method for
-/// `$method=` rules. The last two facts are Lite v2's
-/// `page_watch_shaped` derives from the page URL
-/// via [`crate::core::lite::is_watch_shaped_url`], and
-/// `tab_chosen` is the tab's chosen-video designation in the
-/// shared Lite runtime.
+/// Subdocument for iframes), and the HTTP method for `$method=`
+/// rules.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RequestFacts {
     pub url: String,
@@ -116,51 +98,24 @@ pub enum Verdict {
     ShieldBlock(ResourceType),
     LiteBlock(ResourceType),
     /// The Shield's `$removeparam` pass rewrote the request
-    /// URL (revamp 05, G3): the handler applies the carried URL
+    /// URL: the handler applies the carried URL
     /// through the request object's `SetUri` and lets the
     /// request proceed. Not a block — no counter moves.
     Rewrite(String),
 }
 
 /// Decide one request.
-///
-/// Order (each step is a law, pinned by the matrix tests):
-/// 1. Local/internal on EITHER side (page or request) → Allow.
-///    The local-sacred law, one classifier, both layers.
-/// 2. Shield on + engine says block → ShieldBlock. The
-///    Shield's verdict is final: Lite never sees the request.
-/// 3. Lite on (semantics v2) → LiteBlock, where:
-///    image/font classes are blocked always; the media class
-///    and XHR/other media-stream shapes are blocked ONLY when
-///    the page is not watch-shaped AND the tab has no chosen
-///    video — on a watch page or in a chosen tab they are the
-///    chosen video's own bytes and pass.
-/// 4. Shield on + a `$removeparam` rule applies → Rewrite
-///    (revamp 05, G3): the request proceeds with tracking
-///    parameters stripped; never a block, never a rescue.
-/// 5. Allow.
 pub fn decide(facts: &RequestFacts, state: FilterState, engine: Option<&ShieldEngine>) -> Verdict {
     if classify_origin(&facts.page_url) != OriginClass::Public
         || classify_origin(&facts.url) != OriginClass::Public
     {
         return Verdict::Allow;
     }
-    // Only GET and HEAD requests are ever Shield-touched
-    // (v22 law; the pipeline owns it): neutering a non-GET
-    // response can break form posts and API writes, so the
-    // Shield steps are skipped entirely for them. HEAD carries
-    // no body to corrupt, so it stands with GET (it was silently exempt through v27). An
-    // unnamed method proceeds. Also removed was the
-    // v25-era `ShieldRuntime::should_block` seam: it had no
-    // production callers left, yet its tests asserted POST
-    // blocking the real browser never performed; the
-    // pipeline's matrix tests now pin the law where it
-    // actually runs.
+    // An unnamed method proceeds.
     let method_allows = facts
         .method
         .as_deref()
-        .map(|m| m.eq_ignore_ascii_case("GET") || m.eq_ignore_ascii_case("HEAD"))
-        .unwrap_or(true);
+        .is_none_or(|m| m.eq_ignore_ascii_case("GET") || m.eq_ignore_ascii_case("HEAD"));
     if state.shield_on && method_allows {
         if let Some(engine) = engine {
             if engine
@@ -193,25 +148,14 @@ pub fn decide(facts: &RequestFacts, state: FilterState, engine: Option<&ShieldEn
         {
             return Verdict::LiteBlock(facts.rtype);
         }
-        // A Media request in a chosen context is allowed
-        // by Lite, but it is not decided yet: it falls
-        // through to the step-4 `$removeparam` pass below,
-        // exactly like a stream shape in a chosen context,
-        // so tracking parameters on the chosen video's own
-        // media URLs are still stripped.
-        // Lite stream backstop (v28, narrowed v29): MSE
-        // streaming fetches its segments through fetch/XHR,
-        // whose context classifies as Xhr — never a Lite class
-        // — so streamed video (YouTube hover previews first
-        // among them) sailed through Lite while direct <video>
-        // loads were blocked. A fetch/XHR-shaped request whose
-        // URL is a media-stream shape is Lite's too — but ONLY
-        // outside a chosen context: the main video streams
-        // through exactly these shapes, and v28 blocked them
-        // unconditionally, which is why the chosen video
-        // starved. Default-deny stands on home/channel/search
-        // pages (their stream fetches are previews). The
-        // matcher is deliberately narrow
+        // A Media request in a chosen context is allowed by
+        // Lite, but it is not decided yet: it falls through to
+        // the step-4 `$removeparam` pass below, exactly like a
+        // stream shape in a chosen context, so tracking
+        // parameters on the chosen video's own media URLs are
+        // still stripped. Default-deny stands on
+        // home/channel/search pages (their stream fetches are
+        // previews). The matcher is deliberately narrow
         // (core::lite::is_media_stream_url): API JSON —
         // including the innertube player responses the Shield
         // prunes — is not a stream shape and never matches.
@@ -222,7 +166,7 @@ pub fn decide(facts: &RequestFacts, state: FilterState, engine: Option<&ShieldEn
             return Verdict::LiteBlock(facts.rtype);
         }
     }
-    // The `$removeparam` pass (revamp 05, G3) runs last: only
+    // The `$removeparam` pass runs last: only
     // a request both layers allowed can be rewritten, under
     // the same GET/HEAD gate as the Shield block step. A
     // rewrite never rescues a blocked request and never blocks
@@ -243,7 +187,7 @@ pub fn decide(facts: &RequestFacts, state: FilterState, engine: Option<&ShieldEn
 }
 
 // ---------------------------------------------------------------------------
-// The ghost-box collapse layer (defect D6-a)
+// The ghost-box collapse layer
 // ---------------------------------------------------------------------------
 
 /// Document-layer companion to the network pipeline: when a
@@ -260,35 +204,16 @@ pub fn decide(facts: &RequestFacts, state: FilterState, engine: Option<&ShieldEn
 /// the `<img>` (or its `<picture>` parent) with an inline
 /// `display:none !important`.
 ///
-/// Laws, mirroring the other runtimes:
-/// - No-op on non-http(s) and loopback pages (the classifier's
-///   definition, spelled for JS: localhost, *.localhost, ::1,
-///   0.0.0.0, 127.0.0.0/8 as a numeric literal —
-///   A2-L2 aligned the spelling with the Rust classifier).
-/// - Dynamically disarmed by `window.__picoCollapseOff`, which
-///   the app maintains on every load AND on every toggle from
-///   the live flags (through v27 only loads
-///   maintained it, so a mid-session toggle left the layer in
-///   the previous state's posture until the next navigation).
-/// - Never throws into the page; every step is guarded.
-///
-/// narrowed WHAT it collapses. Through v27
-/// any image error — and any `<source>` error — collapsed the
-/// element immediately, which broke two legitimate patterns:
-/// a `<picture>` whose first candidate 404s (the source error
-/// collapsed the whole picture before the fallback candidate
-/// was tried) and the classic onerror fallback-src swap (the
-/// capture listener hid the element before the page's own
-/// handler could recover it). Now: `<source>` errors never
+/// Narrowed WHAT it collapses. Now: `<source>` errors never
 /// collapse (candidate fallthrough is the element's job; the
 /// `<img>` errors only when every candidate is dead), and an
 /// `<img>` error schedules a deferred revalidation — the
-/// collapse lands only if the element is still broken, with
-/// the same src, a moment later. Pico's own blocked images
-/// never error at all (they are answered with a 1×1 GIF); the
-/// layer's real targets are images that fail outright — dead
-/// ad slots and filter-killed embeds — which stay broken
-/// through the revalidation window and still collapse.
+/// collapse lands only if the element is still broken, with the
+/// same src, a moment later. Pico's own blocked images never
+/// error at all (they are answered with a 1×1 GIF); the layer's
+/// real targets are images that fail outright — dead ad slots
+/// and filter-killed embeds — which stay broken through the
+/// revalidation window and still collapse.
 ///
 /// It rides inside the Shield's document script (third segment)
 /// and is also injected standalone on Lite-only pages, where no
@@ -299,10 +224,6 @@ pub const COLLAPSE_RUNTIME: &str = r#"(function () {
     if (window.__picoCollapse) return;
     window.__picoCollapse = 1;
     if (location.protocol !== "http:" && location.protocol !== "https:") return;
-    // AUDIT 0.31 (A2-F4+F5): normalize the hostname ONCE at
-    // acquisition — strip trailing dots, like the Rust layer's
-    // host_of already does — so foo.localhost. / 127.0.0.1.
-    // classify loopback here exactly as they do in Rust.
     var host = (location.hostname || "").toLowerCase().replace(/\.+$/, "");
     if (!host || host === "localhost" || host === "localhost." || host === "::1" || host === "[::1]" || host === "0.0.0.0" ||
         host.endsWith(".localhost") || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)) return;
@@ -321,8 +242,6 @@ pub const COLLAPSE_RUNTIME: &str = r#"(function () {
     window.addEventListener("error", function (ev) {
       if (off()) return;
       var t = ev && ev.target;
-      // A2-H2: SOURCE errors are candidate fallthrough, never
-      // a collapse reason.
       if (!t || t.tagName !== "IMG") return;
       var srcAtError = "";
       try { srcAtError = t.getAttribute("src") || ""; } catch (e) {}
@@ -358,81 +277,9 @@ pub const COLLAPSE_RUNTIME: &str = r#"(function () {
 })();
 "#;
 
-// ---------------------------------------------------------------------------
-// The Lite play gate (v28 — the hover-preview fix, document half)
-// ---------------------------------------------------------------------------
-
-/// Why this exists (the user's reports, 2026-11-01): v28's
-/// gate fixed the first report — with Lite on, YouTube still
-/// played inline previews when a thumbnail was hovered — and
-/// caused the second: the video the user actually wanted to
-/// watch no longer loaded at all. The network layer never sees
-/// preview bytes as media — MSE streaming fetches segments
-/// through fetch/XHR (WebView2 context: Xhr), and the preview
-/// element plays from a `blob:` URL — but the MAIN video
-/// streams through exactly the same shapes, and its player
-/// calls `play()` programmatically after navigation with no
-/// per-element gesture. v28 refused both. The user overruled
-/// v28's "no watch-page exception, uniform law" decision, and
-/// v29's law is the CHOSEN-VIDEO MODEL:
-///
-/// - Each page context designates at most ONE chosen media
-///   element. The chosen element's `play()` always passes —
-///   including the player's own repeated retry calls. Every
-///   other element's `play()` is refused with a
-///   `NotAllowedError` rejection — the exact shape a browser's
-///   own autoplay policy produces, so pages handle it
-///   routinely — and the element stays paused.
-/// - Designation happens when: (i) the user taps the element
-///   or its controls container (a pointerdown/click/keydown
-///   marks the element, its media ancestors, and the media of
-///   any small container around the tap — a feed-sized
-///   container marks nothing); (ii) a route change
-///   (pushState/replaceState/popstate, watched by the gate
-///   itself) follows a pointerdown anywhere within 2 s — the
-///   thumbnail-tap case — and the next LARGE video (≥ 320 CSS
-///   px wide, or ≥ 40% of the viewport) to ask becomes
-///   chosen; (iii) a fresh load lands on a watch-shaped URL
-///   (the [`crate::core::lite`] segment corpus, spelled again
-///   here) — the paste-a-watch-link case — and the first
-///   LARGE video to ask becomes chosen with no gesture (a
-///   size-less element falls back to first-video-in-DOM).
-/// - Hover NEVER designates: hover events are simply not
-///   listened to, and v29 drops v28's transient-activation
-///   pass — activation blesses the document, not an element,
-///   and under the chosen model it let previews through after
-///   any click.
-/// - Designation resets on route change and on Lite toggle
-///   (re-arm calls `reset()`); once chosen, other elements
-///   stay refused. On designation the gate reports
-///   `{kind:"lite_chosen"}` over `window.ipc` — once per
-///   context, payload-free — so the app can set the tab's
-///   chosen flag for the network facts (see [`decide`]).
-/// - A capture-phase `play`-event belt handles playback that
-///   bypasses the wrapper (attribute autoplay): an unchosen
-///   element that starts is paused, unless it is eligible to
-///   become chosen (a watch page's autoplaying main video),
-///   in which case the belt designates it. Installing or
-///   re-arming sweeps already-playing media the same way.
-/// - Disarm is the app's job: toggling Lite off sets
-///   `window.__picoLiteGateOff = 1` on live documents (the
-///   wrapper then passes through untouched) — and
-///   `__picoLiteGate.restore()` puts the exact original
-///   prototype method back, unwraps the gate's history hooks
-///   and removes the listeners, for a full, provable
-///   restoration. The guard object makes a second install a
-///   re-arm, never a double wrap. The gate wraps `play()` and
-///   the two history methods only; the Shield scriptlet
-///   runtime wraps fetch/XHR/JSON — orthogonal surfaces.
-/// - Loopback/internal pages are exempt, like every Lite law:
-///   the runtime returns before touching the prototype.
 pub const LITE_GATE_RUNTIME: &str = r#"(function () {
   try {
     if (location.protocol !== "http:" && location.protocol !== "https:") return;
-    // AUDIT 0.31 (A2-F4+F5): normalize the hostname ONCE at
-    // acquisition — strip trailing dots, like the Rust layer's
-    // host_of already does — so foo.localhost. / 127.0.0.1.
-    // classify loopback here exactly as they do in Rust.
     var host = (location.hostname || "").toLowerCase().replace(/\.+$/, "");
     if (!host || host === "localhost" || host === "localhost." || host === "::1" || host === "[::1]" || host === "0.0.0.0" ||
         host.endsWith(".localhost") || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)) return;
@@ -455,11 +302,6 @@ pub const LITE_GATE_RUNTIME: &str = r#"(function () {
     var WATCH_SEGMENTS = { watch: 1, video: 1, view: 1, play: 1, episode: 1, clip: 1 };
     var chosen = null;
     var reported = false;
-    // AUDIT 0.31 (A2-F2): route intent is gesture intent, not
-    // pointer-only intent — a keyboard user who tabs to a
-    // thumbnail and presses Enter produces no pointerdown at
-    // all, so `lastGestureAt` is stamped by pointerdown AND
-    // by any keydown, and onRoute reads the most recent one.
     var lastGestureAt = 0;
     var routeIntentUntil = 0;
     var routeHref = "";
@@ -479,12 +321,6 @@ pub const LITE_GATE_RUNTIME: &str = r#"(function () {
       routeIntentUntil = 0;
       freshWatch = watchShaped();
     }
-    // AUDIT 0.31 (A2-F3): the watch identity of a URL, a
-    // faithful JS port of core::lite::watch_identity — the
-    // pathname if it is watch-shaped (same segment corpus),
-    // plus the video id: the `v` query parameter when one is
-    // present, else the whole query string; the fragment is
-    // never part of it. null for non-watch-shaped URLs.
     function watchIdentityOf(href) {
       try {
         var u = new URL(href);
@@ -510,21 +346,9 @@ pub const LITE_GATE_RUNTIME: &str = r#"(function () {
         if (h === routeHref) return;
         var prevHref = routeHref;
         routeHref = h;
-        // AUDIT 0.31 (A2-F3): same-video churn is not a new
-        // page — a watch URL whose watch identity equals the
-        // previous URL's (host-form flips, `t`/`list` updates
-        // around the SAME video) keeps its designation,
-        // mirroring core::lite::chosen_survives_url_change.
-        // A genuinely new watch page falls through to the
-        // fresh designation logic below.
         var prevId = watchIdentityOf(prevHref);
         var newId = watchIdentityOf(h);
         if (prevId !== null && newId !== null && prevId === newId) return;
-        // AUDIT 0.31 (A2-F2): intent follows the most recent
-        // GESTURE (pointer or keyboard); a popstate-driven
-        // route change (Back/Forward — the user demonstrably
-        // navigating) counts as intent itself for a short
-        // window, even with no fresh gesture stamp.
         var followedGesture = lastGestureAt > 0 && (Date.now() - lastGestureAt) <= INTENT_WINDOW_MS;
         var viaPopstate = !!(ev && ev.type === "popstate");
         chosen = null;
@@ -552,20 +376,6 @@ pub const LITE_GATE_RUNTIME: &str = r#"(function () {
         var node = target, hops = 0;
         while (node && hops < 8) {
           if (node instanceof window.HTMLMediaElement) marks.set(node, now);
-          // A container holding a handful of media is a
-          // player (the element, its poster, its controls);
-          // a container holding a feed is not — marking its
-          // media would bless every preview on the page.
-          // AUDIT 0.31 (A2-F13): the handful rule blessed ALL
-          // of a container's media on any tap inside it, so
-          // clicking TEXT in a two/three-video container
-          // designated whichever of them asked first. Now: a
-          // container holding exactly ONE media element keeps
-          // the old behavior (a tap anywhere on the player
-          // marks its video); a container holding MORE THAN
-          // ONE marks only the media elements that contain
-          // the event target (or are the target) — text in a
-          // multi-media container blesses nothing.
           if (node.querySelectorAll) {
             var found = node.querySelectorAll("video, audio");
             if (found.length === 1) {
@@ -587,9 +397,6 @@ pub const LITE_GATE_RUNTIME: &str = r#"(function () {
     function onGesture(ev) {
       try {
         var now = Date.now();
-        // AUDIT 0.31 (A2-F2): any keydown is a user gesture
-        // for route-intent purposes, exactly as pointerdown
-        // is (Enter/Space keyboard navigation included).
         if (ev && (ev.type === "pointerdown" || ev.type === "keydown")) lastGestureAt = now;
         markTree(ev && ev.target, now);
         // Keyboard intent lands on the focused element, which
@@ -668,12 +475,6 @@ pub const LITE_GATE_RUNTIME: &str = r#"(function () {
       }
     }
     function releaseStaleChosen() {
-      // Polish F6: the chosen element was removed/replaced by
-      // the page (quality switch, ad-to-content swap). A
-      // detached chosen must not refuse every later play()
-      // forever: release the designation page-side and tell
-      // the host (same report channel as lite_chosen) so the
-      // tab's network exemption drops with it.
       chosen = null;
       reported = false;
       try {
@@ -762,12 +563,8 @@ pub const LITE_GATE_RUNTIME: &str = r#"(function () {
 })();
 "#;
 
-/// The standalone Lite document script: collapse layer + play
-/// gate, in that order, as ONE script — what the app injects
-/// when Lite must reach a page the Shield's document script
-/// does not (or no longer) cover. Each runtime carries its own
-/// guard flag, so a page that already has either piece simply
-/// re-arms it.
+/// Each runtime carries its own guard flag, so a page that
+/// already has either piece simply re-arms it.
 pub fn lite_document_script() -> String {
     let mut s = String::with_capacity(COLLAPSE_RUNTIME.len() + LITE_GATE_RUNTIME.len() + 1);
     s.push_str(COLLAPSE_RUNTIME);
@@ -898,7 +695,7 @@ mod tests {
     #[test]
     fn matrix_local_is_sacred_both_directions() {
         let e = engine();
-        // A 127.0.0.2 page (the v25 classifier disagreement):
+        // A 127.0.0.2 page (the classifier disagreement):
         // both layers now agree it is local.
         let f = facts(
             "https://ads.example.com/banner.png",
@@ -923,8 +720,6 @@ mod tests {
         // The JS is data here; pin the load-bearing spellings so
         // an edit cannot quietly drop a law.
         assert!(COLLAPSE_RUNTIME.contains("window.__picoCollapseOff"));
-        // A2-L2: the loopback spelling is the exact numeric
-        // 127/8 literal test, shared with the other runtimes.
         assert!(COLLAPSE_RUNTIME.contains("/^127\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}$/"));
         assert!(COLLAPSE_RUNTIME.contains("endsWith(\".localhost\")"));
         assert!(COLLAPSE_RUNTIME.contains("data-pico-collapsed"));
@@ -933,9 +728,6 @@ mod tests {
             COLLAPSE_RUNTIME.contains("}, true);"),
             "capture-phase listener"
         );
-        // A2-H2: SOURCE errors never collapse (candidate
-        // fallthrough), and IMG collapses are deferred until
-        // revalidation — the two spellings that carry the fix.
         assert!(COLLAPSE_RUNTIME.contains("t.tagName !== \"IMG\""));
         assert!(COLLAPSE_RUNTIME.contains("setTimeout"));
         assert!(COLLAPSE_RUNTIME.contains("srcAtError"));
@@ -962,9 +754,6 @@ mod tests {
             !LITE_GATE_RUNTIME.contains("mouseover"),
             "hover must never mark intent"
         );
-        // V29 dropped v28's transient-activation pass: it
-        // blessed the document, not an element, and let
-        // previews play after any click.
         assert!(
             !LITE_GATE_RUNTIME.contains("userActivation"),
             "no document-wide activation pass under the chosen model"
@@ -981,7 +770,7 @@ mod tests {
         assert!(LITE_GATE_RUNTIME.contains("isConnected"));
         assert!(LITE_GATE_RUNTIME.contains("lite_unchosen"));
         assert!(LITE_GATE_RUNTIME.contains("releaseStaleChosen"));
-        // gesture-based route intent
+        // Gesture-based route intent
         // (pointer + keyboard), the popstate intent window,
         // and the JS watch-identity port that lets same-video
         // churn keep its designation.
@@ -989,13 +778,12 @@ mod tests {
         assert!(LITE_GATE_RUNTIME.contains("watchIdentityOf"));
         assert!(LITE_GATE_RUNTIME.contains("prevId === newId"));
         assert!(LITE_GATE_RUNTIME.contains("viaPopstate"));
-        // multi-media containers mark
+        // Multi-media containers mark
         // only the media containing the event target.
         assert!(LITE_GATE_RUNTIME.contains("m.contains(target)"));
         assert!(LITE_GATE_RUNTIME.contains("found.length === 1"));
-        // trailing-dot host
-        // normalization at acquisition, in both filterpipe
-        // runtimes.
+        // Trailing-dot host normalization at acquisition,
+        // in both filterpipe runtimes.
         assert!(LITE_GATE_RUNTIME.contains("replace(/\\.+$/, \"\")"));
         assert!(COLLAPSE_RUNTIME.contains("replace(/\\.+$/, \"\")"));
         assert!(LITE_GATE_RUNTIME.contains("pushState"));
@@ -1089,14 +877,6 @@ mod tests {
 
     #[test]
     fn regression_watch_page_main_video_lives_under_lite() {
-        // THE v29 regression guard (network half; the play
-        // half is the DOM watch fixture): on a watch-shaped
-        // page with Lite ON, everything the main video needs
-        // passes the real decision — its MSE segment fetches,
-        // its direct media loads — while its poster/thumbnail
-        // images stay Lite-blocked. v28 blocked the segments
-        // and starved the video; this matrix is the witness
-        // inversion, pinned.
         let e = engine();
         let page = "https://www.youtube.com/watch?v=fixture1";
         let lite_only = FilterState {
@@ -1198,11 +978,10 @@ mod tests {
 
     #[test]
     fn matrix_method_gate_head_and_post_law() {
-        // A2-M2: the production method law, pinned where it
-        // runs. HEAD stands with GET; POST is never the
-        // Shield's — not even for a $method=post rule (those
-        // rules compile into the engine but the pipeline's
-        // gate is the law the browser actually lives by).
+        // HEAD stands with GET; POST is never the Shield's —
+        // not even for a $method=post rule (those rules
+        // compile into the engine but the pipeline's gate is
+        // the law the browser actually lives by).
         let e = ShieldEngine::compile(&["||ads.example.com^", "||post.example^$method=post"]);
         let page = "https://news.example/";
         let mut f = facts("https://ads.example.com/x.js", page, Script);
@@ -1222,8 +1001,6 @@ mod tests {
         let e = engine();
         // A local PAGE is fully immune: even a rule-hit ad image
         // on a loopback page is allowed, with both filters on.
-        // (Through v25 the two layers spelled "local" two ways
-        // and a 127.0.0.2 page fell between them.)
         for page in [
             "http://127.0.0.2:8080/app",
             "http://localhost:5173/",
@@ -1262,10 +1039,6 @@ mod tests {
             ),
             Verdict::Allow
         );
-        // A POST is never the Shield's (only GET is ever
-        // blocked, v22 law) — the Shield step composes its
-        // method gate inside, so the request falls through to
-        // Lite, which has no method dimension.
         let mut f = facts(
             "https://ads.example.com/banner.png",
             "https://news.example/",
@@ -1276,7 +1049,7 @@ mod tests {
     }
 
     #[test]
-    fn revamp05_removeparam_rewrite_is_the_last_step() {
+    fn removeparam_rewrite_is_the_last_step() {
         // G3 composition: a $removeparam hit rewrites only a
         // request both layers allowed, under the same GET/HEAD
         // gate as Shield blocking; a Shield block still wins

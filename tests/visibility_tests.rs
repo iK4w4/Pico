@@ -1,23 +1,9 @@
-//! Tab visibility sequencing (0.41.3; presentation gate
-//! revamp2) — the black-frame fix.
-//!
 //! The pure plan lives in `core::visibility` (unit-tested
 //! there); this suite pins the SHELL wiring in `src/app.rs`
 //! by source scan (the portable_data.rs builder-census
 //! pattern), because the shell only compiles for Windows:
 //! the sequencing shapes that caused the flash must not be
 //! able to creep back in without a test going red.
-//!
-//! Revamp2 note: two pins below were REWRITTEN, not
-//! relaxed — `pin_set_visible_has_exactly_three_call_sites`
-//! and `pin_retire_and_reveal_wiring_exists` pinned the
-//! 0.41.3 mechanism itself (wry's coupled set_visible; the
-//! one-turn deferred retire), which the revamp2 research
-//! proved to be the flash's cause. Their replacements pin
-//! the new law at equal or greater strictness: the two
-//! visibility halves may only be touched inside the named
-//! primitives, and the retire may only run through the
-//! presentation gate's release.
 
 use pico_core::core::visibility::{
     activation_plan, reveal_plan, successor_after_close, PaintState, TabViewFact, VisStep,
@@ -140,15 +126,6 @@ fn pin_no_single_pass_visibility_loop_remains_in_activate() {
     );
 }
 
-/// Revamp2 replacement for the 0.41.3 three-call-sites pin
-/// (see the module doc): the law now is that the two
-/// visibility halves are touched ONLY inside the named
-/// primitives — `hwnd_set_visible` owns every ShowWindow
-/// and every wry set_visible fallback, `controller_set_visible`
-/// owns the one raw SetIsVisible call — and wry's coupled
-/// `set_visible` never touches a content view directly
-/// (its only remaining uses are the helper's own fallback
-/// and the startup WINDOW show, which is not a view).
 #[test]
 fn pin_visibility_halves_stay_in_their_primitives() {
     let src = app_src();
@@ -186,7 +163,7 @@ fn pin_visibility_halves_stay_in_their_primitives() {
     let exec = slice_between(
         &src,
         "    fn exec_vis_plan(&mut self",
-        "    /// Install the presentation gate",
+        "    fn begin_gate(&mut self",
     );
     assert!(
         exec.contains("VisStep::RetireOthersGated =>"),
@@ -255,13 +232,13 @@ fn pin_content_builder_keeps_the_themed_background_and_starts_hidden() {
     );
     assert!(
         build.contains(".with_background_color(theme_bg_rgba("),
-        "every content view keeps its explicit themed background (AUDIT V14-2)"
+        "every content view keeps its explicit themed background"
     );
     assert!(
         build.contains(".with_visible(false)"),
         "every content view is still built hidden"
     );
-    // The chrome trap (AUDIT V16-2) stays shut: the chrome
+    // The chrome trap stays shut: the chrome
     // builder is transparent and nothing backgrounds it.
     let chrome = slice_between(&src, "fn build_chrome(", "pub fn run()");
     assert!(chrome.contains(".with_transparent(true)"));
@@ -271,15 +248,6 @@ fn pin_content_builder_keeps_the_themed_background_and_starts_hidden() {
     );
 }
 
-/// Revamp2 replacement for the 0.41.3 retire pin (see the
-/// module doc): the one-turn deferred retire is GONE —
-/// the only road from a show to a hide is the
-/// presentation gate's release, judged by core's pure
-/// verdicts, and the stale-epoch safety the old pin
-/// guarded (a superseded activation's retire must do
-/// nothing) is now structural: a release consumes the
-/// CURRENT pending gate, and a superseded gate is cleared
-/// without releasing.
 #[test]
 fn pin_gate_and_reveal_wiring_exists() {
     let src = app_src();
@@ -300,7 +268,7 @@ fn pin_gate_and_reveal_wiring_exists() {
     let release = slice_between(
         &src,
         "    fn release_gate(&mut self",
-        "    /// Destroy every graveyard entry",
+        "    fn drain_graveyard(&mut self",
     );
     assert!(
         release.contains("self.pending_gate.take()"),
@@ -345,12 +313,12 @@ fn pin_gate_and_reveal_wiring_exists() {
     );
 }
 
-/// Source pin (revamp 01/02): the process-failure,
+/// Source pin: the process-failure,
 /// shared-environment, memory-level, parent-move and
 /// reveal-watchdog wiring exists in the shell and routes
 /// through the pure core decisions.
 #[test]
-fn pin_revamp_recovery_and_watchdog_wiring_exists() {
+fn pin_recovery_and_watchdog_wiring_exists() {
     let src = app_src();
     // G1/R1: handlers registered, recovery decided by core.
     assert!(

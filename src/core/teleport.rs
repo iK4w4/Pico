@@ -9,8 +9,8 @@
 
 use std::net::Ipv4Addr;
 
-/// What kind of adapter a LAN candidate sits on
-///. The chooser treats kinds differently:
+/// What kind of adapter a LAN candidate sits on.
+/// The chooser treats kinds differently:
 /// a tunnel/VPN egress must not outrank a real physical
 /// adapter the phone can actually reach on the local Wi-Fi.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,10 +27,10 @@ impl LanKind {
     /// phone is on).
     fn rank(self) -> u8 {
         match self {
-            LanKind::Physical => 3,
-            LanKind::Other => 2,
-            LanKind::Virtual => 1,
-            LanKind::Tunnel => 0,
+            Self::Physical => 3,
+            Self::Other => 2,
+            Self::Virtual => 1,
+            Self::Tunnel => 0,
         }
     }
 }
@@ -60,8 +60,8 @@ pub struct LanCandidate {
     /// Adapter kind.
     pub kind: LanKind,
     /// The address's DAD state was Duplicate — the address is
-    /// contested on the LAN and must never be chosen
-    ///. The platform layer also excludes
+    /// contested on the LAN and must never be chosen.
+    /// The platform layer also excludes
     /// these at enumeration; the chooser filters again so the
     /// rule holds for any candidate source.
     pub dad_duplicate: bool,
@@ -94,15 +94,10 @@ fn unusable(ip: &Ipv4Addr) -> bool {
 /// Choose the single LAN IPv4 that represents this PC, or `None`
 /// when no candidate survives filtering.
 ///
-/// through v27 the preference key was
-/// (tier, up, enumeration order) — the RFC1918 tier DOMINATED
-/// the up flag, so a down/disconnected 192.168 Ethernet adapter
-/// beat the live 10.x Wi-Fi the phone could actually reach, and
-/// the UDP egress probe (the OS's own route answer) was only
-/// consulted when enumeration found nothing at all. Now: an
-/// egress address that appears among the usable candidates
-/// wins outright — it is the route the OS itself would use —
-/// and the remaining key is (up, tier, enumeration order).
+/// Now: an egress address that appears among the usable
+/// candidates wins outright — it is the route the OS itself
+/// would use — and the remaining key is (up, tier, enumeration
+/// order).
 pub fn choose_lan_ip_with_egress(
     candidates: &[LanCandidate],
     egress: Option<Ipv4Addr>,
@@ -112,7 +107,7 @@ pub fn choose_lan_ip_with_egress(
     let usable = |c: &LanCandidate| !unusable(&c.ip) && !c.dad_duplicate;
     if let Some(eg) = egress {
         if let Some(egress_cand) = candidates.iter().find(|c| c.ip == eg && usable(c)) {
-            // a PHYSICAL egress still wins
+            // A PHYSICAL egress still wins
             // outright. A non-physical egress (above all a
             // tunnel) does NOT beat a physical candidate —
             // fall through to the ranked choice, whose key
@@ -184,10 +179,10 @@ impl TeleportKind {
     /// Wire/log label.
     pub fn label(self) -> &'static str {
         match self {
-            TeleportKind::PublicUrl => "public",
-            TeleportKind::LanRewrite => "lan-rewrite",
-            TeleportKind::NoNetwork => "no-network",
-            TeleportKind::NotTeleportable => "not-teleportable",
+            Self::PublicUrl => "public",
+            Self::LanRewrite => "lan-rewrite",
+            Self::NoNetwork => "no-network",
+            Self::NotTeleportable => "not-teleportable",
         }
     }
 }
@@ -203,14 +198,9 @@ pub struct Teleport {
 }
 
 impl Teleport {
-    /// The URL that may be encoded into the QR — a stricter
-    /// notion than the display URL. through
-    /// v27 the NoNetwork case carried the original loopback URL
-    /// as its `url`, and the app encoded any `Some` — the panel
-    /// showed "no local network found" beside a scannable QR of
-    /// the phone's own localhost. Only a LAN rewrite or a
-    /// public URL is encodable; the display field may still
-    /// show the original for the other kinds.
+    /// Only a LAN rewrite or a public URL is encodable; the
+    /// display field may still show the original for the other
+    /// kinds.
     pub fn qr_url(&self) -> Option<&str> {
         match self.kind {
             TeleportKind::LanRewrite | TeleportKind::PublicUrl => self.url.as_deref(),
@@ -229,14 +219,10 @@ const NOTE_PICO_SERVED: &str =
 const NOTE_SCHEME: &str = "This kind of page can't be opened on a phone from here.";
 
 /// Is `host` (already extracted, brackets removed) a loopback
-/// name/address? The definition itself is the ONE in
-/// `shield::is_local_host` — through 0.31 this file kept a
-/// private copy, and the two drifted apart and were re-aligned
-/// three times (127/8, then 0.0.0.0, then trailing dots). This
-/// call site only normalizes first: `split_url` does not
-/// lowercase or trim trailing dots the way `shield::host_of`
-/// does for the filter layers (`localhost.` and `LOCALHOST`
-/// are this machine too).
+/// name/address? This call site only normalizes first:
+/// `split_url` does not lowercase or trim trailing dots the way
+/// `shield::host_of` does for the filter layers (`localhost.`
+/// and `LOCALHOST` are this machine too).
 fn is_loopback_host(host: &str) -> bool {
     let h = host.to_ascii_lowercase();
     let h = h.trim_end_matches('.');
@@ -284,15 +270,12 @@ fn with_lan_host(url: &str, ip: Ipv4Addr) -> Option<String> {
     let mut out = format!("{scheme}://{ip}");
     if let Some(port) = port {
         if !port.is_empty() {
-            // the port is validated, not
+            // The port is validated, not
             // preserved verbatim — :0, :99999 and non-numeric
             // ports produced a QR the phone could only fail on;
             // an unrewritable URL is NotTeleportable instead.
             let valid = port.chars().all(|c| c.is_ascii_digit())
-                && port
-                    .parse::<u32>()
-                    .map(|p| (1..=65535).contains(&p))
-                    .unwrap_or(false);
+                && port.parse::<u32>().is_ok_and(|p| (1..=65535).contains(&p));
             if !valid {
                 return None;
             }
@@ -322,7 +305,7 @@ pub fn resolve(url: &str, lan_ip: Option<Ipv4Addr>, is_pico_served: bool) -> Tel
         return not(NOTE_INTERNAL);
     }
     let Some((scheme, authority, host, rest)) = split_url(url) else {
-        // file:, about:, data:, view-source:, malformed — none of
+        // File:, about:, data:, view-source:, malformed — none of
         // them are pages a phone can open from here.
         return not(NOTE_SCHEME);
     };
@@ -336,7 +319,7 @@ pub fn resolve(url: &str, lan_ip: Option<Ipv4Addr>, is_pico_served: bool) -> Tel
     if is_pico_served {
         return not(NOTE_PICO_SERVED);
     }
-    // the display/copy URL with its
+    // The display/copy URL with its
     // authority userinfo stripped — shared by the public
     // branch below and the NoNetwork branch; credentials
     // belong in neither a QR nor a copyable link.
@@ -354,7 +337,7 @@ pub fn resolve(url: &str, lan_ip: Option<Ipv4Addr>, is_pico_served: bool) -> Tel
                 Some(rewritten) => Teleport {
                     kind: TeleportKind::LanRewrite,
                     url: Some(rewritten),
-                    // an https original
+                    // An https original
                     // rewritten onto a LAN IP is a TLS dead
                     // end on the phone — the certificate
                     // names localhost, not the LAN IP — and
@@ -369,14 +352,14 @@ pub fn resolve(url: &str, lan_ip: Option<Ipv4Addr>, is_pico_served: bool) -> Tel
             },
             None => Teleport {
                 kind: TeleportKind::NoNetwork,
-                // strip userinfo here
+                // Strip userinfo here
                 // too, like both sibling branches.
                 url: Some(stripped_url(url, scheme, authority, rest)),
                 note: NOTE_NO_NETWORK.to_string(),
             },
         };
     }
-    // a public URL is shared WITHOUT its
+    // A public URL is shared WITHOUT its
     // userinfo. The rewrite path has always stripped
     // credentials (they don't belong in a QR on screen); the
     // public path passed the URL through verbatim, password

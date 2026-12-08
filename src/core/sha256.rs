@@ -1,4 +1,4 @@
-//! Streaming SHA-256 (0.33), FIPS 180-4 — the checksum
+//! Streaming SHA-256, FIPS 180-4 — the checksum
 //! the download manager verifies finished files against.
 //! No third-party crypto enters the tree (house rule), so
 //! the compression function lives here, pinned by the
@@ -8,7 +8,6 @@
 //! digest [`crate::core::download::TaskState`]'s `sha256`
 //! field stores.
 
-/// Round constants (FIPS 180-4 §4.2.2).
 const K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
     0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -25,7 +24,7 @@ const H0: [u32; 8] = [
     0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
 ];
 
-/// A streaming SHA-256 hasher (0.33).
+/// A streaming SHA-256 hasher.
 #[derive(Debug, Clone)]
 pub struct Sha256 {
     state: [u32; 8],
@@ -36,7 +35,7 @@ pub struct Sha256 {
 
 impl Sha256 {
     pub fn new() -> Self {
-        Sha256 {
+        Self {
             state: H0,
             buffer: [0u8; 64],
             buffer_len: 0,
@@ -143,22 +142,19 @@ impl Sha256 {
         // Append 0x80.
         self.buffer[self.buffer_len] = 0x80;
         if pad_len > 56 {
-            for i in pad_len..64 {
-                self.buffer[i] = 0;
-            }
+            self.buffer[pad_len..].fill(0);
             let block = self.buffer;
             self.compress(&block);
             pad_len = 0;
         }
-        for i in pad_len..56 {
-            self.buffer[i] = 0;
-        }
+        self.buffer[pad_len..56].fill(0);
         self.buffer[56..64].copy_from_slice(&bit_len.to_be_bytes());
         let block = self.buffer;
         self.compress(&block);
+        use std::fmt::Write as _;
         let mut out = String::with_capacity(64);
         for word in self.state {
-            out.push_str(&format!("{word:08x}"));
+            let _ = write!(out, "{word:08x}");
         }
         out
     }

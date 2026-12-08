@@ -3,8 +3,54 @@
 All notable changes to Pico are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-Older releases (0.31–0.40) predate this file; their history is in
-SECURITY.md and the version notes in `src/core/mod.rs`.
+
+## [0.43.0] - 2026-12-08
+
+**Smarter address bar**
+
+- LAN addresses typed without a scheme (192.168.x.x, 10.x.x.x,
+  172.16–31.x.x, link-local and carrier-grade NAT ranges) open over
+  http, matching their with-port form. Public addresses keep https.
+- Local-only host names (`.local`, `.test`, `.internal`,
+  `.home.arpa`, `.lan`, `.localdomain`, `*.localhost`) open over
+  http, with or without a port.
+- A bare port whose tail carries a backslash or control character
+  (`:8080#a\b`) is refused instead of minting a URL the navigation
+  allowlist then rejects.
+
+**Accuracy and safety**
+
+- File names: the superscript-digit and `0` device names (`COM¹`,
+  `LPT³`, `COM0`, …) are reserved like `CON` and `NUL`. Downloads
+  and the local server now share one device-name check, which also
+  ignores trailing spaces and dots the way Windows does.
+- HTTP dates: impossible calendar days (`30 Feb`, `31 Apr`,
+  `29 Feb` in a non-leap year) and trailing junk are rejected
+  instead of rolling over to the next month.
+- `Retry-After` dates use the same strict parser as the server:
+  a far-future year can no longer overflow the delay, and signed
+  or short date fields are refused. An overlong delay in seconds
+  saturates (and is capped) instead of being ignored.
+- A history file with an out-of-range schema version is read as
+  the newest version rather than wrapping to an old one.
+- Theme colors parse only a full `#RRGGBB` value.
+- The generated theme stylesheet no longer carries internal notes.
+- The injected cosmetic-filter runtime is smaller: its development
+  comments are no longer shipped into every page.
+
+**Code and tooling**
+
+- New deterministic robustness suite (`tests/fuzz_parsers.rs`):
+  every parser that reads page, header, list or typed input is fed
+  thousands of generated inputs and must not panic.
+- The release gate is now Rust (`cargo run --example pe_gate`),
+  replacing the Python script; the JavaScript DOM harness and the
+  Python research scripts are gone, so the repository is Rust plus
+  the shipped page assets.
+- Release-history and ticket narration removed from code comments
+  (about 8,000 lines); the comments now describe the code as it is.
+- Zero warnings from `cargo clippy` (library, tests, examples and
+  the Windows GUI) and from `cargo doc`.
 
 ## [0.42.0] - 2026-11-28
 
@@ -269,25 +315,11 @@ SECURITY.md and the version notes in `src/core/mod.rs`.
   one height, and the start page's statistic tiles no
   longer light up like buttons they are not.
 
-## [0.41.5] - 2026-11-17
-
-- Maintenance release: the DOM test suite's version pins now match
-  the shipped pages, and BUILD_NOTES carries the (WS-D) workstream
-  label the code cites. No behavior changes since 0.41.4.
-
-## [0.41.4] - 2026-11-17
-
-- Maintenance release: rebuilt from the exact tree in this repo, so
-  the release, the tag and the source finally match file for file
-- BUILD_NOTES.md (the full build log the code comments cite) is now
-  included in the repo
-- No behavior changes since 0.41.3
-
 ## [0.41.3] - 2026-11-16
 
 - Black-frame fix: tab switch/open/close no longer presents an
   empty frame
-- Deepest audit pass yet: 30+ proven fixes across migration,
+- 30+ proven fixes across migration,
   history, downloads capture, tab-move, Shield and redaction
 - New app icon (user artwork)
 

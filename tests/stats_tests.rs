@@ -1,4 +1,4 @@
-//! 0.30 savings statistics: the reconciliation contract and
+//! The reconciliation contract and
 //! the protocol/persistence seams.
 //!
 //! The reconciliation test is the accuracy core of the
@@ -127,8 +127,6 @@ fn band_totals_reconcile_with_decide_verdicts() {
                 want_lite.est_duration_ms += credit_duration_ms(&ledger, rt);
                 book.record_block(Engine::Lite, rt, None);
             }
-            // Revamp 05 (G3): a $removeparam rewrite is not a
-            // block — no counter, no credit, by design.
             Verdict::Rewrite(_) => {}
         }
     }
@@ -265,8 +263,6 @@ fn stats_reset_rides_the_gated_dispatch() {
         dispatch(&ActionSource::Url("pico://stats-reset".into()), &start, &[]),
         Decision::ResetStats
     );
-    // The wry-rewritten spelling folds back too (AUDIT 0.30,
-    // A1/A4: normalize_pico_url carries stats-reset).
     assert_eq!(
         dispatch(
             &ActionSource::Url("https://pico.stats-reset/".into()),
@@ -306,7 +302,7 @@ fn stats_reset_rides_the_gated_dispatch() {
 }
 
 #[test]
-fn stats_persist_roundtrip_and_pre_030_files_load_zero() {
+fn stats_persist_roundtrip_and_older_files_load_zero() {
     let mut state = PersistState::default();
     state.stats.shield.blocked = 7;
     state.stats.shield.est_bytes = 123_456;
@@ -321,8 +317,6 @@ fn stats_persist_roundtrip_and_pre_030_files_load_zero() {
     assert_eq!(back.stats.shield.blocked, 7);
     assert_eq!(back.stats.ledger[3].byte_samples, 20);
 
-    // A pre-0.30 state file (no stats key at all) loads with
-    // a zero book — the structural migration every field uses.
     let legacy = "{\"version\":3,\"theme\":\"dark\",\"recents\":[],\"shield_on\":true,\"blocked_total\":42,\"lite_on\":false,\"theme_id\":\"forest\"}";
     let loaded: PersistState = serde_json::from_str(legacy).expect("legacy loads");
     assert!(loaded.stats.is_zero());
@@ -342,7 +336,7 @@ fn stats_persist_roundtrip_and_pre_030_files_load_zero() {
 
 #[test]
 fn partial_stats_objects_load_with_zeroed_siblings() {
-    // AUDIT 0.30.1: every stats field carries a serde
+    // Every stats field carries a serde
     // default, so a state file whose stats object is missing
     // sibling fields — hand-trimmed, or written by a build
     // that knew fewer fields — loads with the missing pieces
@@ -359,9 +353,7 @@ fn partial_stats_objects_load_with_zeroed_siblings() {
         .iter()
         .all(|l| *l == pico_core::core::stats::TypeLedger::default()));
     // A ledger slot missing its sibling fields behaves the
-    // same way. (The array's LENGTH stays structural — serde
-    // fixed arrays, like the schema around them; the 0.30.1
-    // fix is about missing fields, not malformed arrays.)
+    // same way.
     let text = "{\"version\":3,\"theme\":\"dark\",\"stats\":{\"ledger\":[{\"total_bytes\":1000},{},{},{},{},{},{},{},{},{},{}]}}";
     let loaded: PersistState = serde_json::from_str(text).expect("partial ledger must load");
     assert_eq!(loaded.stats.ledger[0].total_bytes, 1000);
@@ -375,7 +367,7 @@ fn partial_stats_objects_load_with_zeroed_siblings() {
 #[test]
 fn seed_carries_the_legacy_count_exactly_once() {
     let book = StatsBook::new();
-    // AUDIT 0.31 (A5-L4): the seed reports whether it applied.
+    // The seed reports whether it applied.
     assert!(
         book.seed_shield_blocked(42),
         "seed into an empty book applies"
@@ -388,7 +380,6 @@ fn seed_carries_the_legacy_count_exactly_once() {
         "a non-empty book refuses the seed"
     );
     assert_eq!(book.lifetime().shield.blocked, 43);
-    // A zero legacy total seeds nothing either.
     let fresh = StatsBook::new();
     assert!(!fresh.seed_shield_blocked(0));
     // The seed is count-only: bytes/time were never measured.
@@ -402,7 +393,7 @@ fn seed_carries_the_legacy_count_exactly_once() {
 
 #[test]
 fn prune_flush_caps_events_like_bytes_and_keeps_the_remainder() {
-    // AUDIT 0.30 (A2-C1): the runtime flush must chunk BOTH
+    // The runtime flush must chunk BOTH
     // fields at the host's per-report ceilings and subtract
     // only what it sent — an uncapped events field makes the
     // host reject the whole report after the runtime has
@@ -426,7 +417,7 @@ fn prune_flush_caps_events_like_bytes_and_keeps_the_remainder() {
 
 #[test]
 fn snapshot_version_comes_from_the_display_version_constant() {
-    // AUDIT 0.30 (A1-C2): the badge shows the snapshot's
+    // The badge shows the snapshot's
     // version verbatim, so the snapshot must be BUILT from
     // core::DISPLAY_VERSION — never from CARGO_PKG_VERSION
     // (which would print the raw Cargo string while the
@@ -483,13 +474,9 @@ fn band_lives_only_on_the_start_page() {
     );
 }
 
-// ---------------------------------------------------------------------
-// AUDIT 0.31 fixes (A2-F9, A5-M1, A5-L13)
-// ---------------------------------------------------------------------
-
 #[test]
 fn note_response_validates_its_byte_sample() {
-    // AUDIT 0.31 (A2-F9/A2-F17): note_response must apply the
+    // note_response must apply the
     // same byte validation as its siblings — 0 and
     // >MAX_SAMPLE_BYTES are treated as None INSIDE
     // note_response, on both the correlated and the
@@ -523,7 +510,7 @@ fn note_response_validates_its_byte_sample() {
 
 #[test]
 fn head_responses_do_not_teach_the_ledger() {
-    // AUDIT 0.31 (A2-F9): a HEAD response's Content-Length
+    // A HEAD response's Content-Length
     // describes a body never transferred; its sample must
     // not calibrate bytes OR duration. The correlation entry
     // is still consumed.
@@ -561,7 +548,7 @@ fn head_responses_do_not_teach_the_ledger() {
 
 #[test]
 fn malformed_stats_subtree_never_fails_the_state_parse() {
-    // AUDIT 0.31 (A5-M1): every one of these state files has
+    // Every one of these state files has
     // a broken stats subtree; the parse must succeed, the
     // stats must land on sane defaults, and the OTHER fields
     // must survive intact.
@@ -570,12 +557,12 @@ fn malformed_stats_subtree_never_fails_the_state_parse() {
             "{{\"version\":3,\"theme\":\"dark\",\"recents\":[],\"shield_on\":true,\"blocked_total\":42,\"lite_on\":false,\"theme_id\":\"forest\",\"stats\":{stats}}}"
         )
     };
-    // stats: null → a zero book.
+    // Stats: null → a zero book.
     let loaded: PersistState = serde_json::from_str(&base("null")).expect("stats:null loads");
     assert!(loaded.stats.is_zero());
     assert_eq!(loaded.blocked_total, 42, "sibling fields preserved");
     assert_eq!(loaded.theme_id, "forest");
-    // engine: null → that engine defaults, the other survives.
+    // Engine: null → that engine defaults, the other survives.
     let loaded: PersistState =
         serde_json::from_str(&base("{\"shield\":null,\"lite\":{\"blocked\":3}}"))
             .expect("engine:null loads");
@@ -625,8 +612,6 @@ fn malformed_stats_subtree_never_fails_the_state_parse() {
             .expect("null ledger entries load");
     assert_eq!(loaded.stats.ledger[0], TypeLedger::default());
     assert_eq!(loaded.stats.ledger[1], TypeLedger::default());
-    // Round-trip is unchanged: a serialized book parses back
-    // to itself through the tolerant reader.
     let mut state = PersistState::default();
     state.stats.shield.blocked = 9;
     state.stats.ledger[3].total_bytes = 5_000;
@@ -637,7 +622,7 @@ fn malformed_stats_subtree_never_fails_the_state_parse() {
 
 #[test]
 fn humanize_bytes_reaches_eb_at_the_sanitize_cap() {
-    // AUDIT 0.31 (A5-L13): the engine figures cap at 2^62;
+    // The engine figures cap at 2^62;
     // that value must print in EB, not as thousands of PB.
     assert_eq!(pico_core::core::stats::humanize_bytes(1 << 62), "4.61 EB");
     // The PB range still prints as PB below the EB step.

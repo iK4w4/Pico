@@ -10,16 +10,6 @@
 body { min-height: 100vh; }
 .page { max-width: 880px; margin: 0 auto; padding: 32px 28px 44px; }
 
-/* 0.41.0: the History page — the downloads page's sibling
-   in the internal-page family. Same laws: initial data
-   arrives in the INIT object, live updates arrive through
-   __picoSetHistory, every dynamic string is placed with
-   textContent only, and theme has exactly ONE channel
-   story (INIT at serve, then window.__picoTheme pushes).
-   Every gesture posts the canonical nav body
-   {kind:"nav", action:…} (core::navcmd) through postNav;
-   the page never edits the list itself — it keeps only
-   the search text and the Clear button's armed state. */
 .hist-head { display: flex; align-items: baseline; gap: 12px; margin-bottom: 6px; }
 .hist-head h1 { margin: 0; font-size: 25px; font-weight: 700; letter-spacing: -0.01em; }
 .hist-head .v {
@@ -63,12 +53,6 @@ body { min-height: 100vh; }
   contain-intrinsic-size: auto 110px;
 }
 .hist-title-line { display: flex; align-items: center; gap: 8px; }
-/* Favicons (0.41.2): every row leads with the same
-   fixed 22px slot — the host's initial letter, covered
-   by the site's real icon when the payload carries
-   one. The slot exists whether or not an icon does,
-   so rows never shift; a bad icon field or an image
-   error leaves the letter. */
 .hist-fav {
   position: relative; width: 22px; height: 22px; flex: none;
   display: grid; place-items: center;
@@ -141,21 +125,6 @@ body { min-height: 100vh; }
 
 <script>
 "use strict";
-/* Pico 0.41.0 history page. Data story: INIT carries the
-   full entry list at serve; the page then asks once more
-   with history-list, searches with history-search (the
-   shell answers with a filtered push), removes rows with
-   history-remove, and clears with history-clear after a
-   two-step arm (the app's confirm pattern — the same one
-   the downloads rows use for Restart: first click arms,
-   second click within the window sends). Pushes arrive
-   through __picoSetHistory in two shapes: a FULL update
-   {entries:[…]} (serve, list answer, any mutation) and a
-   SEARCH answer {entries:[…], query:"…"} which the page
-   applies only while the search box still holds that
-   exact query, so a late answer can never stomp a newer
-   search. Rows are built with createElement + textContent
-   only — a page title is untrusted text. */
 var INIT = __PICO_INIT_JSON__ || {};
 
 /* Shared page runtime (the post helpers, the theme entry
@@ -166,15 +135,7 @@ var INIT = __PICO_INIT_JSON__ || {};
 
 var allEntries = Array.isArray(INIT.entries) ? INIT.entries : [];
 var viewEntries = allEntries;
-/* Payload v2 (Lane D, F2): icons arrive ONCE per host in
-   a side map (`icons: {hostKey: dataUri}`) and each entry
-   names its host in `iconHost`; the renderer resolves the
-   URI from the map. A v1 payload (entries with an inline
-   `icon` field, no side map) still renders — the entry's
-   own field is the fallback. */
 var iconMap = (INIT.icons && typeof INIT.icons === "object") ? INIT.icons : {};
-/* An entry's icon: the v2 side map by `iconHost` first,
-   then the v1 inline `icon` field. */
 function entryIcon(e) {
   if (e && typeof e.iconHost === "string" && iconMap) {
     var mapped = iconMap[e.iconHost];
@@ -292,14 +253,6 @@ function renderNow() {
   nomatchEl.hidden = !(allEntries.length > 0 && viewEntries.length === 0);
 }
 
-/* One delegated handler for every row's gestures: the
-   .hist-main open button and the remove button. The open
-   gesture honours the start page's disposition (postAction
-   in the shared runtime): a plain click opens in this tab,
-   as before; Ctrl/Cmd+click and middle-click post the same
-   service action the start page's rows post, with
-   open: "background", so the entry lands in a background
-   tab and this list keeps its place. */
 listEl.addEventListener("click", function (ev) {
   var x = ev.target && ev.target.closest ? ev.target.closest("[data-hist-remove]") : null;
   if (x) {
@@ -347,7 +300,6 @@ window.__picoSetHistory = function (payload) {
     render();
     return;
   }
-  /* A full v2 update replaces the side map with its own. */
   if (payload.icons && typeof payload.icons === "object") iconMap = payload.icons;
   allEntries = payload.entries;
   viewEntries = localFilter(allEntries, searchEl.value.trim());
@@ -360,14 +312,6 @@ window.__picoSetHistory = function (payload) {
    full list locally at once and re-asks with the empty
    query so the shell's view agrees. */
 var searchTimer = null;
-/* REMASTER (03-F4): renderNow() rebuilds the whole list DOM
-   (up to 2000 entries, ~6 nodes each), so on a LARGE list the
-   search-input render is coalesced behind a ~120 ms trailing
-   debounce — a typing burst lands one rebuild with the final
-   query instead of one per keystroke, and the final DOM for
-   a query is unchanged. Small lists rebuild cheaply and keep
-   rendering at once; pushed snapshots (__picoSetHistory)
-   still render immediately, as before. */
 var renderTimer = null;
 function renderSearchInput() {
   if (allEntries.length <= 100) { render(); return; }

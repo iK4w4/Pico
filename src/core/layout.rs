@@ -1,21 +1,9 @@
 //! Window tiling math — the single logical→physical conversion
 //! site, and the geometry contract for the whole shell.
 //!
-//! v14: v13 computed chrome/content bounds in
-//! *logical* units in two places, each re-deriving logical size
-//! from the physical inner size, and handed wry logical rects
-//! whose independent rounding could leave the two webviews a
-//! device pixel apart or overlapped — a hairline of unpainted
-//! (black) window at the seam on fractional DPI scales. Now:
-//! the GUI layer asks this module once, in *device pixels*, and
-//! hands wry physical-pixel rects.
+//! Now: the GUI layer asks this module once, in *device
+//! pixels*, and hands wry physical-pixel rects.
 //!
-//! v16 (header redesign): the chrome is 86 DIP and the two
-//! webviews overlap *by design*: the chrome rect is
-//! `[0, CHROME_H)`, the content rect starts at `SOLID_H` (74),
-//! so the content's top `FEATHER_H` (12) DIP sit beneath the
-//! chrome WebView, whose transparent feather strip lets the
-//! header visually melt into the page (see assets/chrome.html).
 //! The overlap is exact by construction at every scale: both
 //! edges derive from the two constants below, rounded once,
 //! here — never anywhere else. The chrome page's CSS rows MUST
@@ -81,26 +69,13 @@ pub fn feather_height_phys(scale: f64) -> u32 {
 /// as they are with the panel closed, and closing the panel
 /// restores the plain chrome rect.
 ///
-/// v26 (D2/D3): the panel is now a big CENTERED card over
-/// a dimmed backdrop (the v25 card was 264 wide in the far right
-/// corner with a 184px QR — hard to scan on an ultrawide). The
-/// card needs ~478 DIP (head + 264px QR well + URL + note +
+/// The card needs ~478 DIP (head + 264px QR well + URL + note +
 /// copy, with margins), so the extension grows to 496. The
 /// region of chrome below SOLID_H paints only the backdrop and
-/// the card. Two v25 defects are designed out here and pinned
-/// in the chrome CSS: everything in the chrome document that
-/// must stay at the window's geometry (the feather, the error
-/// bar) is anchored by `top`, never by `bottom` — a
-/// bottom-anchored element rides to the bottom of this GROWN
-/// rect and paints hundreds of pixels too low (that was the
-/// user's "black bar"). The cost, unchanged from v25 and
-/// documented in AUDIT: while the panel is open, the top band
-/// of the page is under the chrome HWND and does not take
-/// clicks — the panel is modal by shape, and Esc/×/backdrop/
-/// tab-switch/navigation dismiss it.
+/// the card.
 pub const TELEPORT_PANEL_H: f64 = 496.0;
 
-/// Downloads popover geometry (0.32.2): a compact dropdown
+/// Downloads popover geometry: a compact dropdown
 /// anchored under the toolbar's right cluster instead of a
 /// centered sheet. These constants are the geometry contract
 /// shared with the CSS in assets/chrome.html (#dpanel and its
@@ -115,9 +90,6 @@ pub const DL_POPOVER_GAP: f64 = 8.0;
 /// 16 + name-line 24 + gap 6 + bar 4 + gap 6 + prog-line 22
 /// = 78.
 pub const DL_ROW_H: f64 = 78.0;
-/// One popover row's extra error line: the column gap (6)
-/// plus the line's own 15, now that the line no longer
-/// absorbs the gap with a negative margin.
 pub const DL_ROW_ERR_H: f64 = 21.0;
 /// One popover row's extra retry line (the pending
 /// auto-retry text rendered under a failed row's error
@@ -128,16 +100,13 @@ pub const DL_ROW_GAP: f64 = 6.0;
 pub const DL_EMPTY_H: f64 = 30.0;
 pub const DL_LIST_MAX_H: f64 = 386.0;
 pub const DL_POPOVER_MAX_H: f64 = 480.0;
-/// The popover footer's height (0.35): the "View all" row
-/// (28) that has been in the DOM since 0.33 — through 0.34
-/// it was never priced into the card at all.
 pub const DL_POPOVER_FOOT_H: f64 = 28.0;
 
 /// The chrome-rect EXTENSION in DIP beyond CHROME_H needed to
 /// contain the downloads popover for `rows` tasks, `error_rows`
 /// of which carry an error line: the card height is
 /// 2*PAD + HEAD_H + GAP + ADD_H + GAP + list_h + GAP + FOOT_H
-/// (the footer is priced since 0.35; capped at
+/// (the footer is priced; capped at
 /// POPOVER_MAX_H), and the extension covers the card at
 /// POPOVER_TOP plus 10 DIP of shadow slack, minus the chrome
 /// height already present.
@@ -162,7 +131,7 @@ pub fn downloads_popover_h(rows: usize, error_rows: usize) -> f64 {
     (DL_POPOVER_TOP + card_h + 10.0 - CHROME_H).max(0.0)
 }
 
-/// Download toast geometry (0.32.3): the "download
+/// Download toast geometry: the "download
 /// started / blocked" pill hangs at the same anchor as the
 /// popover (top 80, right 12 — under the toolbar's right
 /// cluster). The numbers are the contract shared with the
@@ -180,7 +149,7 @@ pub fn downloads_toast_h() -> f64 {
     (DL_TOAST_TOP + DL_TOAST_H + 10.0 - CHROME_H).max(0.0)
 }
 
-/// Address-bar suggestions geometry (0.41.0): the dropdown
+/// Address-bar suggestions geometry: the dropdown
 /// card hangs under the address bar at top 80 and is at
 /// most 330 DIP tall (8 rows + the "go" row, scrolling
 /// past that). These numbers are the contract shared with
@@ -327,7 +296,7 @@ mod tests {
     ];
 
     #[test]
-    fn geometry_constants_are_the_v22_contract() {
+    fn geometry_constants_are_contract() {
         assert_eq!(CHROME_H, 86.0, "total chrome slot");
         assert_eq!(SOLID_H, 74.0, "solid region / content top");
         assert_eq!(FEATHER_H, 12.0, "feather overlap is derived");
@@ -384,15 +353,8 @@ mod tests {
         assert_eq!(content.h, 0);
     }
 
-    /// the invariant the user asked for, stated
-    /// flatly — for every window size (incl. 2048×1152 and true
-    /// ultrawides) × panel state × DSF, the CONTENT rect is one
-    /// pure function of (window, scale): identical open vs
-    /// closed, top at the contracted 74-DIP line, bottom exactly
-    /// at the window's bottom edge (no band of window background
-    /// can ever show beneath it).
     #[test]
-    fn v26_content_rect_is_panel_independent_at_all_sizes() {
+    fn content_rect_is_panel_independent_at_all_sizes() {
         const V26_SIZES: [(u32, u32); 6] = [
             (760, 500),
             (1280, 800),
@@ -437,7 +399,7 @@ mod tests {
             for (w, h) in SIZES {
                 let (base, content) = tile(w, h, sf);
                 let closed = chrome_rect_with_panel(w, h, sf, false);
-                assert_eq!(closed, base, "closed panel = the v22 rect at sf {sf}");
+                assert_eq!(closed, base, "closed panel = the rect at sf {sf}");
                 let open = chrome_rect_with_panel(w, h, sf, true);
                 let extra = (TELEPORT_PANEL_H * sf).round() as u32;
                 assert_eq!(

@@ -1,9 +1,6 @@
-//! Per-tab URL state — the single source of truth (defect D7).
+//! Per-tab URL state — the single source of truth.
 //!
-//! v25 kept a tab's URL in a plain field written by exactly two
-//! paths: wry page-load events (full navigation commits only)
-//! and the injected observer script's same-document notes. That
-//! composition had a fatal wedge, proven from the code:
+//! That composition had a fatal wedge, proven from the code:
 //!
 //! 1. WebView2's own live signal — `ICoreWebView2` SourceChanged
 //!    — was never wired, so pushState/replaceState navigations
@@ -20,13 +17,9 @@
 //! 3. The observer itself bails permanently at document start
 //!    when `window.ipc` is not yet defined — no retry.
 //!
-//! v26 makes the platform the authority: SourceChanged events
-//! (wired in the app layer for every content WebView) feed this
-//! reducer, commits feed it, and observer notes are demoted to a
-//! classification hint that can never roll the URL back once a
-//! Source event has been seen for the current document. All
-//! three consumers — the address bar (via the snapshot), the tab
-//! record, and Teleport — read the one value this reducer owns.
+//! All three consumers — the address bar (via the snapshot), the
+//! tab record, and Teleport — read the one value this reducer
+//! owns.
 //!
 //! The reducer is pure: the app layer supplies events in arrival
 //! order (the event loop is single-threaded, so arrival order IS
@@ -67,7 +60,7 @@ pub enum HistEffect {
     /// A Source change matched the pending traversal target —
     /// the traversal the app initiated has landed. The history
     /// machine's index has NOT moved yet (an intent only records
-    /// `pending`; caught the v26 doc here claiming
+    /// `pending`; caught the doc here claiming
     /// otherwise): the app must call `record_traversal`, which
     /// moves the index and consumes the intent.
     Traversal,
@@ -90,14 +83,14 @@ pub struct UrlOutcome {
 
 impl UrlOutcome {
     fn none() -> Self {
-        UrlOutcome {
+        Self {
             adopted: None,
             hist: HistEffect::None,
             stale_note: false,
         }
     }
     fn stale() -> Self {
-        UrlOutcome {
+        Self {
             adopted: None,
             hist: HistEffect::None,
             stale_note: true,
@@ -112,8 +105,8 @@ pub struct UrlState {
     /// A Source event has been seen for the current document.
     /// From then on, observer notes about this document are
     /// hints about a past the platform has already superseded.
-    /// (the v26 `doc_open` field was written
-    /// by three arms and read nowhere since A6-2 — deleted.)
+    /// (the `doc_open` field was written
+    /// by three arms and read nowhere since deleted.)
     source_seen_in_doc: bool,
 }
 
@@ -125,7 +118,7 @@ impl Default for UrlState {
 
 impl UrlState {
     pub fn new() -> Self {
-        UrlState {
+        Self {
             url: String::new(),
             source_seen_in_doc: false,
         }
@@ -133,7 +126,7 @@ impl UrlState {
 
     /// Seed with the URL a tab was created for.
     pub fn with_url(url: &str) -> Self {
-        UrlState {
+        Self {
             url: url.to_string(),
             source_seen_in_doc: false,
         }
@@ -200,7 +193,7 @@ impl UrlState {
                 if !usable(&u) {
                     return UrlOutcome::none();
                 }
-                // a finish whose start was never
+                // A finish whose start was never
                 // delivered still opens a NEW document — reset
                 // the Source flag (same preservation rule as
                 // CommitStart: a Source that already adopted this
@@ -223,58 +216,6 @@ impl UrlState {
                 if adopted.is_none() {
                     return UrlOutcome::none();
                 }
-                // Classification of a same-document Source
-                // change (this arm's v28
-                // form is DISPROVEN as a general rule):
-                //
-                // 1. A pending intent exists: this landing IS
-                //    the traversal the app asked for, whether
-                //    it hits the target exactly or was
-                //    redirected/coalesced on the way —
-                //    `record_traversal` reconciles both (the
-                //    v28 exact-match requirement left its
-                //    redirect branch unreachable and every
-                //    other landing fell through to Push).
-                // 2. No intent, but the URL already lives in
-                //    the tab's history at another entry: an
-                //    UNINITIATED traversal (mouse buttons,
-                //    gesture, the page's own history.go() —
-                //    every SPA's in-app back). Classify Pop so
-                //    `record_pop`'s landing search moves the
-                //    index and preserves the forward branch.
-                //    The v28 code pushed here: entries
-                //    [a,b,c] landing on b became [a,b,c,b] with
-                //    forward history destroyed, permanently.
-                // 3. Otherwise: a genuine same-document push.
-                //
-                // The ambiguity in branch 2 is real and
-                // unresolved (the earlier
-                // claim here that this case is "rare and
-                // self-heals on its next landing" was FALSE
-                // and is withdrawn): the reducer's signals
-                // cannot distinguish a pushState to a
-                // previously-visited URL from a traversal
-                // landing, so branch 2 classifies it Pop.
-                // Pico's index can then diverge from the
-                // WebView's real stack — Pico can show Back
-                // disabled while the view can still go back,
-                // or present a phantom Forward entry the view
-                // does not have — because the WebView's own
-                // stack gained an entry Pico's did not. The
-                // divergence reconverges only at the next
-                // real document commit, whose landing search
-                // reconciles by URL. This is an accepted
-                // ambiguity of the available signals (0.31):
-                // branch 2 is kept because uninitiated
-                // traversals are constant in real SPA use and
-                // misclassifying THEM as pushes permanently
-                // corrupted the forward branch, while no
-                // signal on hand can tell the two cases
-                // apart. The two traces are pinned as tests
-                // below, documenting current behavior.
-                // A6-8's caveat stands for
-                // replaceState in branch 3 (recorded as a
-                // push; Back can land on the pre-replace URL).
                 let hist = if pending_target.is_some() {
                     HistEffect::Traversal
                 } else if adopted_in_history {
@@ -302,16 +243,10 @@ impl UrlState {
                     return UrlOutcome::stale();
                 }
                 if !self.url.is_empty() {
-                    // Pre-Source window: the v25 origin gate,
-                    // kept for exactly the span where the
-                    // observer is the only signal. A page cannot
-                    // spoof another origin's URL into the bar.
-                    // the gate no longer requires
-                    // doc state — a freshly seeded tab (created
-                    // for a URL, no commit processed yet) was an
-                    // ungated spoof window on every new tab and
-                    // conversion. The seed URL is a web URL by
-                    // construction, so the gate always has an
+                    // Pre-Source window: the origin gate, kept
+                    // for exactly the span where the observer is
+                    // the only signal. The seed URL is a web URL
+                    // by construction, so the gate always has an
                     // origin to check against.
                     let same = match (
                         crate::core::addr::web_origin(&self.url),
@@ -396,9 +331,6 @@ mod tests {
         let watch = s.apply(UrlEvent::Source(WATCH_BARE.to_string()), None);
         assert_eq!(watch.adopted.as_deref(), Some(WATCH_BARE));
         assert_eq!(watch.hist, HistEffect::Push);
-        // And a late observer note describing the old www world
-        // (its `last` advanced before the drop) cannot roll the
-        // URL back.
         let stale = s.apply(
             UrlEvent::Note {
                 how: NavHow::Push,
@@ -412,8 +344,6 @@ mod tests {
 
     #[test]
     fn note_before_source_still_works_legacy_path() {
-        // No Source wiring on some hypothetical build: notes in
-        // the pre-Source window behave as v25's did.
         let mut s = committed("https://example.com/a");
         let out = s.apply(
             UrlEvent::Note {
@@ -447,7 +377,7 @@ mod tests {
 
     #[test]
     fn ordering_commit_source_source_title_irrelevant() {
-        // commit → source-change → source-change: each adoption
+        // Commit → source-change → source-change: each adoption
         // lands in order, the last one wins.
         let mut s = UrlState::new();
         s.apply(UrlEvent::CommitStart("https://a.example/".into()), None);
@@ -476,7 +406,7 @@ mod tests {
 
     #[test]
     fn seed_window_notes_are_origin_gated() {
-        // a tab seeded for a URL but with no
+        // A tab seeded for a URL but with no
         // commit processed yet must not adopt a cross-origin
         // observer note — the seed URL is the gate's origin.
         let mut s = UrlState::with_url("https://bank.example/home");
@@ -502,7 +432,7 @@ mod tests {
 
     #[test]
     fn composed_source_first_traversal_repairs_history() {
-        // the seam test that did not exist: the
+        // The seam test that did not exist: the
         // reducer's outcomes feed a real TabHistory in the app's
         // order. Source beats the observer note to the landing.
         use crate::core::history::TabHistory;
@@ -513,7 +443,7 @@ mod tests {
         assert_eq!(push.hist, HistEffect::Push);
         h.record_push("https://example.com/b");
         assert_eq!(h.go_back(0), Some("https://example.com/a"));
-        let target = h.pending_target().map(|t| t.to_string());
+        let target = h.pending_target().map(std::string::ToString::to_string);
         let land = s.apply(
             UrlEvent::Source("https://example.com/a".into()),
             target.as_deref(),
@@ -544,14 +474,6 @@ mod tests {
 
     #[test]
     fn pushstate_to_visited_url_is_classified_pop_accepted_ambiguity() {
-        // Trace A — documents CURRENT
-        // behavior, not desired behavior: a pushState to a
-        // previously-visited URL arrives as a Source event
-        // whose URL lives in history, so branch 2 classifies
-        // it Pop and the index moves back, even though the
-        // WebView's real stack GAINED an entry (it can go
-        // back from the pushed entry; Pico shows Back
-        // disabled at index 0 while entries remain ahead).
         // The divergence reconverges only at the next real
         // document commit (see the Source arm's comment).
         use crate::core::history::TabHistory;
@@ -586,14 +508,6 @@ mod tests {
 
     #[test]
     fn replacestate_to_visited_url_yields_forward_entry_accepted_ambiguity() {
-        // Trace B — documents CURRENT
-        // behavior: a replaceState to a previously-visited
-        // URL also arrives as a Source event, is classified
-        // Pop for the same reason as Trace A, and produces
-        // the forward-entry shape: the index steps back and
-        // the pre-replace entry sits ahead as a Forward
-        // entry, although replaceState created no forward
-        // entry in the WebView's real stack.
         use crate::core::history::TabHistory;
         let mut s = committed("https://example.com/a");
         let mut h = TabHistory::new();
@@ -628,7 +542,7 @@ mod tests {
 
     #[test]
     fn source_before_commit_start_keeps_the_note_window_closed() {
-        // the new document's Source arrived
+        // The new document's Source arrived
         // before its CommitStart; the start must not re-open
         // note acceptance for that document.
         let mut s = committed("https://example.com/old");
@@ -650,7 +564,7 @@ mod tests {
 
     #[test]
     fn commit_finish_without_start_reopens_the_note_window() {
-        // a document whose CommitStart
+        // A document whose CommitStart
         // was never delivered must not inherit the previous
         // document's Source flag at its CommitFinish.
         let mut s = committed("https://example.com/a");

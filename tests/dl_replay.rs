@@ -1,12 +1,4 @@
-//! 0.34 downloads coordinator: replay tests.
-//!
-//! A scripted `FakeBackend` (it records every verb call in
-//! order and serves scripted views) drives
-//! `core::dlcoord::Coordinator` through the field stories
-//! that broke across the 0.32.x patch rounds and 0.33:
-//! the soft98 adopted-tab capture, the finish/cookie race
-//! orderings, the user-moved-on epoch guard, the triage
-//! reject, command dispatch, and the notice machine.
+//! Replay tests.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -45,8 +37,8 @@ struct FakeBackend {
 }
 
 impl FakeBackend {
-    fn new() -> FakeBackend {
-        FakeBackend {
+    fn new() -> Self {
+        Self {
             inner: Rc::new(RefCell::new(FakeInner {
                 next_id: 1,
                 dir: PathBuf::from("/downloads"),
@@ -328,9 +320,6 @@ fn story1_soft98_capture_cookies_then_finish() {
     let (backend, mut coord) = coordinator();
     let (token, effects) =
         coord.capture_started(42, FILE.to_string(), String::new(), None, adopted_facts());
-    // 0.35, WS2: an accepted capture returns exactly the
-    // fate-decided log line (no silent fates) and still
-    // waits for cookies — no task, no fate execution yet.
     assert_eq!(
         effects,
         vec![DlEffect::Log(format!(
@@ -472,9 +461,7 @@ fn fate_revalidation_converts_close_to_start_for_a_now_only_tab() {
 
 #[test]
 fn fate_only_tab_conversion_logs_its_reason_before_the_fate() {
-    // AUDIT 0.34.1 (field addition): the CloseTab →
-    // ConvertToStart conversion at landing used to be
-    // silent. The effect stream must now end with exactly
+    // The effect stream must now end with exactly
     // [Log(reason), ExecuteFate{ConvertToStart}], in that
     // order — the reason names itself before the fate runs.
     let (_backend, mut coord) = coordinator();
@@ -721,11 +708,11 @@ fn story5_add_url_dispatch_triages_and_notices() {
 
 #[test]
 fn story6_backend_changed_notice_machine() {
-    // AUDIT 0.41.1 (Front D D-1): the coordinator is
-    // constructed AFTER the restored views exist —
-    // production order (the manager loads its tasks
-    // before `Coordinator::new`, app.rs) — because the
-    // silent-startup snapshot is seeded at construction.
+    // The coordinator is constructed AFTER the restored
+    // views exist — production order (the manager loads
+    // its tasks before `Coordinator::new`, app.rs) —
+    // because the silent-startup snapshot is seeded at
+    // construction.
     let backend = FakeBackend::new();
     backend.set_views(vec![view(1, TaskStatus::Complete)]);
     let mut coord = Coordinator::new(backend.clone(), settings());
@@ -778,14 +765,6 @@ fn story6_backend_changed_notice_machine() {
 
 #[test]
 fn story6_born_and_final_failed_gets_notice_and_badge() {
-    // F-1 (0.41.0 WS-D, the audit's one real bug): a task
-    // that is born AND reaches Failed between two drains
-    // of the event loop is first seen already final —
-    // through 0.40.3 the `prev == None` arm treated that
-    // as "not a transition" and the failure was silent
-    // (no toast, no badge). The audit's named sequence:
-    // startup call with empty views, then a single
-    // never-before-seen Failed view.
     let (backend, mut coord) = coordinator();
     backend.set_views(vec![]);
     coord.backend_changed(); // startup, empty
@@ -808,7 +787,7 @@ fn story6_born_and_final_failed_gets_notice_and_badge() {
 
 #[test]
 fn story6_born_and_final_complete_gets_finished_notice() {
-    // F-1, the Complete twin: a small file from a fast
+    // The Complete twin: a small file from a fast
     // (localhost) server completes before the first
     // post-creation drain reads the views.
     let (backend, mut coord) = coordinator();
@@ -827,19 +806,11 @@ fn story6_born_and_final_complete_gets_finished_notice() {
 
 #[test]
 fn story6_restored_failed_at_startup_stays_silent() {
-    // F-1 guard rail: the seen-ids seed is the
-    // construction snapshot itself (0.41.1, Front D D-1
-    // — the coordinator is built after the manager has
-    // loaded its tasks, as in production) — a task
-    // restored already-Failed fires nothing at the first
-    // call (the 0.33 startup rule story 6 pins for
-    // Complete, here for Failed), and stays silent on
-    // the next drain too.
     let backend = FakeBackend::new();
     let mut failed = view(4, TaskStatus::Failed);
     failed.error = Some("HTTP 404".to_string());
     backend.set_views(vec![failed]);
-    let mut coord = Coordinator::new(backend.clone(), settings());
+    let mut coord = Coordinator::new(backend, settings());
     coord.backend_changed(); // startup
     assert!(coord.snapshot().notice.is_none());
     assert_eq!(coord.snapshot().failed_unseen, 0);
@@ -850,7 +821,7 @@ fn story6_restored_failed_at_startup_stays_silent() {
 
 #[test]
 fn born_retry_pending_failed_is_not_final_until_the_retry_clears() {
-    // F-1 boundary: a first-sight Failed view that is
+    // A first-sight Failed view that is
     // still retry-pending is NOT final — no notice, no
     // badge — and when its retries run out (same Failed
     // status, pending cleared) the ordinary prev-view
@@ -876,7 +847,7 @@ fn born_retry_pending_failed_is_not_final_until_the_retry_clears() {
 
 #[test]
 fn blocked_record_first_sight_does_not_double_notice() {
-    // F-1 double-notice guard: a record the coordinator
+    // A record the coordinator
     // itself created already-Failed via `add_failed`
     // (here the capture triage reject) already spoke
     // through its Blocked notice. When the backend's
@@ -914,17 +885,12 @@ fn blocked_record_first_sight_does_not_double_notice() {
 
 #[test]
 fn runtime_born_final_before_the_first_drain_still_notices() {
-    // AUDIT 0.41.1 (Front D D-1): production has NO
-    // startup drain — the coordinator's first
-    // `backend_changed` is the first DownloadsChanged
+    // Production has NO startup drain — the coordinator's
+    // first `backend_changed` is the first DownloadsChanged
     // event, and a fast runtime download can be born AND
-    // finished before it. Through 0.41.0 that first call
-    // took the silent-startup branch (the restored set
-    // and the new task indistinguishable in an empty
-    // snapshot) and seeded the new task as seen: its
-    // Finished toast was lost permanently. The snapshot
-    // is now seeded at construction, when the backend
-    // holds exactly the restored set.
+    // finished before it. The snapshot is now seeded at
+    // construction, when the backend holds exactly the
+    // restored set.
     let backend = FakeBackend::new();
     backend.set_views(vec![
         view(1, TaskStatus::Complete),
@@ -951,14 +917,9 @@ fn runtime_born_final_before_the_first_drain_still_notices() {
 
 #[test]
 fn blocked_record_restarted_before_any_drain_notices_its_new_failure() {
-    // AUDIT 0.41.1 (Front D D-2): a coordinator-created
-    // Blocked record is marked seen at creation — that
-    // mark speaks for the blocked attempt only. Restart
-    // it before any drain shows its Failed view, and let
-    // the new attempt fail: through 0.41.0 the permanent
-    // mark made first-sight impossible and the second
-    // failure never noticed. Restart/Resume/Refresh now
-    // clear the mark.
+    // A coordinator-created Blocked record is marked seen at
+    // creation — that mark speaks for the blocked attempt
+    // only. Restart/Resume/Refresh now clear the mark.
     let (backend, mut coord) = coordinator();
     backend.set_views(vec![]);
     coord.backend_changed(); // startup, empty
@@ -988,11 +949,7 @@ fn blocked_record_restarted_before_any_drain_notices_its_new_failure() {
 
 #[test]
 fn two_finals_in_one_drain_toast_the_newest() {
-    // AUDIT 0.41.1 (Front D D-3): views iterate
-    // newest-first; through 0.41.0 each newly-final task
-    // replaced the toast as the loop walked, so the
-    // OLDEST task of the drain won the single slot. The
-    // notice is now chosen once per drain: newest of the
+    // The notice is now chosen once per drain: newest of the
     // winning kind, Failed over Finished.
     let (backend, mut coord) = coordinator();
     // Newest-first, as the real manager serves them:
@@ -1027,8 +984,6 @@ fn notice_retry_pending_failed_is_not_final_until_the_retry_clears() {
         "a retry-pending failure is not final: no toast yet"
     );
     assert_eq!(coord.snapshot().failed_unseen, 0);
-    // The retries run out: same Failed status, no longer
-    // pending — THAT is the final failure.
     backend.set_views(vec![view(1, TaskStatus::Failed)]);
     coord.backend_changed();
     assert_eq!(
@@ -1080,16 +1035,8 @@ fn notice_expiry_is_seq_checked_and_click_opens_the_page() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// 0.35, WS2: the redirect-chain replays. His exact flow:
-// page tab → the site opens a NEW tab at the pre-redirect
-// URL → 302 → CDN host → file. The tab's live URL holds
-// the PRE-redirect hop while wry's download handler
-// hands over the POST-redirect URI, so through 0.34 two
-// exact-string matches (the fate gate, the finish
-// swallow) both missed and the tab never closed — with
-// no fate line in the log at all. The capture now
-// carries the whole chain.
+// His exact flow: page tab → the site opens a NEW tab at the pre-redirect URL
+// → 302 → CDN host → file. The capture now carries the whole chain.
 // ---------------------------------------------------------------------------
 
 /// The pre-redirect hop (the soft98-shaped download host).
@@ -1131,8 +1078,6 @@ fn replay1_his_exact_redirect_flow_closes_the_tab() {
     let (backend, mut coord) = coordinator();
     let (token, effects) =
         coord.capture_started(42, FINAL.to_string(), String::new(), None, his_facts());
-    // The fate is decided AT CAPTURE and logged — through
-    // 0.34 this capture decided None, silently.
     assert!(
         effects.contains(&DlEffect::Log(format!(
             "download capture {token}: fate decided CloseTab"
@@ -1158,10 +1103,6 @@ fn replay1_his_exact_redirect_flow_closes_the_tab() {
 
 #[test]
 fn replay2_control_direct_file_no_redirect_still_closes() {
-    // Control: the pre-0.35 shape that already worked — a
-    // direct file navigation, live == captured, singleton
-    // chain — keeps closing (story 1's shape, restated as
-    // this round's control).
     let (backend, mut coord) = coordinator();
     let (token, _) =
         coord.capture_started(42, FILE.to_string(), String::new(), None, adopted_facts());
@@ -1243,10 +1184,6 @@ fn replay4_user_navigates_the_download_tab_before_landing() {
 
 #[test]
 fn replay5_redirect_then_real_commit_before_the_cookie_answer() {
-    // The same-site/async shape: the captured navigation's
-    // finish is swallowed, then a REAL commit (epoch 8)
-    // lands before the cookie answer — the epoch guard,
-    // unchanged, drops the fate at landing.
     let (_backend, mut coord) = coordinator();
     let (token, _) = coord.capture_started(42, FINAL.to_string(), String::new(), None, his_facts());
     assert!(
@@ -1271,15 +1208,9 @@ fn replay5_redirect_then_real_commit_before_the_cookie_answer() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// 0.35, WS5: failed-notice persistence. Through 0.34 the
-// single notice slot was overwritten unconditionally, so
-// a Started/Finished/Blocked notice silently buried an
-// open Failed notice the user never saw, and panel
-// open/close paths retired even a Failed notice. The
-// coordinator now keeps an open Failed notice sticky in
-// set_notice, page_visited retires it (a legitimate
-// exit), and the guarded retire leaves it alone.
+// The coordinator now keeps an open Failed notice sticky in set_notice,
+// page_visited retires it (a legitimate exit), and the guarded retire leaves
+// it alone.
 // ---------------------------------------------------------------------------
 
 /// Drive a fresh coordinator to an open Failed notice for

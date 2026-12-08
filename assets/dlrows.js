@@ -1,41 +1,3 @@
-/* DlRows (0.34) — the ONE downloads row renderer + command
-   binder, spliced by core::assets into BOTH the chrome
-   document (the downloads popover) and the downloads page.
-   There is no second copy: assemble_chrome_html and
-   assemble_downloads_html replace the same token with these
-   exact bytes.
-   Snapshot law: DlRows consumes THE downloads snapshot
-     {version, tasks: [{id, name, host, status, total,
-       downloaded, percent, size_text, detail_text,
-       speed_bps, eta_secs,
-       connections, error, url, added_ms, sha256, hint,
-       retry_text, retry_pending, refreshing}],
-      active_count, failed_unseen,
-      settings: {default_connections, max_concurrent,
-                 speed_limit_kbps},
-      notice: {seq, kind, name, reason, open} | null}
-   normalizeSnapshot also accepts the 0.33 legacy shapes
-   (camelCase task fields / a bare task array under
-   `downloads`) so older pushes keep rendering during the
-   transition — the canonical field names win when both are
-   present.
-   Command law: every task gesture carries data-dl-action /
-   data-dl-id attributes and is posted by the ONE delegated
-   handler in bindCommands through the surface's own `post`
-   function, which wraps the payload as the canonical body
-   {"kind":"dl","action":"<verb>", ...args}. The verb set is
-   frozen: open-panel, close-panel, open-page, pause, resume,
-   cancel, restart, refresh, remove, delete-file, open-file,
-   open-folder, copy-link (client-only — clipboard, never
-   posted), add-url, set-connections, set-default-connections,
-   set-max-concurrent, set-speed-limit, dismiss-notice.
-   Escaping law (SECURITY.md): renderTaskList returns an HTML
-   string, so EVERY server-supplied string interpolated into
-   it passes escapeHtml first. Task names/URLs are network
-   data; nothing reaches innerHTML raw. The only unescaped
-   interpolations are numbers the renderer itself coerces
-   (id, percent, connections) and the static icon constants
-   below. */
 var DlRows = (function () {
   "use strict";
 
@@ -66,11 +28,6 @@ var DlRows = (function () {
   function normalizeTask(t) {
     t = t || {};
     return {
-      /* Coerced like percent/connections below: the id is
-         interpolated UNESCAPED into data-dl-id attributes
-         by both renderers, so a raw string id carrying a
-         quote would break out of the attribute (0.41.3,
-         Front D D-1). A non-numeric id becomes 0. */
       id: Number.isFinite(+t.id) ? Math.trunc(+t.id) : 0,
       name: t.name || "",
       host: t.host || "",
@@ -89,21 +46,11 @@ var DlRows = (function () {
       retry_text: pick(t, "retry_text", "retryText") || null,
       retry_pending: !!pick(t, "retry_pending", "retryPending"),
       refreshing: !!t.refreshing,
-      /* 0.35: engine-meter speed + ETA. Kept EXACTLY as
-         picked (a number, null, or undefined when absent):
-         undefined-on-both is the legacy-snapshot marker
-         progressText uses for its detail_text fallback —
-         coercing absent to null here would erase it. */
       speed_bps: pick(t, "speed_bps", "speedBps"),
       eta_secs: pick(t, "eta_secs", "etaSecs")
     };
   }
 
-  /* --- Formatters (0.35) --------------------------------
-     Ported byte-for-byte from assets/start.html (which
-     mirrors Rust core::stats): same math, same outputs —
-     there is no third variant. humanizeBytes(12250) is
-     "12.3 KB" (the HALF-UP tie the Rust audit pinned). */
   function sigFigs(v) {
     if (v >= 99.95) return String(Math.round(v));
     var s = v >= 9.995 ? v.toFixed(1) : v.toFixed(2);
@@ -152,23 +99,6 @@ var DlRows = (function () {
     return isFinite(n) ? n : null;
   }
 
-  /* progressText(task, tasks) — the ONE progress line,
-     shared by the popover (.dl-prog) and the page
-     (.dlp-detail) so both surfaces print the identical
-     string for the same task. Composed from the NUMERIC
-     fields (sizes via humanizeBytes, never size_text —
-     except the queued zero-byte branch, which the spec
-     defines on size_text). Speed is keyed off the STATUS,
-     not field presence: a paused task never shows one,
-     even if a stale speed_bps rides along. Fallback law:
-     a legacy snapshot (speed_bps AND eta_secs both absent)
-     or any field the composition needs being absent
-     returns detail_text (or "") — never a throw, never
-     "undefined"/"NaN"/"null" in the output. `tasks` is
-     the surface's FULL snapshot list (newest-first); the
-     queued position counts QUEUED tasks OLDER than this
-     one, i.e. appearing AFTER it in that array, because
-     the scheduler starts the oldest queued first. */
   function progressText(rawTask, tasks) {
     var task = normalizeTask(rawTask || {});
     var fallback = task.detail_text || "";
@@ -242,11 +172,6 @@ var DlRows = (function () {
     return fallback;
   }
 
-  /* Accept THE snapshot, a legacy page payload
-     ({downloads: [...], settings: {camelCase}}), a legacy
-     chrome fragment (bare task array + sibling count
-     fields, assembled by the chrome's syncDownloads), or a
-     bare task array. Always returns the canonical shape. */
   function normalizeSnapshot(raw) {
     if (!raw) raw = {};
     var tasksRaw = raw.tasks || raw.downloads || (Array.isArray(raw) ? raw : []);
@@ -281,13 +206,6 @@ var DlRows = (function () {
     };
   }
 
-  /* Local UI state for the page surface only (the popover
-     never shows the refresh editor or Restart): the armed
-     Restart confirm (two-click, 3 s window) and the open
-     refresh-link editor with its draft. Lives here because
-     the rows themselves are rendered strings — the state
-     must survive re-renders, exactly as the 0.33 page's
-     module vars did. */
   var ui = {
     armedRestartId: null,
     armedTimer: null,
@@ -310,26 +228,6 @@ var DlRows = (function () {
     return n;
   }
 
-  /* rowStory(task, tasks) — the ONE bar/line decision set
-     for a task row (0.41.3, Front D D-4), shared by the
-     popover and page renderers so both surfaces tell the
-     same story for the same task; the renderers differ
-     only in layout (compact vs full markup), never in
-     what is shown:
-       fill — an unknown percent is the indeterminate
-         wash on BOTH surfaces (the honest rendering of
-         "we don't know yet"); a done row with no percent
-         is a finished file: full bar.
-       prog — always progressText; a pending retry never
-         REPLACES the progress line.
-       retry — the retry countdown rides its OWN line
-         wherever retry_text is present, beside the
-         progress line, so neither surface loses it.
-       error — shown on both surfaces for ANY status
-         that carries one (the popover's gating): an
-         error riding a downloading or done row is
-         information too, and hiding it on one surface
-         was the divergence. */
   function rowStory(task, tasks) {
     var w = percentWidth(task);
     if (w === null && task.status === "done") w = 100;
@@ -353,22 +251,9 @@ var DlRows = (function () {
     return out;
   }
 
-  /* Popover row anatomy (0.35): line 1 (.dl-name-line,
-     24px) = name + status word + the state icon buttons
-     (pause/resume toggle; done only: open-file + folder;
-     then cancel/remove × — NO hidden placeholder buttons,
-     a row renders only what its state needs); line 2
-     (.dl-bar, 4px); line 3 (.dl-prog, 22px) = the
-     progressText span + the per-task conn select. The
-     host leaves the popover row (the page keeps it in
-     meta). Row pricing: padding 16 + 24 + gap 6 + 4 +
-     gap 6 + 22 = 78 (DL_ROW_H on the Rust side); the
-     error line below adds its net +21 as before. */
   function renderPopoverRow(task, tasks) {
     var st = task.status;
     var resume = st === "paused" || st === "failed";
-    /* Bar + lines come from the shared rowStory (0.41.3
-       D-4) — the same decisions the page renders. */
     var story = rowStory(task, tasks);
     var fill = story.fillIndet
       ? '<div class="dl-fill indet" style="width:100%"></div>'
@@ -394,9 +279,6 @@ var DlRows = (function () {
       buttons += '<button class="dl-icon-btn dl-cancel" data-dl-action="' + cancelVerb + '" data-dl-id="' + task.id +
         '" aria-label="' + cancelTitle + '" title="' + cancelTitle + '">' + ICON_X + "</button>";
     }
-    /* Progress line, error line, retry line — in the
-       page's order, from the shared story (0.41.3 D-4):
-       the countdown no longer replaces the progress. */
     var prog = story.prog;
     var err = story.error
       ? '<div class="dl-error">' + escapeHtml(story.error) + "</div>"
@@ -422,10 +304,6 @@ var DlRows = (function () {
 
   function renderPageRow(task, tasks) {
     var st = task.status;
-    /* Bar + lines come from the shared rowStory (0.41.3
-       D-4) — the same decisions the popover renders,
-       including the indeterminate wash for an unknown
-       percent on every status, not just downloading. */
     var story = rowStory(task, tasks);
     var fill = story.fillIndet
       ? '<div class="dlp-fill indet" style="width:100%"></div>'
@@ -450,10 +328,6 @@ var DlRows = (function () {
     if (task.refreshing) {
       out += '<div class="dlp-detail">Refreshing the link…</div>';
     } else if (st === "downloading" || st === "paused" || st === "queued" || st === "failed") {
-      /* 0.35 parity: the detail line IS progressText —
-         the identical string the popover prints for the
-         same task (legacy snapshots fall back to
-         detail_text inside progressText itself). */
       var progText = story.prog;
       if (progText) {
         out += '<div class="dlp-detail">' + escapeHtml(progText) + "</div>";
@@ -461,13 +335,6 @@ var DlRows = (function () {
     } else if (task.detail_text) {
       out += '<div class="dlp-detail">' + escapeHtml(task.detail_text) + "</div>";
     }
-    /* The error line follows the ERROR, whatever the
-       status (0.41.3 D-4): the
-       popover prints it for any status, so the page does
-       too — neither surface hides information the other
-       shows. The hint stays failure-only (it is recovery
-       advice). The retry countdown rides its own line
-       beside the progress line, on both surfaces. */
     if (story.error) {
       out += '<div class="dlp-error">' + escapeHtml(story.error) + "</div>";
     }
@@ -527,17 +394,6 @@ var DlRows = (function () {
     return out;
   }
 
-  /* renderTaskList(snapshot, surface, allTasks?) → HTML
-     string for the task list. surface "popover" = the
-     compact row set; surface "page" = the full row.
-     Queue-position seam (0.35): progressText's queued
-     math must run against the surface's FULL snapshot,
-     not a filtered subset — the page renders a filtered
-     list, so it passes its full (normalized) task list as
-     `allTasks` (an array, or a snapshot carrying one);
-     when omitted, the rendered list itself is the
-     context, which is correct for the popover (it always
-     renders the full snapshot). */
   function renderTaskList(snapshot, surface, allTasks) {
     var snap = normalizeSnapshot(snapshot);
     tasksById = {};
@@ -552,22 +408,6 @@ var DlRows = (function () {
     }).join("");
   }
 
-  /* syncTaskList(listEl, snapshot, surface, allTasks?) —
-     keyed reconciliation for the two downloads surfaces
-     (research 08 G1/R1), mirroring the chrome tab strip's
-     pattern: rows are indexed by data-dl-id, a row whose
-     rendered HTML is unchanged keeps its exact DOM node
-     (focus, caret and select state survive a push), a
-     changed row is replaced with a freshly parsed node,
-     departed rows are removed, and nodes are moved only
-     when their position actually changed. A replaced row
-     that held focus hands focus (plus the conn select's
-     in-flight value / the refresh input's caret) to the
-     same control in its new node — the semantics the
-     surfaces' old save/restore scaffolds provided, now
-     in the one reconciler. Row HTML comes from the same
-     renderers as renderTaskList, so markup and escaping
-     are identical. */
   function syncTaskList(listEl, snapshot, surface, allTasks) {
     var snap = normalizeSnapshot(snapshot);
     tasksById = {};
@@ -582,12 +422,6 @@ var DlRows = (function () {
       var id = el.getAttribute && el.getAttribute("data-dl-id");
       if (id !== null && id !== undefined && !existing[id]) existing[id] = el;
     });
-    /* Focus discipline (the retired scaffolds' semantics,
-       kept): if the focused control's row is replaced, the
-       SAME control in the new row regains focus — a conn
-       select keeps its in-flight value, the refresh input
-       keeps its caret. Unchanged rows keep their nodes, so
-       their controls are never touched at all. */
     var doc = listEl.ownerDocument;
     var ae = doc ? doc.activeElement : null;
     var focusInfo = null;
@@ -613,7 +447,6 @@ var DlRows = (function () {
       var el = existing[key];
       if (el && used[key]) el = null; /* duplicate id: a second node */
       if (el && el._dlHtml === html) {
-        /* Unchanged: keep the node as-is. */
       } else {
         var tmp = doc.createElement("div");
         tmp.innerHTML = html;
@@ -663,9 +496,6 @@ var DlRows = (function () {
     }
   }
 
-  /* Clipboard with the fallback shape both surfaces used in
-     0.33: async clipboard first, a temporary textarea +
-     execCommand second. `done(ok)` reports honestly. */
   function copyText(text, done) {
     function fallback() {
       var ta = document.createElement("textarea");
@@ -762,8 +592,6 @@ var DlRows = (function () {
         return;
       }
       if (action === "restart") {
-        /* Two-click inline confirm (0.33): the first click
-           only arms; the second posts. */
         if (ui.armedRestartId === id) {
           disarmRestart();
           post({ action: "restart", id: numId });

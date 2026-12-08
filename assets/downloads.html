@@ -10,15 +10,6 @@
 body { min-height: 100vh; }
 .page { max-width: 880px; margin: 0 auto; padding: 32px 28px 44px; }
 
-/* 0.33: the Downloads page — the full-page sibling of the
-   chrome popover. Same laws as the start page: initial data
-   arrives in the INIT object, live updates arrive through
-   __picoSetDownloads, and every dynamic string is placed
-   with textContent only. Theme has exactly ONE channel
-   story: INIT at serve gives the first paint, and live theme
-   pushes arrive only through window.__picoTheme with the
-   versioned object payload — downloads snapshots no longer
-   carry theme/palette. */
 .dl-head { display: flex; align-items: baseline; gap: 12px; margin-bottom: 6px; }
 .dl-head h1 { margin: 0; font-size: 25px; font-weight: 700; letter-spacing: -0.01em; }
 .dl-head .v {
@@ -200,27 +191,6 @@ body { min-height: 100vh; }
 <script>
 "use strict";
 /*__DLROWS__*/
-/* Pico 0.34 downloads page. Rebuilt on the shared DlRows
-   renderer (spliced in above — the same bytes the chrome
-   popover runs): rows are DlRows.renderTaskList(snapshot,
-   "page") and every task gesture is posted by
-   DlRows.bindCommands through postDl, which wraps payloads
-   into the canonical body {kind:"dl", action:…}. Initial
-   data arrives in the INIT object; live updates arrive
-   through __picoSetDownloads — both carry THE downloads
-   snapshot {tasks, active_count, failed_unseen, settings,
-   notice} (DlRows.normalizeSnapshot also accepts the 0.33
-   payload shape). Theme is NOT part of that snapshot:
-   INIT at serve gives the first paint, and live theme pushes
-   arrive only through window.__picoTheme. The page never edits the list itself; it
-   keeps only LOCAL UI state across renders: the search
-   text, the active chip, and (inside DlRows._ui) the open
-   refresh editor with its draft and the armed Restart
-   confirm. Page-chrome gestures (Add URL, the settings
-   selects, Clear completed / Clear all) post canonical
-   bodies from here; the clear-* verbs predate the 0.34
-   frozen verb list and are kept so the 0.33 feature is not
-   silently dropped. */
 var INIT = __PICO_INIT_JSON__ || {};
 
 /* Shared page runtime (the post helpers, the theme entry
@@ -285,12 +255,6 @@ function renderNow() {
   }
   if (settings.speed_limit_kbps !== undefined &&
       document.activeElement !== speedEl) {
-    /* null = Off (the frozen settings shape). A value
-       outside the choice list (a hand-edited state file —
-       the sanitizer caps the range but does not snap to
-       choices) must render as a real
-       option, never a blank select: the same rescue the
-       chrome's default-connections select got in 0.32.1. */
     var wantSpeed = settings.speed_limit_kbps === null
       ? "0" : String(settings.speed_limit_kbps);
     speedEl.value = wantSpeed;
@@ -310,16 +274,6 @@ function renderNow() {
       " · " + fmtInt(snapshot.active_count) + " active";
 
   var filtered = tasks.filter(matchesFilter);
-  /* Keyed reconciliation (research 08 G1/R1): unchanged
-     rows keep their DOM nodes, so the open refresh editor
-     keeps its element, focus and caret across other
-     tasks' progress ticks; a replaced row hands focus and
-     caret to its new node's editor inside syncTaskList —
-     the 0.41.3 (D-3) save/restore scaffold is retired.
-     0.35: the full snapshot list
-     rides along as the queue-position context, so a
-     queued row's "ahead" count is computed against
-     reality, not the filter. */
   DlRows.syncTaskList(listEl, { tasks: filtered }, "page", tasks);
   /* Clear completed is gated like the popover's Clear
      finished: hidden unless a done task exists. */

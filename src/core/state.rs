@@ -1,34 +1,18 @@
 //! Persisted app state: theme + recent files + window geometry
 //! + the Shield's flag and lifetime counter.
 //!
-//! Stored as JSON in Pico's data directory. **0.41.0 reverses
-//! the v27 portable design by the user's explicit order:**
-//! ALL persistent state now lives in `%LOCALAPPDATA%\Pico\` —
-//! state, log, downloads task state, and the WebView2 profile
-//! (`%LOCALAPPDATA%\Pico\WebView2`). NOTHING is written beside
-//! the exe ever again: no `data\`, no log, no `Downloads`
-//! folder. The home is resolved ONCE by [`resolve_data_dir`]
-//! over injected facts (the Windows known-folder value for
-//! FOLDERID_LocalAppData first, then the `LOCALAPPDATA`
-//! environment variable, then an APPDATA-derived Local path,
-//! then a home-based path) and cached; the pure resolver is
-//! host-tested with the values injected, exactly like the
-//! patterns before it. On the first 0.41 run the legacy
-//! homes — `<exe dir>/data/` (v27–0.40) and `%APPDATA%\Pico`
-//! (pre-v27 / the v27 fallback) — are migrated into the new
-//! home BEFORE anything reads state: copied, verified, and
-//! only then (for the beside-exe tree) removed. See
-//! [`migrate_legacy_home`]. Downloaded FILES are not state:
-//! they land in the user's Windows Downloads folder
+//! NOTHING is written beside the exe ever again: no `data\`, no
+//! log, no `Downloads` folder. The home is resolved ONCE by
+//! [`resolve_data_dir`] over injected facts (the Windows
+//! known-folder value for FOLDERID_LocalAppData first, then the
+//! `LOCALAPPDATA` environment variable, then an APPDATA-derived
+//! Local path, then a home-based path) and cached; the pure
+//! resolver is host-tested with the values injected, exactly
+//! like the patterns before it. See [`migrate_legacy_home`].
+//! Downloaded FILES are not state: they land in the user's
+//! Windows Downloads folder
 //! (`core::download::resolve_downloads_dir`).
 //!
-//! Schema **version 3** (v21 added `shield_on` and
-//! `blocked_total`; v22's header finally says so — v21's said
-//! "version 2" while shipping 3). Migration is
-//! structural, not coded per-version: v1 files (v12.x:
-//! `{theme, recents}`, no `version` key) and v2 files load
-//! transparently because every field a later schema added
-//! carries a serde default, and the next save writes v3.
 //! Unknown *newer* versions are also loaded best-effort (serde
 //! ignores unknown fields) because every field is independently
 //! sanitized before use. A corrupt file never breaks startup:
@@ -36,42 +20,10 @@
 //! it, and the caller proceeds with defaults — the file itself
 //! is left on disk untouched for inspection.
 //!
-//! v24 adds ONE field on the same structural rule:
-//! `recents_hidden` (the start page's Recents section collapsed)
-//! is serde-defaulted, so a verbatim v3 file from v21–v23 loads
-//! with it `false` — schema stays 3, no migration.
-//!
-//! v25 adds ONE more field the same way: `lite_on` (Lite Mode).
 //! Its serde default is `false` — Lite is opt-in, so files from
 //! every earlier version load with it off.
 //!
-//! v27 adds `theme_id` (the palette; the mode stays in
-//! `theme`). Its serde default is the EMPTY string, which is
-//! the migration sentinel: a pre-v27 file has no palette, and
-//! the app resolves empty → [`DEFAULT_THEME_ID`] on the first
-//! v27 run and logs the migration (the user's
-//! "use this as the new theme" wins over silently preserving
-//! the v26 look; Violet stays one picker click away). Unknown
-//! non-empty ids sanitize to the default.
-//!
-//! 0.30 adds `stats` (the savings book) the same
-//! structural way: serde-defaulted to a zero book, sanitized
-//! on load by the stats module's own caps. The legacy
-//! `blocked_total` stays as the downgrade-era mirror of the
-//! Shield's lifetime count (the app keeps them equal), and a
-//! pre-0.30 file's `blocked_total` seeds the book once at
-//! startup when the book itself is empty. Authority inverted
-//! in 0.30: the BOOK is now the source of
-//! truth — a hand-edit to `blocked_total` alone is
-//! overwritten from the book on the next save.
-//!
-//! 0.32 adds `download_connections` (the download manager's
-//! global default connection count) the same structural way:
-//! serde-defaulted to 8, and sanitized by clamping — 0 becomes
-//! 8 and anything above 32 becomes 32 (the bounds are
-//! `core::download`'s `DEFAULT_CONNECTIONS`/`MAX_CONNECTIONS`,
-//! named here as literals so this module stays independent of
-//! the download module).
+//! Unknown non-empty ids sanitize to the default.
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -79,28 +31,19 @@ use std::path::{Path, PathBuf};
 pub const MAX_RECENTS: usize = 10;
 pub const SCHEMA_VERSION: u32 = 3;
 
-/// Hard cap on persisted recents tombstones (ROUND 3
-/// ST-1); past it the oldest (by `removed_at_ms`) are
-/// pruned, mirroring the nav store's tombstone cap
-/// discipline (`navstore::MAX_TOMBSTONES` = 512; recents
-/// are a 10-entry list, so 256 is generous headroom while
-/// keeping state.json small).
 pub const MAX_RECENTS_TOMBSTONES: usize = 256;
 
-/// One recents deletion tombstone (ROUND 3 ST-1): the
-/// path the user removed from Recents, and when (ms since
-/// the Unix epoch). Tombstones are what make a recents
-/// removal survive [`merge_state_for_save`]: the merge
-/// has a union component, so without them a second
-/// process holding the pre-removal snapshot resurrects
-/// every removed/cleared entry on its next save — the
-/// exact failure the nav store's `Tombstone` exists to
-/// prevent (see `navstore.rs`). Recents entries themselves
+/// Tombstones are what make a recents removal survive
+/// [`merge_state_for_save`]: the merge has a union component,
+/// so without them a second process holding the pre-removal
+/// snapshot resurrects every removed/cleared entry on its next
+/// save — the exact failure the nav store's `Tombstone` exists
+/// to prevent (see `navstore.rs`). Recents entries themselves
 /// are plain path strings and carry NO timestamp, so the
-/// tombstone cannot be compared against an entry's own
-/// time the way nav compares `added_at`/`last_visited`;
-/// the merge instead uses baseline membership to decide
-/// which copies a tombstone may filter (documented on
+/// tombstone cannot be compared against an entry's own time the
+/// way nav compares `added_at`/`last_visited`; the merge
+/// instead uses baseline membership to decide which copies a
+/// tombstone may filter (documented on
 /// [`merge_state_for_save_at`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecentsTombstone {
@@ -161,17 +104,13 @@ impl WindowRect {
     /// Is this rectangle sane enough to hand to the window
     /// builder?
     pub fn is_valid(&self) -> bool {
-        // the coordinate check runs in i64.
-        // In release arithmetic i32::MIN.abs() wraps back to
-        // i32::MIN (still negative, still passing `<= MAX_COORD`
-        // comparisons in the wrong direction) — a crafted state
-        // file could validate an off-screen-forever window.
+        // The coordinate check runs in i64.
         self.w >= MIN_WINDOW_W
             && self.h >= MIN_WINDOW_H
             && self.w <= MAX_SIZE
             && self.h <= MAX_SIZE
-            && (self.x as i64).abs() <= MAX_COORD as i64
-            && (self.y as i64).abs() <= MAX_COORD as i64
+            && i64::from(self.x).abs() <= i64::from(MAX_COORD)
+            && i64::from(self.y).abs() <= i64::from(MAX_COORD)
     }
 
     /// The rectangle if valid, else `None` (caller uses
@@ -187,7 +126,7 @@ impl WindowRect {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersistState {
-    /// Schema version of this value. Absent in v1 files (= 0).
+    /// Schema version of this value.
     #[serde(default)]
     pub version: u32,
     /// "light" or "dark". this was the
@@ -198,91 +137,55 @@ pub struct PersistState {
     /// Most-recent-first list of opened file/folder paths.
     #[serde(default)]
     pub recents: Vec<String>,
-    /// Recents deletion tombstones (ROUND 3 ST-1; see
-    /// [`RecentsTombstone`]). Serde-defaulted to empty, so
-    /// every pre-ST-1 state file loads unchanged and the
-    /// next save writes the field.
     #[serde(default)]
     pub recents_tombstones: Vec<RecentsTombstone>,
     /// Last window geometry, when known.
     #[serde(default)]
     pub window: Option<WindowRect>,
-    /// Shield (ad blocker) enabled — v3 field. Defaults ON for
-    /// files written before the Shield existed, matching the
-    /// feature's shipped default.
+    /// Defaults ON for files written before the Shield existed,
+    /// matching the feature's shipped default.
     #[serde(default = "default_true")]
     pub shield_on: bool,
-    /// Lifetime count of requests the Shield has blocked,
-    /// across all sessions — v3 field. A count, not a history:
-    /// no hosts or URLs are ever persisted.
+    /// A count, not a history: no hosts or URLs are ever
+    /// persisted.
     #[serde(default)]
     pub blocked_total: u64,
-    /// Start page: the Recents section is collapsed to its
-    /// header line — v24 field riding schema v3 via the serde
-    /// default (see the module header).
     #[serde(default)]
     pub recents_hidden: bool,
-    /// Lite Mode (v25): block images/fonts/media on public
-    /// pages. Opt-in — the serde default is `false`, so every
-    /// pre-v25 state file loads with Lite off.
+    /// Lite Mode: block images/fonts/media on public pages.
     #[serde(default)]
     pub lite_on: bool,
-    /// The palette id (v27; `core::themes`). Empty = pre-v27
-    /// file, resolved by the app at first v27 run (see the
-    /// module header). The light/dark MODE stays in `theme`.
+    /// The light/dark MODE stays in `theme`.
     #[serde(default)]
     pub theme_id: String,
-    /// set by `sanitized()` when it had to
-    /// replace an unknown non-empty palette id with the
-    /// default. Never persisted; the app reads it once at
-    /// startup and logs the rewrite, so a hand-edited or
-    /// corrupt id no longer vanishes silently (and the next
-    /// save makes the replacement permanent — the log line is
-    /// the only trace, which is the point of having one).
+    /// Set by `sanitized()` when it had to replace an unknown
+    /// non-empty palette id with the default.
     #[serde(skip)]
     pub theme_id_replaced: bool,
-    /// The savings book's LIFETIME half (0.30): per-engine
-    /// blocked counts, estimated bytes/time credited, the
-    /// Shield's exact pruned-payload figures, and the
+    /// The savings book's LIFETIME half: per-engine blocked
+    /// counts, estimated bytes/time credited, the Shield's
+    /// exact pruned-payload figures, and the
     /// response-size/duration calibration ledger those
-    /// estimates are computed from. Counts and totals only —
-    /// no hosts, no URLs, ever (the `blocked_total` rule).
-    /// Serde-defaulted: pre-0.30 files load with a zero book.
+    /// estimates are computed from. Counts and totals only — no
+    /// hosts, no URLs, ever (the `blocked_total` rule).
     #[serde(default)]
     pub stats: crate::core::stats::Savings,
-    /// The download manager's global default connection count
-    /// (0.32): the count every newly added task starts with.
-    /// Serde-defaulted to 8, so every pre-0.32 file loads with
-    /// the standard default; `sanitized()` clamps it into the
-    /// core range (0 → 8, > 32 → 32).
+    /// The download manager's global default connection count:
+    /// the count every newly added task starts with.
     #[serde(default = "default_download_connections")]
     pub download_connections: u32,
-    /// How many downloads may run at once (0.33): the
-    /// manager's concurrency cap, user-settable from the
-    /// downloads page. Serde-defaulted to 3, so every
-    /// pre-0.33 file loads with the standard default;
-    /// `sanitized()` maps 0 → 3 and clamps into 1..=5.
+    /// How many downloads may run at once: the manager's
+    /// concurrency cap, user-settable from the downloads page.
     #[serde(default = "default_downloads_max_concurrent")]
     pub downloads_max_concurrent: u32,
-    /// The global download speed limit in KiB/s (0.33);
-    /// 0 = off. Serde-defaulted, so pre-0.33 files load
-    /// unlimited; `sanitized()` caps it at 1_000_000.
+    /// The global download speed limit in KiB/s; 0 = off.
     #[serde(default)]
     pub downloads_speed_limit_kbps: u64,
-    /// The legacy beside-exe downloads folder
-    /// (`<exe>\Downloads`, 0.41.0 Workstream D / F-A1):
-    /// set ONCE by the app during the first-0.41 startup
-    /// migration when that folder exists and differs from
-    /// the new default downloads folder, and never set on
-    /// a fresh install. Task file resolution
-    /// (`core::download::resolve_task_file`) falls back
-    /// to it when a task's file is not in the current
-    /// downloads folder — the files themselves are never
-    /// moved or copied and task records are never
-    /// rewritten. Serde-defaulted to `None`, so every
-    /// pre-WS-D file loads with no legacy folder;
-    /// `sanitized()` drops anything that is not a
-    /// plausible local path string (the recents rule).
+    /// Task file resolution
+    /// (`core::download::resolve_task_file`) falls back to it
+    /// when a task's file is not in the current downloads
+    /// folder — the files themselves are never moved or copied
+    /// and task records are never rewritten.
     #[serde(default)]
     pub legacy_downloads_dir: Option<String>,
 }
@@ -291,14 +194,14 @@ fn default_theme() -> String {
     "light".to_string()
 }
 
-/// The download manager's default connection count (0.32) —
+/// The download manager's default connection count —
 /// `core::download::DEFAULT_CONNECTIONS`, as a literal so this
 /// module does not depend on the download module.
 fn default_download_connections() -> u32 {
     8
 }
 
-/// The downloads concurrency default (0.33).
+/// The downloads concurrency default.
 fn default_downloads_max_concurrent() -> u32 {
     3
 }
@@ -309,7 +212,7 @@ fn default_true() -> bool {
 
 impl Default for PersistState {
     fn default() -> Self {
-        PersistState {
+        Self {
             version: SCHEMA_VERSION,
             theme: "light".to_string(),
             recents: Vec::new(),
@@ -346,14 +249,12 @@ impl PersistState {
         if self.theme != "light" && self.theme != "dark" {
             self.theme = "light".to_string();
         }
-        // Palette (v27): the empty migration sentinel passes
+        // Palette: the empty migration sentinel passes
         // through untouched (the app resolves it, so it can log
         // the migration); an unknown non-empty id falls back to
         // the default palette rather than an unstyled shell.
         if !self.theme_id.is_empty() && !crate::core::themes::is_known_palette(&self.theme_id) {
             self.theme_id = crate::core::themes::DEFAULT_PALETTE_ID.to_string();
-            // A3-M3: remember that a rewrite happened (the app
-            // logs it at startup; see the field's doc).
             self.theme_id_replaced = true;
         }
         let mut seen = std::collections::HashSet::new();
@@ -364,15 +265,10 @@ impl PersistState {
                 && seen.insert(r.clone())
         });
         self.recents.truncate(MAX_RECENTS);
-        // Recents tombstones (ROUND 3 ST-1): same lexical
-        // gate as the recents themselves (a tombstone for a
-        // string that could never be a recent is dead
-        // weight), then the shared prune: dedupe keeping
-        // the newest removal per path, cap at the newest
-        // MAX_RECENTS_TOMBSTONES. Recents are NOT filtered
-        // against tombstones here — which copies a
-        // tombstone may kill is a merge-time question that
-        // needs the baseline (see merge_state_for_save_at).
+        // Recents are NOT filtered against tombstones here —
+        // which copies a tombstone may kill is a merge-time
+        // question that needs the baseline (see
+        // merge_state_for_save_at).
         self.recents_tombstones.retain(|t| {
             t.path.len() <= 4096
                 && !t.path.chars().any(|c: char| c.is_control())
@@ -380,11 +276,11 @@ impl PersistState {
         });
         prune_recents_tombstones(&mut self.recents_tombstones);
         self.window = self.window.and_then(WindowRect::validated);
-        // The savings book (0.30): totals are capped at what
+        // The savings book: totals are capped at what
         // their own sample counts can support, engine figures
         // at the plausibility ceiling — see core::stats.
         self.stats = self.stats.sanitized();
-        // Download connections (0.32): clamp into the core
+        // Download connections: clamp into the core
         // range — 0 is the "unset" shape and becomes the
         // default 8; anything above the 32 ceiling clamps
         // down to it (core::download::MIN/MAX_CONNECTIONS).
@@ -393,7 +289,7 @@ impl PersistState {
             n if n > 32 => 32,
             n => n,
         };
-        // Downloads settings (0.33): 0 is the "unset" shape
+        // Downloads settings: 0 is the "unset" shape
         // for the concurrency cap and becomes the default 3;
         // anything else clamps into 1..=5. The speed limit
         // is 0 = off, capped at 1_000_000 KiB/s.
@@ -402,11 +298,6 @@ impl PersistState {
             n => n.clamp(1, 5),
         };
         self.downloads_speed_limit_kbps = self.downloads_speed_limit_kbps.min(1_000_000);
-        // Legacy downloads folder (0.41.0 WS-D, F-A1):
-        // kept only when it is a plausible local path
-        // string — same lexical gate as recents (no
-        // filesystem access here; existence is the
-        // resolver's question, answered per task file).
         self.legacy_downloads_dir = self.legacy_downloads_dir.take().filter(|dir| {
             !dir.is_empty()
                 && dir.len() <= 4096
@@ -417,79 +308,14 @@ impl PersistState {
     }
 }
 
-/// Merge two diverged copies of the state for a save
-/// (REMASTER 04-F1): the nav store has merged on save
-/// since 0.41.1, but state.json was whole-file
-/// last-writer-wins — with Move to New Window spawning a
-/// second process by design, the later saver rewound the
-/// earlier process's whole session (theme, recents, and
-/// the lifetime stats book going BACKWARDS). The merge
-/// is field-shaped, because the fields have different
-/// natures:
-///
-/// - The lifetime stats book and `blocked_total` are
-///   counters merged by DELTA (ROUND 3 ST-3/ST-6,
-///   replacing the pre-round-3 max merge): every counter
-///   merges as `baseline + (ours − baseline) +
-///   (disk − baseline)`, computed in i128 and clamped to
-///   `0..=u64::MAX`, so it saturates and never goes
-///   below 0. Consequences: concurrent increments from
-///   two processes SUM instead of maxing (the old max
-///   silently dropped the smaller side's increments);
-///   a counter never rewinds UNLESS a side explicitly
-///   reset it — the only way `ours < baseline` arises is
-///   Reset Stats zeroing the book, and with
-///   `disk == baseline` the delta merge then yields
-///   exactly the reset value, so a reset finally reaches
-///   disk (the old max merge resurrected the pre-reset
-///   totals on the reset's own save). There is no longer
-///   a "counters can never decrease" guarantee: a
-///   decrease IS a reset, by either side, and it
-///   propagates by the same delta arithmetic.
-/// - `legacy_downloads_dir` is set-once: a value already
-///   on disk wins; ours fills it only when disk has none.
-/// - Recents merge under a tombstone discipline
-///   mirroring the nav store's (ROUND 3 ST-1, replacing
-///   the pre-round-3 pure union, which resurrected every
-///   removal on its own save): candidates are
-///   `ours ∪ (disk entries not in baseline)` — ours
-///   first, then the peer's additions in disk order —
-///   minus `(baseline entries not in ours)`, this
-///   process's removals (baseline subtraction). Removals
-///   by either side also ride persisted
-///   [`RecentsTombstone`]s: the merged tombstone set is
-///   the union of ours' and disk's (max `removed_at_ms`
-///   per path), plus a fresh tombstone stamped `now_ms`
-///   for every baseline removal this save performs.
-///   Recents entries carry no timestamp, so a tombstone
-///   cannot be compared against an entry's own time the
-///   way nav compares `added_at`/`last_visited`; the
-///   filter therefore keys on WHERE a candidate copy
-///   comes from: a tombstoned candidate is dropped
-///   UNLESS it is a fresh addition by this process (in
-///   `ours` but not in `baseline` — this process (re)opened
-///   it after loading its baseline, which postdates any
-///   removal either side had recorded when this process
-///   loaded or saved last). A fresh addition also CLEARS
-///   its tombstone from the merged set (nav's
-///   drop-on-recheck discipline). The ambiguous case — a
-///   path in both `baseline` and `ours` that a peer has
-///   since tombstoned: this process may merely be
-///   carrying it, or may have re-opened it in place
-///   (a re-open of a listed path only moves it to the
-///   front) — resolves to the DELETION: the copy is
-///   dropped. That is the safe direction for a
-///   privacy-adjacent list, and it matches nav's
-///   same-instant tie-break (deletion wins).
-/// - Every other scalar (theme, palette, window rect,
-///   the toggles, the download settings) follows the
-///   baseline rule: if ours differs from `baseline`
-///   (the state this process loaded at startup), THIS
-///   process changed it and ours wins; otherwise disk
-///   wins, because any difference there is the other
-///   process's change. When both sides changed the same
-///   field, ours (the saver) wins — the same tie-break
-///   the baseline rule gives.
+/// Merge two diverged copies of the state for a save:
+/// the nav store has merged on save, but state.json was
+/// whole-file last-writer-wins — with Move to New Window
+/// spawning a second process by design, the later saver
+/// rewound the earlier process's whole session (theme,
+/// recents, and the lifetime stats book going
+/// BACKWARDS). The merge is field-shaped, because the
+/// fields have different natures:
 ///
 /// Pure: facts in (including the clock, as `now_ms`),
 /// merged value out. The caller re-reads the disk state
@@ -509,15 +335,11 @@ pub fn merge_state_for_save_at(
             disk.clone()
         }
     }
-    /// Delta merge for one counter (ROUND 3 ST-3/ST-6):
-    /// `baseline + (ours − baseline) + (disk − baseline)`
-    /// in i128, clamped into the u64 range — saturating,
-    /// never below 0.
     fn delta(baseline: u64, disk: u64, ours: u64) -> u64 {
-        let merged = baseline as i128
-            + (ours as i128 - baseline as i128)
-            + (disk as i128 - baseline as i128);
-        merged.clamp(0, u64::MAX as i128) as u64
+        let merged = i128::from(baseline)
+            + (i128::from(ours) - i128::from(baseline))
+            + (i128::from(disk) - i128::from(baseline));
+        merged.clamp(0, i128::from(u64::MAX)) as u64
     }
     fn delta_engine(
         baseline: &crate::core::stats::EngineStats,
@@ -585,16 +407,13 @@ pub fn merge_state_for_save_at(
         disk.blocked_total,
         ours.blocked_total,
     );
-    // Set-once: disk's recorded legacy folder survives a
-    // saver whose snapshot predates it.
     out.legacy_downloads_dir = disk
         .legacy_downloads_dir
         .clone()
         .or_else(|| ours.legacy_downloads_dir.clone());
-    // Recents (ROUND 3 ST-1): tombstone discipline, see
-    // the doc comment. Merged tombstones first: union of
-    // both sides, then a fresh stamp for every removal
-    // this save performs (baseline entries ours dropped).
+    // Merged tombstones first: union of both sides, then a
+    // fresh stamp for every removal this save performs
+    // (baseline entries ours dropped).
     let mut tombstones = ours.recents_tombstones.clone();
     tombstones.extend(disk.recents_tombstones.iter().cloned());
     for r in &baseline.recents {
@@ -691,15 +510,10 @@ pub fn merge_state_for_save(
 ) -> PersistState {
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
+        .map_or(0, |d| d.as_millis() as u64);
     merge_state_for_save_at(baseline, disk, ours, now_ms)
 }
 
-/// The pre-v27 per-user Pico data directory (`%APPDATA%\Pico`
-/// on Windows — the ROAMING appdata — `$HOME/.config/Pico`
-/// elsewhere). Since 0.41.0 this is only a MIGRATION SOURCE
-/// (the v27 fallback home), never a live location.
 pub fn appdata_pico_dir() -> PathBuf {
     if let Ok(appdata) = std::env::var("APPDATA") {
         if !appdata.is_empty() {
@@ -712,24 +526,17 @@ pub fn appdata_pico_dir() -> PathBuf {
     PathBuf::from("Pico")
 }
 
-/// The legacy beside-exe data directory (`<exe dir>/data`,
-/// the v27–0.40 home). 0.41.0 reads it ONLY as the migration
-/// source; nothing writes there anymore.
 pub fn legacy_exe_data_dir(exe_dir: &Path) -> PathBuf {
     exe_dir.join("data")
 }
 
-/// The legacy beside-exe DOWNLOADS folder candidate
-/// (0.41.0 Workstream D, F-A1): `<exe dir>\Downloads`,
-/// where downloads finished (and `.part` files were
-/// left) under ≤0.40.3. It becomes the persisted
-/// `PersistState::legacy_downloads_dir` only when it
-/// actually IS a directory and differs from the new
-/// default downloads folder — a folder equal to the
-/// current one needs no fallback, and a missing one
-/// must never be recorded (a fresh install's field
-/// stays unset). The directory test is injected so the
-/// decision is pure and host-testable.
+/// It becomes the persisted
+/// `PersistState::legacy_downloads_dir` only when it actually
+/// IS a directory and differs from the new default downloads
+/// folder — a folder equal to the current one needs no
+/// fallback, and a missing one must never be recorded (a fresh
+/// install's field stays unset). The directory test is injected
+/// so the decision is pure and host-testable.
 pub fn legacy_downloads_candidate_with(
     exe_dir: &Path,
     current_downloads: &Path,
@@ -748,11 +555,11 @@ pub fn legacy_downloads_candidate_with(
 /// [`legacy_downloads_candidate_with`] against the real
 /// filesystem.
 pub fn legacy_downloads_candidate(exe_dir: &Path, current_downloads: &Path) -> Option<PathBuf> {
-    legacy_downloads_candidate_with(exe_dir, current_downloads, |p| p.is_dir())
+    legacy_downloads_candidate_with(exe_dir, current_downloads, std::path::Path::is_dir)
 }
 
 /// The Windows known folder for `folder_id`, via
-/// SHGetKnownFolderPath (0.41.0). Windows-only: on every
+/// SHGetKnownFolderPath. Windows-only: on every
 /// other host this is `None` and the env chain decides —
 /// which is also what makes the resolver host-testable (the
 /// known-folder VALUE is just one more injected fact there).
@@ -818,20 +625,11 @@ fn looks_absolute(s: &str) -> bool {
     b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')
 }
 
-/// The extended-length (`\\?\`) form of a Windows path
-/// string, when one is needed
-/// Pico ships with NO embedded manifest (the gate law), so
-/// the classic 260-char Win32 limit applies to plain paths
-/// — and the new home's prefix is longer than the old
-/// beside-exe one, so a deep profile file that fit under
-/// `<exe>\data\…` can cross the limit under
-/// `%LOCALAPPDATA%\Pico\…` and fail its migration copy on
-/// EVERY start. Paths longer than
-/// [`EXTENDED_PATH_MIN_CHARS`] are rewritten to the
-/// verbatim form, which has no such limit. Returns `None`
-/// for short paths, already-verbatim paths, and shapes
-/// that are not Windows-absolute. Pure string work, so it
-/// is unit-tested on any host.
+/// Paths longer than [`EXTENDED_PATH_MIN_CHARS`] are rewritten
+/// to the verbatim form, which has no such limit. Returns
+/// `None` for short paths, already-verbatim paths, and shapes
+/// that are not Windows-absolute. Pure string work, so it is
+/// unit-tested on any host.
 pub fn verbatim_form(path_str: &str) -> Option<String> {
     if path_str.len() <= EXTENDED_PATH_MIN_CHARS || path_str.starts_with("\\\\?\\") {
         return None;
@@ -855,7 +653,7 @@ pub fn verbatim_form(path_str: &str) -> Option<String> {
 /// migration joins onto the root.
 pub const EXTENDED_PATH_MIN_CHARS: usize = 240;
 
-/// The pure Pico-home resolver (0.41.0). Facts in, decision
+/// The pure Pico-home resolver. Facts in, decision
 /// out — no I/O, so the whole chain is unit-tested:
 ///
 /// 1. The Windows known folder FOLDERID_LocalAppData (the
@@ -878,15 +676,15 @@ pub fn resolve_pico_home<'a>(
     env_roaming: Option<&'a Path>,
     home: Option<&'a Path>,
 ) -> (PathBuf, &'static str) {
-    // a candidate must be
-    // non-empty AND absolute-shaped. A relative or
-    // whitespace-only env value would make the home depend
-    // on the process working directory (data "vanishes"
-    // between launch methods); it now falls through to the
-    // next candidate instead. The absoluteness test is a
-    // string check so Windows-shaped values (`C:\…`, `\\…`)
-    // count as absolute on every host — the resolver's
-    // unit tests feed Windows paths on non-Windows hosts.
+    // A candidate must be non-empty AND absolute-shaped. A
+    // relative or whitespace-only env value would make the
+    // home depend on the process working directory (data
+    // "vanishes" between launch methods); it now falls
+    // through to the next candidate instead. The
+    // absoluteness test is a string check so Windows-shaped
+    // values (`C:\…`, `\\…`) count as absolute on every
+    // host — the resolver's unit tests feed Windows paths
+    // on non-Windows hosts.
     let usable = |p: Option<&'a Path>| -> Option<&'a Path> {
         p.filter(|p| {
             let s = p.to_string_lossy();
@@ -900,17 +698,10 @@ pub fn resolve_pico_home<'a>(
         return (local.join("Pico"), "LOCALAPPDATA env");
     }
     if let Some(roaming) = usable(env_roaming) {
-        // the Roaming→Local swap
-        // compares case-insensitively — `…\AppData\roaming`
-        // is the same folder as `…\AppData\Roaming`, and an
-        // exact-case miss used to leave the home INSIDE the
-        // Roaming tree (silently un-relocating Pico, with
-        // the log still claiming "APPDATA-derived Local").
         let local = match roaming.file_name() {
             Some(name) if name.to_string_lossy().eq_ignore_ascii_case("Roaming") => roaming
                 .parent()
-                .map(|p| p.join("Local"))
-                .unwrap_or_else(|| roaming.to_path_buf()),
+                .map_or_else(|| roaming.to_path_buf(), |p| p.join("Local")),
             _ => roaming.to_path_buf(),
         };
         return (local.join("Pico"), "APPDATA-derived Local");
@@ -924,8 +715,8 @@ pub fn resolve_pico_home<'a>(
     (PathBuf::from("Pico"), "last-resort relative Pico")
 }
 
-/// Where Pico's runtime data lives this run, and why
-/// (0.41.0). Resolved ONCE by [`resolve_data_dir`] over the
+/// Where Pico's runtime data lives this run, and why.
+/// Resolved ONCE by [`resolve_data_dir`] over the
 /// injected facts, then cached by [`data_dir_choice`]; the
 /// reason string is what the startup log prints after
 /// `data: appdata …`.
@@ -951,8 +742,8 @@ pub fn resolve_data_dir<'a>(
     }
 }
 
-/// The user's Downloads folder from injected facts
-/// (0.41.0): the FOLDERID_Downloads known folder when the
+/// The user's Downloads folder from injected facts:
+/// the FOLDERID_Downloads known folder when the
 /// shell could read it, else `%USERPROFILE%\Downloads`.
 /// Pure; the runtime wrapper is [`user_downloads_dir`].
 pub fn downloads_dir_from(
@@ -977,13 +768,10 @@ pub fn user_downloads_dir() -> Option<PathBuf> {
     downloads_dir_from(known_downloads_dir().as_deref(), profile.as_deref())
 }
 
-/// The process's executable directory, or the current
-/// directory if even that is unknowable. 0.41.0 uses it ONLY
-/// to find the legacy migration sources beside the exe.
 pub fn exe_dir() -> PathBuf {
     std::env::current_exe()
         .ok()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
@@ -1020,17 +808,9 @@ pub fn state_path() -> PathBuf {
     pico_dir().join("state.json")
 }
 
-/// The WebView2 user-data directory: `<data dir>/WebView2`.
-/// This folder IS the browser profile — cookies, storage, and
-/// any signed-in session live here — so its path is
-/// load-bearing: derived here exactly once from the resolved
-/// data dir and pinned by tests (re-pinned
-/// V22-16, moved by V27-C, moved again by 0.41.0 to
-/// `%LOCALAPPDATA%\Pico\WebView2` — the MIGRATION below is
-/// what carries an existing profile across the move, and
-/// nothing in Pico ever deletes it). (The state sanitizer above cannot
-/// touch it either — it operates on the in-memory
-/// `PersistState` value.)
+/// The WebView2 user-data directory: `<data dir>/WebView2`. (The state
+/// sanitizer above cannot touch it either — it operates on the
+/// in-memory `PersistState` value.)
 pub fn webview_data_dir() -> PathBuf {
     pico_dir().join("WebView2")
 }
@@ -1045,10 +825,6 @@ pub fn appdata_webview_dir() -> PathBuf {
 /// shared with [`save_to`] below (it was one private helper
 /// when both lived in this module).
 pub(crate) use super::migrate::clear_readonly;
-/// The legacy-home migration cluster lives in
-/// [`super::migrate`]; every public name it carried is
-/// re-exported here so existing `core::state::…` paths
-/// (the shell, the portable-data suite) keep resolving.
 pub use super::migrate::{
     classify_destination, migrate_beside_exe_webview, migrate_legacy_home, perform_migration,
     plan_migration, verify_migration_copy, DestState, LegacyMigrationOutcome, MigrationDetail,
@@ -1061,7 +837,7 @@ pub use super::migrate::{
 /// line).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoadOutcome {
-    /// Boxed (0.30): the savings book grew `PersistState` past
+    /// Boxed: the savings book grew `PersistState` past
     /// clippy's large-variant threshold; the value is produced
     /// once at startup, so the indirection costs nothing.
     Loaded(Box<PersistState>),
@@ -1073,25 +849,16 @@ pub enum LoadOutcome {
 /// < 4 KiB).
 pub const MAX_STATE_BYTES: u64 = 1024 * 1024;
 
-/// Move an unusable state file aside (revamp 09, G3):
-/// the nav store has quarantined its corrupt file to
-/// `nav.json.corrupt` at load since 0.41.1,
-/// so the session's first save cannot silently overwrite
-/// the only copy of the user's record; state.json never
-/// got the same fix — a same-startup save (the pre-v27
-/// palette migration save, a routine save, the exit save)
-/// destroyed the corrupt bytes, the only record of the
-/// user's settings, recents and lifetime savings book.
-/// The corrupt file now moves to `state.json.corrupt` at
-/// load, before any save can happen; a previous
-/// quarantine is replaced (the newest corruption is the
-/// interesting one). Best-effort: a failed rename leaves
-/// the file where it was and changes nothing else.
+/// The corrupt file now moves to `state.json.corrupt` at load,
+/// before any save can happen; a previous quarantine is
+/// replaced (the newest corruption is the interesting one).
+/// Best-effort: a failed rename leaves the file where it was
+/// and changes nothing else.
 fn quarantine_corrupt(path: &Path) {
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "state.json".to_string());
+    let name = path.file_name().map_or_else(
+        || "state.json".to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
     let target = path.with_file_name(format!("{name}.corrupt"));
     let _ = std::fs::remove_file(&target);
     let _ = std::fs::rename(path, &target);
@@ -1100,18 +867,9 @@ fn quarantine_corrupt(path: &Path) {
 pub fn load_from_checked(path: &Path) -> LoadOutcome {
     match std::fs::metadata(path) {
         Ok(meta) if meta.len() > MAX_STATE_BYTES => {
-            // this was the one failure branch
-            // that did not attempt temp recovery — every other
-            // branch (missing, unreadable, unparseable) treats
-            // a complete temp sibling as the newest intent
-            // (the A5-L2/L3 rationale below), and an oversized
-            // main file does not change that.
             if let Some(recovered) = recover_from_temp(path) {
                 return LoadOutcome::Loaded(Box::new(recovered));
             }
-            // Revamp 09 (G3): quarantine at parity with
-            // nav.json — the oversized bytes are preserved
-            // before any save can overwrite them.
             quarantine_corrupt(path);
             return LoadOutcome::Corrupt(format!(
                 "state file implausibly large ({} bytes)",
@@ -1120,7 +878,7 @@ pub fn load_from_checked(path: &Path) -> LoadOutcome {
         }
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            // the main file is missing but
+            // The main file is missing but
             // a save may have died between temp-write and
             // rename. A temp sibling that parses COMPLETELY is
             // the newest intent — recover from it. A torn temp
@@ -1132,7 +890,7 @@ pub fn load_from_checked(path: &Path) -> LoadOutcome {
             return LoadOutcome::Missing;
         }
         Err(e) => {
-            // a non-NotFound failure
+            // A non-NotFound failure
             // (a sharing violation, a transient lock) gets the
             // same temp-recovery attempt — the temp may be the
             // newest complete intent while the main file is
@@ -1143,12 +901,9 @@ pub fn load_from_checked(path: &Path) -> LoadOutcome {
             return LoadOutcome::Corrupt(format!("unreadable: {e}"));
         }
     }
-    // temps are cleaned only AFTER the main
-    // file parses — through v28 the cleanup ran first, so a
-    // corrupt main file destroyed its own recovery source
-    // before the parse that needed it. A corrupt main now
-    // falls back to the same temp recovery the missing case
-    // uses: a complete temp is the newest intent either way.
+    // A corrupt main now falls back to the same temp recovery
+    // the missing case uses: a complete temp is the newest
+    // intent either way.
     match std::fs::read_to_string(path) {
         Ok(text) => match serde_json::from_str::<PersistState>(&text) {
             Ok(state) => {
@@ -1160,13 +915,8 @@ pub fn load_from_checked(path: &Path) -> LoadOutcome {
                 LoadOutcome::Loaded(Box::new(state.sanitized()))
             }
             Err(e) => {
-                // Revamp 09 (G3): quarantine the corrupt
-                // main BEFORE the temp-recovery verdict —
-                // exactly nav.json's order (its loader
-                // quarantines in `load_main`, then promotes
-                // a complete temp over the gap). Whether or
-                // not a temp rescues this startup, the
-                // corrupt bytes are preserved as
+                // Whether or not a temp rescues this startup,
+                // the corrupt bytes are preserved as
                 // `state.json.corrupt` and no same-startup
                 // save can destroy the evidence.
                 quarantine_corrupt(path);
@@ -1180,7 +930,7 @@ pub fn load_from_checked(path: &Path) -> LoadOutcome {
             Some(recovered) => LoadOutcome::Loaded(Box::new(recovered)),
             None => LoadOutcome::Missing,
         },
-        // a non-NotFound READ failure
+        // A non-NotFound READ failure
         // (sharing violation and friends) also attempts temp
         // recovery before declaring the state corrupt.
         Err(e) => match recover_from_temp(path) {
@@ -1190,8 +940,6 @@ pub fn load_from_checked(path: &Path) -> LoadOutcome {
     }
 }
 
-/// Sibling temp files of a state path (`state.json.<pid>.tmp`,
-/// plus the pre-v28 fixed `state.json.tmp` spelling).
 fn temp_siblings(path: &Path) -> Vec<PathBuf> {
     let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
         return Vec::new();
@@ -1211,10 +959,6 @@ fn temp_siblings(path: &Path) -> Vec<PathBuf> {
 }
 
 pub(crate) fn recover_from_temp(path: &Path) -> Option<PersistState> {
-    // newest first. Through v28 the first
-    // parseable temp in read_dir order won — with temps from
-    // several crashed runs that could resurrect the OLDEST
-    // intent (stale recents, a dead theme) over the newest.
     let mut temps = temp_siblings(path);
     temps.sort_by_key(|p| {
         std::fs::metadata(p)
@@ -1222,7 +966,7 @@ pub(crate) fn recover_from_temp(path: &Path) -> Option<PersistState> {
             .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
     });
     for tmp in temps.into_iter().rev() {
-        // check the temp's metadata
+        // Check the temp's metadata
         // length against MAX_STATE_BYTES BEFORE reading it —
         // the main path has always gated on metadata; the
         // recovery path read the whole file into memory first
@@ -1244,7 +988,7 @@ pub(crate) fn recover_from_temp(path: &Path) -> Option<PersistState> {
 
 fn clean_stale_temps(path: &Path) {
     for tmp in temp_siblings(path) {
-        // never delete a FRESH temp. Temp
+        // Never delete a FRESH temp. Temp
         // names are per-process, and Pico has no
         // single-instance guard: a second live instance's
         // in-flight save temp (written, not yet renamed) is
@@ -1255,12 +999,10 @@ fn clean_stale_temps(path: &Path) {
         // are reaped on a later start.
         let fresh = std::fs::metadata(&tmp)
             .and_then(|m| m.modified())
-            .map(|t| {
+            .is_ok_and(|t| {
                 t.elapsed()
-                    .map(|age| age < std::time::Duration::from_secs(60))
-                    .unwrap_or(true)
-            })
-            .unwrap_or(false);
+                    .map_or(true, |age| age < std::time::Duration::from_secs(60))
+            });
         if !fresh {
             let _ = std::fs::remove_file(tmp);
         }
@@ -1269,21 +1011,14 @@ fn clean_stale_temps(path: &Path) {
 
 /// Write state as JSON (via a temp file + rename, so a crash
 /// mid-write cannot corrupt the previous state).
-///
-/// the temp name is per-process
-/// (`state.json.<pid>.tmp`) — the old fixed name was shared by
-/// every Pico process, and with no single-instance guard two
-/// first-run instances could tear each other's writes — and
-/// the temp is fsynced before the rename, so the rename never
-/// publishes bytes the disk has not taken.
 pub fn save_to(path: &Path, state: &PersistState) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "state.json".to_string());
+    let name = path.file_name().map_or_else(
+        || "state.json".to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
     let tmp = path.with_file_name(format!("{name}.{}.tmp", std::process::id()));
     let text = serde_json::to_string_pretty(state)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
@@ -1293,20 +1028,10 @@ pub fn save_to(path: &Path, state: &PersistState) -> std::io::Result<()> {
         f.write_all(text.as_bytes())?;
         f.sync_all()?;
     }
-    // `save_to` was the one writer the 0.34.1
-    // retry-poisoning fix missed — on Windows the rename
-    // fails with access denied when the destination is
-    // read-only, and this writer runs at every state change,
-    // so one read-only state.json (e.g. born that way from a
-    // migration copy) would fail every save until a human
-    // cleared the attribute by hand.
     clear_readonly(path);
-    // Revamp 09 (G1+G2): the replace is durable
-    // (MOVEFILE_WRITE_THROUGH on Windows) and retried
-    // against the AV-scanner race, via the shared helper
-    // every writer now uses. On failure the complete temp
-    // is left in place (this writer never removed it) —
-    // the loader promotes it as the newest intent.
+    // On failure the complete temp is left in place (this
+    // writer never removed it) — the loader promotes it as the
+    // newest intent.
     crate::core::persist::durable_replace(&tmp, path)
 }
 
@@ -1328,13 +1053,6 @@ pub fn push_recent(state: &mut PersistState, path: &str) {
     state.recents.retain(|r| r != path);
     state.recents.insert(0, path.to_string());
     state.recents.truncate(MAX_RECENTS);
-    // A (re)open supersedes a recorded removal of the
-    // same path (ROUND 3 ST-1, mirroring nav's
-    // drop_tombstone on a fresh action): the tombstone
-    // was necessarily recorded before this open — it is
-    // either this process's own earlier removal or one
-    // loaded from disk — so it no longer describes the
-    // user's intent for this path.
     state.recents_tombstones.retain(|t| t.path != path);
 }
 
@@ -1360,11 +1078,7 @@ mod audit_031_tests {
 
     #[test]
     fn temp_recovery_attempted_on_non_notfound_read_failure() {
-        // A directory standing at the state path makes the
-        // main READ fail with a non-NotFound error (IsADirectory
-        // on unix, AccessDenied on Windows) while metadata
-        // succeeds — the exact A5-L3 shape. A complete temp
-        // sibling must still be recovered.
+        // A complete temp sibling must still be recovered.
         let dir = scratch("nonnotfound");
         let path = dir.join("state.json");
         std::fs::create_dir_all(&path).unwrap_or_else(|e| panic!("mkdir state: {e}"));
@@ -1378,13 +1092,7 @@ mod audit_031_tests {
     }
 
     #[test]
-    fn revamp_corrupt_state_is_quarantined_before_any_save() {
-        // Revamp 09 (G3), parity with nav.json: a corrupt
-        // main file moves to `state.json.corrupt` at load,
-        // so a same-startup save writes a FRESH state.json
-        // and can never destroy the corrupt bytes — the
-        // only record of the user's settings and savings
-        // book.
+    fn corrupt_state_is_quarantined_before_any_save() {
         let dir = scratch("quarantine");
         let path = dir.join("state.json");
         std::fs::write(&path, "{not json at all").unwrap();
@@ -1410,7 +1118,7 @@ mod audit_031_tests {
     }
 
     #[test]
-    fn revamp_corrupt_state_with_a_complete_temp_quarantines_and_recovers() {
+    fn corrupt_state_with_a_complete_temp_quarantines_and_recovers() {
         // The nav loader's order: quarantine the corrupt
         // main, then promote the complete temp over the
         // gap — the recovery still wins the startup.
@@ -1432,10 +1140,6 @@ mod audit_031_tests {
 
     #[test]
     fn oversized_temp_is_not_recovered() {
-        // A5-L2: the temp's metadata length is gated BEFORE
-        // the read — a temp padded past MAX_STATE_BYTES (with
-        // JSON that would otherwise parse: valid value +
-        // trailing whitespace) is never recovered.
         let dir = scratch("oversized");
         let path = dir.join("state.json");
         let mut big = VALID.to_string();
@@ -1448,8 +1152,8 @@ mod audit_031_tests {
 }
 
 // ---------------------------------------------------------------------------
-// REMASTER 04-F1 / 04-F7: the two-process state merge and
-// the read-only destination classification.
+// The two-process state merge and the read-only destination
+// classification.
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
@@ -1460,13 +1164,8 @@ mod remaster_merge_tests {
         PersistState::default()
     }
 
-    // CHANGED in ROUND 3 (ST-3/ST-6): this test was
-    // `merge_counters_never_decrease` and pinned the old
-    // MAX merge (900 won over 120). The delta merge
-    // replaces it: from a zero baseline both sides'
-    // increments SUM. The no-rewind property now lives in
-    // `merge_stats_no_rewind_without_a_reset` below, in
-    // its new form: no rewind unless a side reset.
+    // The delta merge replaces it: from a zero baseline both
+    // sides' increments SUM.
     #[test]
     fn merge_counters_delta_sums_both_sides_from_zero_baseline() {
         let baseline = base();
@@ -1499,7 +1198,7 @@ mod remaster_merge_tests {
         let baseline = base();
         let mut disk = base();
         disk.legacy_downloads_dir = Some("C:\\PicoOld\\Downloads".to_string());
-        let ours = base(); // snapshot predates the field being set
+        let ours = base();
         let merged = merge_state_for_save(&baseline, &disk, &ours);
         assert_eq!(
             merged.legacy_downloads_dir.as_deref(),
@@ -1577,15 +1276,11 @@ mod remaster_merge_tests {
         );
     }
 
-    // -----------------------------------------------------------------
-    // ROUND 3 ST-1: recents tombstone discipline.
-    // -----------------------------------------------------------------
-
     const NOW: u64 = 1_700_000_000_000;
 
     fn with_recents(paths: &[&str]) -> PersistState {
         let mut s = base();
-        s.recents = paths.iter().map(|p| p.to_string()).collect();
+        s.recents = paths.iter().map(std::string::ToString::to_string).collect();
         s
     }
 
@@ -1608,8 +1303,6 @@ mod remaster_merge_tests {
             .recents_tombstones
             .iter()
             .all(|t| t.removed_at_ms == NOW));
-        // The merged value becomes the new baseline/disk;
-        // the next save of the unchanged state stays empty.
         let again = merge_state_for_save_at(&merged, &merged, &merged, NOW + 1);
         assert!(again.recents.is_empty(), "the clear stays cleared");
     }
@@ -1696,10 +1389,6 @@ mod remaster_merge_tests {
         );
     }
 
-    // -----------------------------------------------------------------
-    // ROUND 3 ST-3/ST-6: stats delta merge.
-    // -----------------------------------------------------------------
-
     #[test]
     fn merge_stats_reset_persists() {
         // F3's exact shape: the book stood at the baseline
@@ -1751,7 +1440,7 @@ mod remaster_merge_tests {
         let mut disk = baseline.clone();
         disk.stats.shield.blocked = 160;
         disk.blocked_total = 160;
-        let ours = baseline.clone(); // unchanged, NOT a reset
+        let ours = baseline.clone();
         let merged = merge_state_for_save(&baseline, &disk, &ours);
         assert_eq!(
             merged.stats.shield.blocked, 160,

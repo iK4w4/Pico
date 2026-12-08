@@ -1,51 +1,10 @@
-//! Savings statistics (0.30): what the Shield and Lite
+//! Savings statistics: what the Shield and Lite
 //! prevented, shown on the start page's savings band — the
 //! three savings figures (items blocked, estimated bandwidth
 //! saved, estimated time saved) under Pico's honesty discipline.
 //!
 //! WHAT IS EXACT AND WHAT IS ESTIMATED — the distinction is
 //! the feature:
-//!
-//! - **Requests blocked** are EXACT integers. A block exists
-//!   only as a `filterpipe::decide` verdict, and the request
-//!   handler records it exactly once, after the neutered
-//!   response has actually been delivered (the v22-9 law: a
-//!   failed neuter records nothing). Attribution travels with
-//!   the verdict, so double-counting is impossible by the same
-//!   construction that made it impossible in the pipeline.
-//! - **Bytes and milliseconds saved** are CALIBRATED
-//!   ESTIMATES, always displayed with `≈`. A blocked request's
-//!   true size is unknowable without fetching it (fetching
-//!   would defeat the block), so each block is credited the
-//!   measured average for its resource type from the RESPONSE
-//!   LEDGER below — Pico's own allowed traffic, observed on
-//!   this machine, on this connection. Until a type has
-//!   [`MIN_SAMPLES`] of the user's own samples, a documented
-//!   conservative built-in default stands in (see
-//!   [`DEFAULT_BYTES`] / [`DEFAULT_DURATION_MS`]).
-//! - **In-page stripped payload** (Shield only) is measured
-//!   by the runtime itself and kept conceptually separate:
-//!   the scriptlet runtime reports the serialized size of
-//!   the VALUES it removes from ad subtrees it prunes, over
-//!   the validated `shield_pruned` IPC. Those bytes WERE
-//!   downloaded (inside the JSON the prune cleaned), so
-//!   they are displayed as their own sub-line and never
-//!   added into the ≈ estimate. What the figure IS —
-//!   stated precisely (correcting 0.30's
-//!   "exact / byte for byte" wording, which overstated it):
-//!   the sum of removed VALUE bytes, counted once per
-//!   removal operation. It is not a wire byte count: keys
-//!   and separators are excluded, so it understates the
-//!   removed span (a fixture subtree whose removal cut 26
-//!   wire bytes is credited 14); replace-family rules
-//!   rewrite rather than remove and are not measured at
-//!   all; and a fresh parse of the same body is a fresh
-//!   set of removals, counted again — the layered hooks
-//!   are idempotent over ONE object (a second pass finds
-//!   nothing left to delete), but a re-parse creates new
-//!   objects and new removals. An "event" is one removed
-//!   subtree: a terminal wildcard that removes twelve
-//!   children counts twelve.
 //!
 //! THE LEDGER learns from allowed responses only:
 //! `WebResourceResponseReceived` reports each response's
@@ -71,12 +30,9 @@
 //! traffic before either engine runs, so no local block can
 //! ever be recorded (pinned by the reconciliation test).
 //!
-//! Persistence: the lifetime half rides `PersistState`
-//! (schema-v3 structural default, sanitized on load like
-//! every other field). The in-memory book is authoritative;
-//! the app mirrors it into state at its normal save points,
-//! best-effort — a failed save never breaks counting
-//! (the v29 C1 latch discipline).
+//! The in-memory book is authoritative; the app mirrors it into
+//! state at its normal save points, best-effort — a failed save
+//! never breaks counting (the C1 latch discipline).
 
 use crate::core::filterpipe::OriginClass;
 use crate::core::shield::ResourceType;
@@ -141,13 +97,9 @@ pub const DEFAULT_BYTES: [u64; TYPE_COUNT] = [
     10_000,  // Other
 ];
 
-/// Built-in per-type duration defaults (milliseconds),
-/// credited until the ledger holds [`MIN_SAMPLES`] of the
-/// user's own duration samples for the type. Conservative
-/// slow-link figures: roughly one round trip plus transfer of
-/// the default byte size on a ~300 kbps-class connection —
-/// the link Pico's user actually browses on. Excluded types
-/// are 0.
+/// Built-in per-type duration defaults (milliseconds), credited
+/// until the ledger holds [`MIN_SAMPLES`] of the user's own
+/// duration samples for the type. Excluded types are 0.
 pub const DEFAULT_DURATION_MS: [u64; TYPE_COUNT] = [
     0,    // Document — excluded
     0,    // Subdocument — excluded
@@ -240,7 +192,7 @@ impl TypeLedger {
         // capped at samples × the per-sample ceilings (and at
         // zero when there are no samples at all).
         //
-        // sample counts are additionally
+        // Sample counts are additionally
         // scaled down past a billion — a count no honest book
         // reaches — with the totals scaled PROPORTIONALLY
         // (u128), so the measured average survives the cap;
@@ -249,13 +201,14 @@ impl TypeLedger {
         // samples × ceiling can saturate a persisted figure.
         const SAMPLES_CAP: u64 = 1 << 30;
         if self.byte_samples > SAMPLES_CAP {
-            self.total_bytes = ((self.total_bytes as u128 * SAMPLES_CAP as u128)
-                / self.byte_samples as u128) as u64;
+            self.total_bytes = ((u128::from(self.total_bytes) * u128::from(SAMPLES_CAP))
+                / u128::from(self.byte_samples)) as u64;
             self.byte_samples = SAMPLES_CAP;
         }
         if self.duration_samples > SAMPLES_CAP {
-            self.total_duration_ms = ((self.total_duration_ms as u128 * SAMPLES_CAP as u128)
-                / self.duration_samples as u128) as u64;
+            self.total_duration_ms = ((u128::from(self.total_duration_ms)
+                * u128::from(SAMPLES_CAP))
+                / u128::from(self.duration_samples)) as u64;
             self.duration_samples = SAMPLES_CAP;
         }
         self.total_bytes = self
@@ -301,11 +254,7 @@ impl EngineStats {
 }
 
 /// The persisted lifetime savings: both engines' figures plus
-/// the calibration ledger they were credited from. Rides
-/// `PersistState` under a serde default, so every pre-0.30
-/// state file loads with a zero book (the app then seeds the
-/// Shield's blocked count from the legacy `blocked_total`,
-/// once — see `App` startup and).
+/// the calibration ledger they were credited from.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct Savings {
     pub shield: EngineStats,
@@ -313,24 +262,11 @@ pub struct Savings {
     pub ledger: [TypeLedger; TYPE_COUNT],
 }
 
-// ---------------------------------------------------------------------------
-// Tolerant deserialization
-// ---------------------------------------------------------------------------
-//
-// Through 0.30.1 these three types derived Deserialize over
-// plain u64 fields and a fixed `[TypeLedger; 11]` array, so
-// ONE malformed value in the stats subtree — a hand-edited
-// `"blocked": -1`, a float, a string, a ledger array of the
-// wrong length, a literal `null` — failed the WHOLE
-// PersistState parse and took every other setting down with
-// it. The impls below deserialize through serde_json::Value
-// and sanitize per field: null / non-object → default;
-// a scalar that is not a non-negative integer (negative,
-// float, string, bool) → that field's default (0); a ledger
-// array of any length → truncated or zero-padded to exactly
-// TYPE_COUNT. Serialization is the unchanged derived shape
-// (same field names, same layout), so every existing state
-// file loads byte-identically under the new reader.
+// The impls below deserialize through serde_json::Value and sanitize per
+// field: null / non-object → default; a scalar that is not a non-negative
+// integer (negative, float, string, bool) → that field's default (0); a
+// ledger array of any length → truncated or zero-padded to exactly
+// TYPE_COUNT.
 
 fn tolerant_u64(v: &serde_json::Value) -> u64 {
     // Value::as_u64 is Some ONLY for a non-negative integer
@@ -342,7 +278,7 @@ fn type_ledger_from_value(v: &serde_json::Value) -> TypeLedger {
     let Some(obj) = v.as_object() else {
         return TypeLedger::default();
     };
-    let get = |k: &str| obj.get(k).map(tolerant_u64).unwrap_or(0);
+    let get = |k: &str| obj.get(k).map_or(0, tolerant_u64);
     TypeLedger {
         total_bytes: get("total_bytes"),
         byte_samples: get("byte_samples"),
@@ -355,7 +291,7 @@ fn engine_stats_from_value(v: &serde_json::Value) -> EngineStats {
     let Some(obj) = v.as_object() else {
         return EngineStats::default();
     };
-    let get = |k: &str| obj.get(k).map(tolerant_u64).unwrap_or(0);
+    let get = |k: &str| obj.get(k).map_or(0, tolerant_u64);
     EngineStats {
         blocked: get("blocked"),
         est_bytes: get("est_bytes"),
@@ -490,7 +426,7 @@ pub fn classify_response_bucket(content_type: Option<&str>) -> Option<ResourceTy
         return None;
     }
     let (main, sub) = ct.split_once('/')?;
-    // malformed-but-slashy values teach
+    // Malformed-but-slashy values teach
     // nothing either — an empty side, embedded whitespace, a
     // comma-joined duplicate, or a second slash means the
     // header was not a usable media type.
@@ -506,16 +442,15 @@ pub fn classify_response_bucket(content_type: Option<&str>) -> Option<ResourceTy
     let bucket = match (main, sub) {
         ("image", _) => ResourceType::Image,
         ("font", _) => ResourceType::Font,
-        ("video", _) | ("audio", _) => ResourceType::Media,
+        ("video" | "audio", _) => ResourceType::Media,
         ("text", "css") => ResourceType::Stylesheet,
         ("text", "html") => ResourceType::Document,
         ("text", s) if s.contains("javascript") || s.contains("ecmascript") => ResourceType::Script,
-        ("application", "vnd.ms-fontobject")
-        | ("application", "font-woff")
-        | ("application", "font-woff2")
-        | ("application", "x-font-woff")
-        | ("application", "x-font-woff2")
-        | ("application", "x-font-ttf") => ResourceType::Font,
+        (
+            "application",
+            "vnd.ms-fontobject" | "font-woff" | "font-woff2" | "x-font-woff" | "x-font-woff2"
+            | "x-font-ttf",
+        ) => ResourceType::Font,
         ("application", s) if s.contains("javascript") || s.contains("ecmascript") => {
             ResourceType::Script
         }
@@ -539,9 +474,6 @@ pub fn humanize_bytes(n: u64) -> String {
     if n < 1000 {
         return format!("{n} B");
     }
-    // EB added — through 0.30.1 the unit
-    // table stopped at PB, so a figure at the 2^62 sanitize
-    // cap printed as "4611 PB" instead of ~4.61 EB.
     const UNITS: [&str; 6] = ["KB", "MB", "GB", "TB", "PB", "EB"];
     let mut value = n as f64;
     let mut unit = 0usize;
@@ -584,22 +516,13 @@ pub fn humanize_duration(ms: u64) -> String {
     }
 }
 
-/// 2–3 significant figures, trailing zeros trimmed:
-/// 1 → "1", 1.5 → "1.5", 1.25 → "1.25", 86.4 → "86.4",
-/// 850 → "850", 999.9 → "1,000"-class values round UP to the
-/// next figure rather than printing four digits — callers
-/// promote units before this matters.
 fn sig_figs(v: f64) -> String {
     // Rounding is HALF-UP at the kept digit in every branch
-    // the JS mirror formats with
-    // `toFixed`, whose ties go up, while Rust's `{:.1}` /
-    // `{:.2}` formatting rounds exact ties half-to-EVEN —
-    // the two diverged at values like 12.25 ("12.2 KB" here
-    // vs "12.3 KB" on the page). The decimal branches
-    // therefore quantize explicitly (floor(x·10ᵏ + 0.5) /
-    // 10ᵏ, exact at these magnitudes) and only then format;
-    // the integer branch's `round()` was already half-up.
-    // Shared fixtures, ties included, pin both sides.
+    // the JS mirror formats with `toFixed`, whose ties go up,
+    // while Rust's `{:.1}` / `{:.2}` formatting rounds exact
+    // ties half-to-EVEN — the two diverged at values like
+    // 12.25 ("12.2 KB" here vs "12.3 KB" on the page). Shared
+    // fixtures, ties included, pin both sides.
     if v >= 99.95 {
         format!("{}", v.round() as u64)
     } else if v >= 9.995 {
@@ -635,8 +558,8 @@ pub const PENDING_TTL_MS: u64 = 180_000;
 /// requests and never reads responses cannot grow this map.
 #[derive(Debug, Default)]
 pub struct PendingTimings {
-    // (noted-at ms, request type, is_head) —
-    // (A2-F9): a HEAD entry's response must not teach the
+    // (noted-at ms, request type, is_head) —:
+    // a HEAD entry's response must not teach the
     // ledger (its Content-Length describes the body a GET
     // would have returned, not bytes actually transferred),
     // so the flag rides the entry to `note_response`.
@@ -645,7 +568,7 @@ pub struct PendingTimings {
 
 impl PendingTimings {
     pub fn new() -> Self {
-        PendingTimings {
+        Self {
             map: HashMap::new(),
         }
     }
@@ -666,7 +589,7 @@ impl PendingTimings {
 
     /// [`note`](Self::note) with the request's HEAD flag.
     pub fn note_head(&mut self, token: u64, rtype: ResourceType, now_ms: u64, is_head: bool) {
-        // re-noting a token already present
+        // Re-noting a token already present
         // only overwrites it — running the cap eviction for an
         // insert that cannot grow the map threw away an
         // unrelated live entry for nothing.
@@ -765,7 +688,7 @@ impl Default for StatsBook {
 
 impl StatsBook {
     pub fn new() -> Self {
-        StatsBook {
+        Self {
             inner: Mutex::new(BookInner {
                 lifetime: Savings::default(),
                 session_shield: EngineStats::default(),
@@ -780,7 +703,9 @@ impl StatsBook {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, BookInner> {
-        self.inner.lock().unwrap_or_else(|p| p.into_inner())
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Load the persisted lifetime at startup (already
@@ -790,23 +715,8 @@ impl StatsBook {
         self.lock().lifetime = lifetime;
     }
 
-    /// One-time migration seed (0.30): a pre-0.30 state file
-    /// has a legacy `blocked_total` but no savings book; the
-    /// Shield's lifetime count carries over so the tile does
-    /// not pretend the user's history never happened. Bytes
-    /// and time honestly start at zero — they were never
-    /// measured.
-    /// returns true iff the seed was
-    /// actually applied — through 0.30.1 the caller could not
-    /// tell a seeded migration from a no-op (non-empty book /
-    /// zero legacy total), so its log line claimed a carry-over
-    /// that may never have happened.
     pub fn seed_shield_blocked(&self, legacy_total: u64) -> bool {
         let mut inner = self.lock();
-        // the seed fires only into a
-        // COMPLETELY empty book (the genuine pre-0.30 shape —
-        // any 0.30-written book is authoritative as it stands)
-        // and takes the engine figures' sanitize cap itself.
         if inner.lifetime.is_zero() && legacy_total > 0 {
             inner.lifetime.shield.blocked = legacy_total.min(1 << 62);
             return true;
@@ -814,24 +724,16 @@ impl StatsBook {
         false
     }
 
-    /// Record ONE delivered block (called by the request
-    /// handler only after the neutered response was set — the
-    /// v22-9 law). The credit is computed from the ledger as
-    /// it stands at this instant.
+    /// The credit is computed from the ledger as it stands at
+    /// this instant.
     ///
-    /// the request's method matters
-    /// for exactly one case — a blocked HEAD request. It
-    /// counts (the block is exact, like every block), but it
-    /// earns ZERO byte and time credit: a HEAD response
-    /// carries no body by definition, so everything the
-    /// block prevented was a headers-only exchange, and the
-    /// per-type averages describe body transfers — crediting
-    /// one would fabricate savings. (Crediting a measured
-    /// headers figure instead was considered; Pico does not
-    /// observe blocked responses' headers, so any figure
-    /// would be invented. Zero is the honest number.) An
-    /// unknown method (`None` — the handler could not read
-    /// it) credits normally, as before: methods fail open.
+    /// The request's method matters for exactly one case — a
+    /// blocked HEAD request. It counts (the block is exact,
+    /// like every block), but it earns ZERO byte and time
+    /// credit: a HEAD response carries no body by definition,
+    /// so everything the block prevented was a headers-only
+    /// exchange, and the per-type averages describe body
+    /// transfers — crediting one would fabricate savings.
     pub fn record_block(&self, engine: Engine, rtype: ResourceType, method: Option<&str>) {
         let mut inner = self.lock();
         let (bytes, duration) = if method.is_some_and(|m| m.eq_ignore_ascii_case("HEAD")) {
@@ -856,15 +758,12 @@ impl StatsBook {
         self.lock().pending.note(token, rtype, now_ms);
     }
 
-    /// [`note_request`](Self::note_request) with the
-    /// request's method: a HEAD request's
-    /// response carries a Content-Length for a body that was
-    /// never transferred, so its entry must not teach the
-    /// ledger bytes or duration — `note_response` consumes
-    /// the entry and records nothing for it. NEW SIGNATURE
-    /// for the app wiring: `note_request_with_method(token,
-    /// rtype, now_ms, method)`; the old 3-arg `note_request`
-    /// stays as the non-HEAD wrapper.
+    /// [`note_request`](Self::note_request) with the request's
+    /// method: a HEAD request's response carries a
+    /// Content-Length for a body that was never transferred, so
+    /// its entry must not teach the ledger bytes or duration —
+    /// `note_response` consumes the entry and records nothing
+    /// for it.
     pub fn note_request_with_method(
         &self,
         token: u64,
@@ -891,20 +790,13 @@ impl StatsBook {
         content_type: Option<&str>,
         now_ms: u64,
     ) {
-        // validate the byte sample HERE,
-        // like record_sample and parse_content_length already
-        // did at their own seams — through 0.30.1 a caller
-        // handing note_response an unvalidated Content-Length
-        // (0, or above MAX_SAMPLE_BYTES) taught the ledger
-        // from it verbatim on both the correlated and the
-        // bucket fallback paths. Out-of-range is None.
         let content_length = match content_length {
             Some(b) if b > 0 && b <= MAX_SAMPLE_BYTES => Some(b),
             _ => None,
         };
         let mut inner = self.lock();
         if let Some((rtype, duration, is_head)) = inner.pending.take(token, now_ms) {
-            // a HEAD response teaches
+            // A HEAD response teaches
             // NOTHING — its Content-Length names the body a
             // GET would have returned and its duration is a
             // headers-only exchange. The correlation entry
@@ -969,7 +861,7 @@ impl StatsBook {
         if bytes > MAX_PRUNE_REPORT_BYTES || events > MAX_PRUNE_REPORT_EVENTS {
             return false;
         }
-        // a 0/0 report is never the honest
+        // A 0/0 report is never the honest
         // runtime's (it posts only when something accumulated)
         // — refuse it BEFORE it can consume the tab's rate
         // slot or a log sample. (Bytes 0 with events > 0 is
@@ -1094,7 +986,7 @@ pub struct EngineView {
 
 impl EngineView {
     fn of(lifetime: &EngineStats, session: &EngineStats) -> Self {
-        EngineView {
+        Self {
             blocked: lifetime.blocked,
             est_bytes: lifetime.est_bytes,
             est_duration_ms: lifetime.est_duration_ms,
@@ -1226,9 +1118,6 @@ mod tests {
 
     #[test]
     fn head_blocks_count_but_earn_no_credit() {
-        // a HEAD response has no body
-        // by definition; through 0.30 a blocked HEAD request
-        // was credited the full per-type body average.
         let book = StatsBook::new();
         book.record_block(Engine::Shield, Image, Some("HEAD"));
         let v = book.view();
@@ -1334,11 +1223,11 @@ mod tests {
         assert_eq!(p.take(7, 1_600), Some((Image, Some(600), false)));
         assert_eq!(p.take(7, 1_700), None, "a token is consumed once");
         assert_eq!(p.take(99, 1_700), None, "unknown token");
-        // a HEAD-noted entry carries its
+        // A HEAD-noted entry carries its
         // flag back out of take.
         p.note_head(11, Image, 2_000, true);
         assert_eq!(p.take(11, 2_300), Some((Image, Some(300), true)));
-        // past the TTL the duration is
+        // Past the TTL the duration is
         // forgotten (not clamped, not counted) — but the type
         // still returns, so the response's bytes calibrate
         // the right slot.
@@ -1429,7 +1318,7 @@ mod tests {
         assert_eq!(v.shield.pruned_bytes, 3_500);
         assert_eq!(v.shield.pruned_events, 8);
         assert_eq!(v.lite.pruned_bytes, 0, "prune is the Shield's alone");
-        // a 0/0 report is refused AND does
+        // A 0/0 report is refused AND does
         // not consume the tab's rate slot — a real report
         // 100 ms later is still accepted.
         assert!(!book.record_prune(9, 0, 0, 30_000));
@@ -1470,7 +1359,7 @@ mod tests {
         let mut s2 = Savings::default();
         s2.ledger[type_index(Font)].total_bytes = 5_000;
         assert_eq!(s2.sanitized().ledger[type_index(Font)].total_bytes, 0);
-        // absurd sample counts scale down
+        // Absurd sample counts scale down
         // proportionally — the measured average survives, the
         // figures stay bounded.
         let mut s3 = Savings::default();
@@ -1512,9 +1401,8 @@ mod tests {
 
     #[test]
     fn humanizers_match_the_shared_fixtures() {
-        // These cases are ALSO pinned verbatim in the start
-        // page's DOM suite (scripts/dom_test.mjs) against the
-        // JS mirrors — one fixture set, two implementations.
+        // The start page's JS humanizers mirror these exact
+        // cases — one fixture set, two implementations.
         let bytes: [(u64, &str); 14] = [
             (0, "0 B"),
             (999, "999 B"),

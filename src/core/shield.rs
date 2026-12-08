@@ -1,26 +1,25 @@
 //! The Shield: Pico's ad blocker — network, cosmetic and
 //! scriptlet layers, Adblock-Plus rule semantics.
 //!
-//! The user explicitly ordered the blocker back (2026-10-24),
-//! amending the old reset-spec non-goal. This engine is built to
-//! the opposite standard of the C#-era "Shield" whose *flattened*
-//! domain list caused the v7 catastrophe (google.com blocked as a
-//! main document): the real filter lists (EasyList, EasyPrivacy,
-//! uBlock filters + privacy, see SOURCES.md) are fetched on
-//! first run from their canonical sources and cached in
-//! the Pico home (`%LOCALAPPDATA%\Pico\lists\`; acquisition
-//! policy in [`super::lists`]), then parsed once with Adblock-Plus
-//! semantics — anchors, wildcards, separators, exceptions,
-//! `$important`, `$badfilter`, party/type/`domain=` options — and
-//! every list line is accounted for in a [`CompileReport`]. Lines
-//! the engine cannot honor exactly (regex patterns, procedural
-//! and scriptlet cosmetics, `$csp`/`$redirect` and other
-//! unsupported options) are *skipped and counted*, never
-//! silently misapplied. Plain-name `$removeparam` rules ARE
-//! honored (revamp 05): the vendored WebView2 bindings expose
-//! `ICoreWebView2WebResourceRequest::SetUri`, so the pipeline
-//! can rewrite a request URI before it is sent; the `/regex/`
-//! form stays skipped with the rest of the regex posture.
+//! This engine is built to the opposite standard of the C#-era
+//! "Shield" whose *flattened* domain list caused the catastrophe
+//! (google.com blocked as a main document): the real filter lists
+//! (EasyList, EasyPrivacy, uBlock filters + privacy, see
+//! SOURCES.md) are fetched on first run from their canonical
+//! sources and cached in the Pico home
+//! (`%LOCALAPPDATA%\Pico\lists\`; acquisition policy in
+//! [`super::lists`]), then parsed once with Adblock-Plus semantics
+//! — anchors, wildcards, separators, exceptions, `$important`,
+//! `$badfilter`, party/type/`domain=` options — and every list
+//! line is accounted for in a [`CompileReport`]. Lines the engine
+//! cannot honor exactly (regex patterns, procedural and scriptlet
+//! cosmetics, `$csp`/`$redirect` and other unsupported options)
+//! are *skipped and counted*, never silently misapplied.
+//! Plain-name `$removeparam` rules ARE honored: the vendored
+//! WebView2 bindings expose
+//! `ICoreWebView2WebResourceRequest::SetUri`, so the pipeline can
+//! rewrite a request URI before it is sent; the `/regex/` form
+//! stays skipped with the rest of the regex posture.
 //!
 //! Three safety laws are structural, and pinned by tests:
 //! 1. A main-frame DOCUMENT is never blocked except by a
@@ -35,50 +34,15 @@
 //! Everything here is pure and host-testable; `app.rs` only wires
 //! the compiled engine into WebView2's `WebResourceRequested`.
 //!
-//! v22 engine fixes (the shipped lists contain no
-//! page-flag rules, so none of these change behavior on the
-//! shipped payload; they make the engine correct for the rules it
-//! claims to parse):
-//! - Anchored matching locates the request host by parsing the
-//!   URL authority (`host_span`), not by `str::find` over the
-//!   whole URL — a userinfo segment containing the host string
-//!   could misalign the pattern remainder, and an IPv6 host's
-//!   colons landed the remainder *inside* the host.
-//! - `$genericblock` now suppresses generic BLOCK rules only;
-//!   generic exceptions still apply (uBO semantics).
-//! - The `elemhide` page flag is honored by the cosmetic layer
-//!   (it was parsed, counted, and then ignored).
-//! - A global (unscoped) `$generichide` now actually suppresses
-//!   generic cosmetics everywhere (it never reached the host
-//!   list the runtime consults).
-//!
-//! v23 adds the third layer the v22 audit named as the gap:
-//! SCRIPTLETS. YouTube in-stream ads are not network resources —
-//! they are `adPlacements` inside the player's own innertube
-//! JSON, streamed from the same googlevideo hosts as content —
-//! so uBlock Origin kills them with `##+js(...)` rules
-//! (json-prune, trusted-replace-*, `set` traps on
-//! `ytInitialPlayerResponse`, no-fetch-if / no-xhr-if), exactly
-//! the family v21/v22 counted as skipped-unsupported. The
-//! compiler now compiles the scriptlet families the shipped
+//! The compiler now compiles the scriptlet families the shipped
 //! lists actually use into a per-host payload; the payload is
 //! DATA (name + raw argument tokens, JSON-encoded) interpreted
 //! by ONE hand-written, audited JS runtime (`SCRIPTLET_RUNTIME`)
 //! through a fixed dispatch table — list content never becomes
-//! code. The same rewrite fixes three v22 defects the
-//! line-by-line audit found: multi-domain cosmetic scopes were
-//! filed under comma-joined pseudo-hosts that can never match
-//! (111 of 938 payload keys were dead), `##^` html filters and
-//! uBO-extended pseudo selectors (`:has-text(...)` and friends)
-//! were shipped as CSS — where one invalid selector silently
-//! kills the host's whole stylesheet under CSS error handling —
-//! and the option parser rejected the `1p`/`3p`/`xhr`/`doc`/
-//! `frame`/`css`/`ghide`/`from=`/`to=`/`method=`/`all`
-//! spellings the real lists use (1,960 rules skipped, among
-//! them YouTube's `*_ad_` media rule). All three Shield layers
-//! — network, cosmetic, scriptlet — share the same laws:
-//! loopback never touched, fail-open everywhere, and OFF is one
-//! atomic flag (`window.__picoShieldOff` in-page).
+//! code. All three Shield layers — network, cosmetic, scriptlet
+//! — share the same laws: loopback never touched, fail-open
+//! everywhere, and OFF is one atomic flag
+//! (`window.__picoShieldOff` in-page).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -87,25 +51,11 @@ use std::sync::{Mutex, RwLock};
 /// The 1×1 transparent GIF89a served in place of blocked images:
 /// the standard neutered body (a real image, so pages lay out as
 /// if the ad had been an empty pixel instead of erroring).
-/// Document-script payload budgets (bytes), shared by the app,
-/// the page-dump example and the tests so the three can never
-/// drift apart again (v25 kept a copy in each).
 ///
-/// measured on the canonical lists: the full
-/// host-specific cosmetic set is 1,152 hosts / 2,128 rules and
-/// serializes to 326,923 bytes of script — the v25 budget of
-/// 300,000 silently cut the long tail (578 hosts shipped;
-/// soft98.ir-class sites got generic cosmetics only). 340,000
-/// covers every host in the lists with ~13 KB of headroom for
-/// the budget accounting's approximation drift (V26-S3); the
-/// coverage test in tests/shield_tests.rs pins hosts-shipped ==
-/// hosts-compiled, so a future list refresh that outgrows the
-/// budget fails loudly instead of silently dropping sites.
-///
-/// raised to 344,000. The v28 payload carries the
+/// Raised to 344,000. The payload carries the
 /// new generic-exception channel and a larger runtime, and the
 /// accounting now counts the real runtime length; full
-/// coverage of the v28 lists measures 341,567 bytes, so the
+/// coverage of the lists measures 341,567 bytes, so the
 /// old ceiling cut the last 10 hosts. 344,000 restores the
 /// every-host guarantee with ~2.4 KB of headroom.
 /// The most of a request URL the generic (AC needle)
@@ -113,12 +63,6 @@ use std::sync::{Mutex, RwLock};
 /// Host-anchored matching is unaffected.
 pub const GENERIC_SCAN_CAP: usize = 16 * 1024;
 pub const COSMETIC_SCRIPT_BUDGET: usize = 344_000;
-/// Scriptlets already ship every host (2,197) at 186,717 bytes
-/// under this budget on the canonical lists (measured);
-/// unchanged in v26. Revamp 05: this constant is now the FLOOR —
-/// the app ships `derived_scriptlet_budget()` (measured payload
-/// + headroom), because the G5 second-wave families roughly
-///   doubled the compiled entry count past what 220,000 holds.
 pub const SCRIPTLET_SCRIPT_BUDGET: usize = 220_000;
 
 pub const TRANSPARENT_GIF: &[u8] = &[
@@ -156,17 +100,17 @@ impl ResourceType {
     /// Short label for log lines (`shield block: … type=script`).
     pub fn label(self) -> &'static str {
         match self {
-            ResourceType::Document => "document",
-            ResourceType::Subdocument => "subdocument",
-            ResourceType::Script => "script",
-            ResourceType::Image => "image",
-            ResourceType::Stylesheet => "stylesheet",
-            ResourceType::Xhr => "xmlhttprequest",
-            ResourceType::Media => "media",
-            ResourceType::Font => "font",
-            ResourceType::WebSocket => "websocket",
-            ResourceType::Ping => "ping",
-            ResourceType::Other => "other",
+            Self::Document => "document",
+            Self::Subdocument => "subdocument",
+            Self::Script => "script",
+            Self::Image => "image",
+            Self::Stylesheet => "stylesheet",
+            Self::Xhr => "xmlhttprequest",
+            Self::Media => "media",
+            Self::Font => "font",
+            Self::WebSocket => "websocket",
+            Self::Ping => "ping",
+            Self::Other => "other",
         }
     }
 }
@@ -210,7 +154,7 @@ pub fn effective_rtype(context_code: i32, main_frame: bool) -> ResourceType {
 
 fn type_bit_for_name(name: &str) -> Option<u32> {
     let t = match name {
-        // v23: the uBO/ABP alias spellings the real lists use
+        // The uBO/ABP alias spellings the real lists use
         // (`doc`, `frame`, `css`, `xhr`) map to the same bits.
         "document" | "doc" => ResourceType::Document,
         "subdocument" | "frame" => ResourceType::Subdocument,
@@ -249,7 +193,7 @@ pub fn host_of(url: &str) -> Option<String> {
     if host.is_empty() {
         return None;
     }
-    // a trailing-dot FQDN (`ads.example.com.`)
+    // A trailing-dot FQDN (`ads.example.com.`)
     // is the same host; without the trim, every suffix walk
     // misses its anchored rules. All host consumers share this
     // one extraction, so the trim lives here.
@@ -274,7 +218,7 @@ pub fn host_span(url: &str, host: &str) -> Option<(usize, usize)> {
         .find(|c| ['/', '?', '#'].contains(&c))
         .unwrap_or(rest.len());
     let authority = &rest[..auth_len];
-    let userinfo_len = authority.rfind('@').map(|i| i + 1).unwrap_or(0);
+    let userinfo_len = authority.rfind('@').map_or(0, |i| i + 1);
     let host_start = auth_start + userinfo_len;
     let host_field = &authority[userinfo_len..];
     let host_len = if host_field.starts_with('[') {
@@ -286,32 +230,27 @@ pub fn host_span(url: &str, host: &str) -> Option<(usize, usize)> {
     if host_start + host_len > url.len() {
         return None;
     }
-    // the length guard above
-    // is not enough — `host` is supplied independently
-    // of `url`, so `host_start + host_len` can land
-    // INSIDE a multi-byte character of the URL (a short
-    // host measured against a non-ASCII authority), and
-    // slicing there panics. `.get(..)` returns None on a
-    // non-boundary instead: no span, no panic.
+    // The length guard above is not enough — `host` is
+    // supplied independently of `url`, so `host_start +
+    // host_len` can land INSIDE a multi-byte character
+    // of the URL (a short host measured against a
+    // non-ASCII authority), and slicing there panics.
+    // `.get(..)` returns None on a non-boundary instead:
+    // no span, no panic.
     let after_host = url.get(host_start + host_len..)?;
     let after = after_host
         .find(|c| ['/', '?', '#', ':'].contains(&c))
-        .map(|i| host_start + host_len + i)
-        .unwrap_or(url.len());
+        .map_or(url.len(), |i| host_start + host_len + i);
     Some((host_start, after))
 }
 
 /// Loopback / this-machine hosts: the Shield's second safety law.
 ///
-/// through v25 this named only 127.0.0.1,
-/// while Lite's classifier (and Teleport's) treated the whole
-/// 127.0.0.0/8 block as loopback — the two layers disagreed
-/// about pages on 127.0.0.2 and friends. RFC 1122 reserves all
-/// of 127/8 as loopback, so the widest correct definition wins
-/// and is now the ONLY one: `filterpipe::classify_origin` reads
-/// this function, Lite delegates to it, and the document
-/// runtimes spell the same rule for JS.
-/// Teleport delegates as well since 0.31.1.
+/// RFC 1122 reserves all of 127/8 as loopback, so the widest
+/// correct definition wins and is now the ONLY one:
+/// `filterpipe::classify_origin` reads this function, Lite
+/// delegates to it, and the document runtimes spell the same
+/// rule for JS. Teleport delegates as well.
 pub fn is_local_host(host: &str) -> bool {
     // 0.0.0.0 is this machine too (dev servers
     // print it as a URL host; Teleport already treated it as
@@ -320,19 +259,10 @@ pub fn is_local_host(host: &str) -> bool {
     if host == "localhost" || host == "::1" || host == "0.0.0.0" || host.ends_with(".localhost") {
         return true;
     }
-    // IPv6 literals arrive bracket-free (host_of strips
-    // them): ::1 in any spelling is loopback, and an
-    // IPv4-mapped address inherits its embedded v4 verdict
-    // (0.31.1 — the rule Teleport's private copy always had
-    // and this definition lacked).
     if host.contains(':') {
         return match host.parse::<std::net::Ipv6Addr>() {
             Ok(v6) => {
-                v6.is_loopback()
-                    || v6
-                        .to_ipv4_mapped()
-                        .map(|v4| v4.octets()[0] == 127)
-                        .unwrap_or(false)
+                v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.octets()[0] == 127)
             }
             Err(_) => false,
         };
@@ -380,7 +310,7 @@ fn parse_whatwg_ipv4(host: &str) -> Option<u32> {
             } else {
                 (*part, 10)
             };
-        // u64::from_str_radix rejects empty strings, digits
+        // U64::from_str_radix rejects empty strings, digits
         // outside the radix (an octal part carrying 8/9 is not
         // an address part), signs and overflow.
         nums.push(u64::from_str_radix(digits, radix).ok()?);
@@ -490,13 +420,10 @@ const TWO_LEVEL_SUFFIXES: &[&str] = &[
     // every *.github.io site is a different party.
     "co.nz",
     "github.io",
-    // Revamp 05 (G9, partial): two more private suffixes of the
-    // github.io class named in the area-05 research — every
-    // *.blogspot.com blog and every *.azurewebsites.net app is
-    // a different party. The full PSL is NOT vendored: the
-    // reference route (the `addr` crate) is a new dependency,
-    // and vendoring the raw PSL text is a data/licensing
-    // decision still owed (PSL is MPL-2.0/CC0 upstream).
+    // The full PSL is NOT vendored: the reference route (the
+    // `addr` crate) is a new dependency, and vendoring the raw
+    // PSL text is a data/licensing decision still owed (PSL is
+    // MPL-2.0/CC0 upstream).
     "blogspot.com",
     "azurewebsites.net",
 ];
@@ -528,11 +455,6 @@ pub fn registrable_domain(host: &str) -> String {
 pub fn urls_equivalent(a: &str, b: &str) -> bool {
     fn norm(u: &str) -> String {
         let s = u.trim().to_ascii_lowercase();
-        // fragments never distinguish a
-        // document, and a spelled-out default port is the same
-        // origin — both previously defeated the main-frame
-        // equivalence and demoted the document to Subdocument,
-        // outside law 1's protection.
         let s = s.split('#').next().unwrap_or("").to_string();
         match s.find("://") {
             Some(i) => {
@@ -651,7 +573,7 @@ fn segment_find(pieces: &[Piece], url: &[u8], from: usize) -> Option<(usize, usi
 }
 
 impl Pattern {
-    fn compile(body: &str) -> Pattern {
+    fn compile(body: &str) -> Self {
         let mut b = body;
         let mut anchor_start = false;
         let mut anchor_end = false;
@@ -682,7 +604,7 @@ impl Pattern {
             }
             segments.push(pieces);
         }
-        Pattern {
+        Self {
             anchor_start,
             anchor_end,
             segments,
@@ -766,13 +688,13 @@ impl Pattern {
         for seg in &self.segments {
             for piece in seg {
                 if let Piece::Lit(lit) = piece {
-                    if best.map(|b| lit.len() > b.len()).unwrap_or(true) {
+                    if best.is_none_or(|b| lit.len() > b.len()) {
                         best = Some(lit.as_str());
                     }
                 }
             }
         }
-        best.map(|s| s.to_string())
+        best.map(std::string::ToString::to_string)
     }
 }
 
@@ -792,7 +714,7 @@ struct AhoCorasick {
 }
 
 impl AhoCorasick {
-    fn build(needles: &[String]) -> AhoCorasick {
+    fn build(needles: &[String]) -> Self {
         let mut nodes: Vec<AcNode> = vec![AcNode::default()];
         for (id, needle) in needles.iter().enumerate() {
             let mut state = 0usize;
@@ -846,7 +768,7 @@ impl AhoCorasick {
                 queue.push_back(child);
             }
         }
-        AhoCorasick { nodes }
+        Self { nodes }
     }
 
     /// Invoke `f(needle_id)` for every needle occurrence in
@@ -889,7 +811,7 @@ struct DomainSet {
 }
 
 impl DomainSet {
-    fn parse(value: &str) -> DomainSet {
+    fn parse(value: &str) -> Self {
         let mut include = Vec::new();
         let mut exclude = Vec::new();
         for part in value.split('|') {
@@ -902,7 +824,7 @@ impl DomainSet {
                 include.push(part);
             }
         }
-        DomainSet { include, exclude }
+        Self { include, exclude }
     }
 
     fn matches(&self, page_host: &str) -> bool {
@@ -912,30 +834,16 @@ impl DomainSet {
         self.include.is_empty() || self.include.iter().any(|e| host_matches(page_host, e))
     }
 
-    /// Parse a COSMETIC scope (the part before `##`, `#@#`,
-    /// `##+js`, `#$#`): comma-separated domains, `~` negates.
-    /// v22 bug, fixed in v23: this used [`DomainSet::parse`]
-    /// (pipe-separated, the `domain=` option grammar), so a
-    /// multi-domain line like `a.com,b.com##.ad` was filed under
-    /// ONE pseudo-host `"a.com,b.com"` that no real hostname can
-    /// ever equal — 111 of the 938 "hosts" in the shipped
-    /// payload were dead keys of exactly that shape, and every
-    /// rule on those lines silently applied nowhere.
-    fn parse_cosmetic(scope: &str) -> DomainSet {
+    fn parse_cosmetic(scope: &str) -> Self {
         let mut include = Vec::new();
         let mut exclude = Vec::new();
         for part in scope.split(',') {
             let part = part.trim().to_ascii_lowercase();
-            // Revamp 05 (G1 companion): uBO's `>>` trusted-
-            // source scope marker (`host>>##+js(...)`, carried
-            // by the G1 sublists) is a marker ON the host, not
-            // part of it — filed verbatim it produced a dead
-            // `"host>>"` key no page could ever match. Strip it;
-            // the rule scopes to the host either way in Pico's
-            // data-only scriptlet model.
+            // Strip it; the rule scopes to the host either way
+            // in Pico's data-only scriptlet model.
             let part = part
                 .strip_suffix(">>")
-                .map(|s| s.to_string())
+                .map(std::string::ToString::to_string)
                 .unwrap_or(part);
             if let Some(neg) = part.strip_prefix('~') {
                 if !neg.is_empty() {
@@ -945,7 +853,7 @@ impl DomainSet {
                 include.push(part);
             }
         }
-        DomainSet { include, exclude }
+        Self { include, exclude }
     }
 }
 
@@ -966,14 +874,12 @@ fn host_matches(page_host: &str, entry: &str) -> bool {
         return bare == stem
             || bare
                 .strip_suffix(stem)
-                .map(|pre| pre.ends_with('.'))
-                .unwrap_or(false);
+                .is_some_and(|pre| pre.ends_with('.'));
     }
     page_host == entry
         || page_host
             .strip_suffix(entry)
-            .map(|pre| pre.ends_with('.'))
-            .unwrap_or(false)
+            .is_some_and(|pre| pre.ends_with('.'))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -983,9 +889,8 @@ enum PageFlag {
     Elemhide,
 }
 
-/// Page-flag scopes partitioned by kind (PERF 0.41.2 — see
-/// the `ShieldEngine::page_flags` field note). `push` files
-/// a scope under its kind; `scopes` reads one kind back.
+/// `push` files a scope under its kind; `scopes` reads one kind
+/// back.
 #[derive(Debug, Default)]
 struct PageFlags {
     generichide: Vec<Option<DomainSet>>,
@@ -1030,14 +935,11 @@ struct NetRule {
     types_neg: u32,
     domains: Option<DomainSet>,
     page_flag: Option<PageFlag>,
-    /// `$method=` allow/deny lists (lowercased HTTP methods,
-    /// v23). Empty = any method. Deny wins, as with types.
+    /// Empty = any method. Deny wins, as with types.
     methods_pos: Vec<String>,
     methods_neg: Vec<String>,
-    /// `$to=` scope: matched against the REQUEST host (the
-    /// mirror image of `domain=`, which scopes by page). v23.
     to: Option<DomainSet>,
-    /// `$removeparam` payload (revamp 05, G3): when present the
+    /// `$removeparam` payload: when present the
     /// rule lives in the engine's rewrite table, never in the
     /// block indexes — it strips query parameters instead of
     /// blocking. Always `None` for block/exception rules in the
@@ -1083,12 +985,7 @@ impl NetRule {
     /// The dedupe/badfilter identity: pattern text + the full
     /// option set, minus the `badfilter` flag itself.
     ///
-    /// the exception bit is part of the
-    /// identity. Through v27 it was not — `@@` is stripped
-    /// before `text` is stored, so a block rule and its exact
-    /// exception twin shared an identity: whichever line came
-    /// second was dropped as a "duplicate", and a `$badfilter`
-    /// line neutralised its opposite-kind twin. (Zero shipped
+    /// The exception bit is part of the identity. (Zero shipped
     /// collisions — a refreshed list could have created one.)
     fn identity(&self, options_key: &str) -> String {
         format!(
@@ -1115,8 +1012,8 @@ pub struct CompileReport {
     pub cosmetic_specific_rules: usize,
     pub cosmetic_exceptions: usize,
     pub page_flag_rules: usize,
-    /// `##+js(...)` LINES compiled into the scriptlet payload
-    /// (v23). [`scriptlet_entries`](Self::scriptlet_entries) is
+    /// `##+js(...)` LINES compiled into the scriptlet payload.
+    /// [`scriptlet_entries`](Self::scriptlet_entries) is
     /// the per-host entry count those lines produced.
     pub scriptlet_rules: usize,
     /// Scriptlet payload entries across all hosts (after
@@ -1135,12 +1032,10 @@ pub struct CompileReport {
     pub skipped_procedural: usize,
     pub skipped_scriptlet: usize,
     pub skipped_unsupported_option: usize,
-    /// `$replace=` network rules: counted apart (v23) because
-    /// the reason is structural — WebView2 offers no response-
-    /// body mutation for network requests, and the reference
-    /// filter engine lacks `$replace` for the same reason. YouTube's
-    /// `$replace` player rules are twinned by the
-    /// trusted-replace scriptlets, which v23 DOES implement.
+    /// `$replace=` network rules: counted apart because the reason
+    /// is structural — WebView2 offers no response- body mutation
+    /// for network requests, and the reference filter engine lacks
+    /// `$replace` for the same reason.
     pub skipped_replace: usize,
     pub skipped_other: usize,
     pub skipped_invalid: usize,
@@ -1151,16 +1046,16 @@ pub struct CompileReport {
     pub duplicates_removed: usize,
     pub generic_always_rules: usize,
     /// Plain-name `$removeparam` rules compiled into the
-    /// rewrite table (revamp 05, G3). They are not block rules
+    /// rewrite table. They are not block rules
     /// and never enter `network_rules`; the pipeline consults
     /// them only after a request is otherwise allowed.
     pub removeparam_rules: usize,
     /// Lines inside a `!#if` branch Pico's environment profile
-    /// evaluates to false (revamp 05, G4): not compiled, counted
+    /// evaluates to false: not compiled, counted
     /// here so every line stays accounted for.
     pub skipped_conditional: usize,
-    /// `!#include` lines that reached the compiler unresolved
-    /// (revamp 05, G1): acquisition expands them before compile
+    /// `!#include` lines that reached the compiler unresolved:
+    /// acquisition expands them before compile
     /// in the public edition, so a nonzero count means a stale
     /// cache or the bundled-snapshot edition, whose sublists are
     /// not part of the pinned snapshot.
@@ -1207,29 +1102,16 @@ pub struct ShieldEngine {
     /// candidates. Kept few by construction; counted in the
     /// report.
     always: Vec<u32>,
-    /// Page-level flags with their domain scoping
-    /// (None = everywhere), PARTITIONED by kind (PERF
-    /// 0.41.2): through 0.41.1 one mixed Vec held every
-    /// flag, so `decide`'s per-request `genericblock`
-    /// check scanned all ~405 shipped flags (nearly all
-    /// generichide) on every resource request just to
-    /// compare the kind tag. Each kind now keeps its own
-    /// Vec in compile order; every consumer reads exactly
-    /// the kind it asks about, with identical membership
-    /// and per-kind order, so every verdict is unchanged.
     page_flags: PageFlags,
     generic_cosmetic: Vec<String>,
     specific_cosmetic: HashMap<String, Vec<String>>,
-    /// host/entity -> generic-set selectors a
-    /// scoped `#@#` exception (or an exclude-only `##` rule, via
-    /// its inverted exception) suppresses on that host. Through
-    /// v27 those exceptions were filed and then subtracted only
-    /// from the SPECIFIC map, so an exception against a generic
-    /// selector did nothing — 316 shipped lines.
+    /// Host/entity -> generic-set selectors a scoped `#@#`
+    /// exception (or an exclude-only `##` rule, via its inverted
+    /// exception) suppresses on that host.
     generic_exceptions: HashMap<String, Vec<String>>,
     generic_scriptlets: Vec<ScriptletEntry>,
     specific_scriptlets: HashMap<String, Vec<ScriptletEntry>>,
-    /// `$removeparam` rules (revamp 05, G3), kept out of the
+    /// `$removeparam` rules, kept out of the
     /// block indexes: the corpus carries ~220, so the rewrite
     /// pass scans them linearly with the same option checks the
     /// matcher applies (party, types, method, `domain=`, `to=`,
@@ -1239,10 +1121,7 @@ pub struct ShieldEngine {
     report: CompileReport,
 }
 
-/// Options the parser understands exactly. A rule carrying any
-/// other option is skipped-unsupported rather than misapplied —
-/// with the exception of the modifiers below, which change the
-/// rule's *effect* in ways v21 deliberately does not implement.
+/// Options the parser understands exactly.
 const TYPE_OPTION_NAMES: &[&str] = &[
     "document",
     "doc",
@@ -1291,7 +1170,7 @@ struct ParsedOptions {
     methods_pos: Vec<String>,
     methods_neg: Vec<String>,
     to: Option<DomainSet>,
-    /// `$removeparam` payload (revamp 05, G3).
+    /// `$removeparam` payload.
     remove_param: Option<RemoveParam>,
     /// Canonical option string (badfilter removed) for identity.
     key: String,
@@ -1378,11 +1257,6 @@ fn parse_options(tail: &str) -> OptParse {
                 out.party = Some(!neg);
                 any_known = true;
             }
-            // v23: the short party spellings (and uBO's strict
-            // variants, treated as their plain counterparts —
-            // strict additionally forbids same-registrable-domain
-            // subdomain relations a hostname-only engine cannot
-            // distinguish further; documented in AUDIT).
             "1p" | "strict1p" => {
                 out.party = Some(false);
                 any_known = true;
@@ -1399,8 +1273,8 @@ fn parse_options(tail: &str) -> OptParse {
                 out.important = !neg;
                 any_known = true;
             }
-            // `$removeparam=name` / `$removeparam=~name`
-            // (revamp 05, G3): plain parameter names only. The
+            // `$removeparam=name` / `$removeparam=~name`:
+            // plain parameter names only. The
             // `/regex/` value form is unsupported with the rest
             // of the regex posture, a negated `~removeparam`
             // option is not a uBO form, and a bare `$removeparam`
@@ -1526,11 +1400,11 @@ fn split_options(rule: &str) -> (&str, Option<ParsedOptions>, OptSkip) {
 }
 
 // ---------------------------------------------------------------------------
-// List preprocessing (revamp 05): `!#if` conditionals and
+// List preprocessing: `!#if` conditionals and
 // `!#include` sublists
 // ---------------------------------------------------------------------------
 
-/// Pico's `!#if` environment profile (revamp 05, G4). uBO
+/// Pico's `!#if` environment profile. uBO
 /// evaluates `!#if` conditions against a fixed token table;
 /// Pico's values are knowable constants of the product:
 ///
@@ -1556,14 +1430,14 @@ fn shield_env_token(token: &str) -> bool {
 /// Grammar: `expr := or; or := and ("||" and)*; and := unary
 /// ("&&" unary)*; unary := "!" unary | "(" expr ")" | TOKEN`.
 /// The shipped lists use single (optionally negated) tokens;
-/// the compound forms exist in the sublists G1 now pulls in.
+/// the compound forms exist in the included sublists.
 /// A malformed condition evaluates to false — the branch is
 /// dropped, never misapplied (fail-open: fewer rules, and the
 /// lines are counted in `skipped_conditional`).
 fn eval_if_condition(expr: &str) -> bool {
     fn parse_or(t: &[String], i: &mut usize) -> Option<bool> {
         let mut v = parse_and(t, i)?;
-        while t.get(*i).map(|s| s.as_str()) == Some("||") {
+        while t.get(*i).map(std::string::String::as_str) == Some("||") {
             *i += 1;
             let r = parse_and(t, i)?;
             v = v || r;
@@ -1572,7 +1446,7 @@ fn eval_if_condition(expr: &str) -> bool {
     }
     fn parse_and(t: &[String], i: &mut usize) -> Option<bool> {
         let mut v = parse_unary(t, i)?;
-        while t.get(*i).map(|s| s.as_str()) == Some("&&") {
+        while t.get(*i).map(std::string::String::as_str) == Some("&&") {
             *i += 1;
             let r = parse_unary(t, i)?;
             v = v && r;
@@ -1580,7 +1454,7 @@ fn eval_if_condition(expr: &str) -> bool {
         Some(v)
     }
     fn parse_unary(t: &[String], i: &mut usize) -> Option<bool> {
-        match t.get(*i).map(|s| s.as_str()) {
+        match t.get(*i).map(std::string::String::as_str) {
             Some("!") => {
                 *i += 1;
                 Some(!parse_unary(t, i)?)
@@ -1588,7 +1462,7 @@ fn eval_if_condition(expr: &str) -> bool {
             Some("(") => {
                 *i += 1;
                 let v = parse_or(t, i)?;
-                if t.get(*i).map(|s| s.as_str()) != Some(")") {
+                if t.get(*i).map(std::string::String::as_str) != Some(")") {
                     return None;
                 }
                 *i += 1;
@@ -1651,7 +1525,7 @@ fn eval_if_condition(expr: &str) -> bool {
 }
 
 /// One open `!#if` frame on the compile pass's conditional
-/// stack (revamp 05, G4).
+/// stack.
 struct IfFrame {
     /// Whether the enclosing context is active.
     parent_active: bool,
@@ -1674,7 +1548,7 @@ pub struct IncludeOutcome {
     pub dropped: usize,
 }
 
-/// Maximum `!#include` nesting depth (revamp 05, G1). uBO's
+/// Maximum `!#include` nesting depth. uBO's
 /// shipped sublists nest one level; the cap exists so a cyclic
 /// or pathological list cannot recurse without bound.
 const MAX_INCLUDE_DEPTH: usize = 4;
@@ -1693,8 +1567,8 @@ fn valid_include_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
-/// Expand a list text's `!#include` directives in place
-/// (revamp 05, G1): each directive line is replaced by the
+/// Expand a list text's `!#include` directives in place:
+/// each directive line is replaced by the
 /// resolved sublist's text, recursively. `resolve` maps a
 /// validated bare file name to the sublist's text (the public
 /// edition's acquisition fetches it from the including list's
@@ -1722,7 +1596,7 @@ pub fn expand_includes(
                 .trim()
                 .strip_prefix("!#include")
                 .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
-                .map(|rest| rest.trim());
+                .map(str::trim);
             let Some(name) = name else {
                 out.push_str(line);
                 out.push('\n');
@@ -1763,8 +1637,8 @@ pub fn expand_includes(
     })
 }
 
-/// Apply `$removeparam` specs to a URL's query string
-/// (revamp 05, G3): a normal spec drops parameters whose name
+/// Apply `$removeparam` specs to a URL's query string:
+/// a normal spec drops parameters whose name
 /// matches (case-insensitive, raw — no percent-decoding, the
 /// same surface the lists write against); an inverse spec
 /// drops every parameter whose name does NOT match. The
@@ -1818,29 +1692,29 @@ impl ShieldEngine {
     /// Compile the given list texts into an engine. Every line
     /// is classified and counted in the report; nothing panics
     /// on malformed input (worst case: a line is skipped).
-    pub fn compile(lists: &[&str]) -> ShieldEngine {
+    pub fn compile(lists: &[&str]) -> Self {
         let mut report = CompileReport::default();
         let mut raw_rules: Vec<(NetRule, String, bool)> = Vec::new(); // (rule, identity, is_badfilter)
-                                                                      // `$removeparam` rules (revamp 05, G3): same tuple
+                                                                      // `$removeparam` rules: same tuple
                                                                       // shape, neutralized by the same badfilter/dedupe pass,
                                                                       // then filed into the rewrite table instead of the
                                                                       // block indexes.
         let mut remove_raw: Vec<(NetRule, String, bool)> = Vec::new();
         let mut generic_cosmetic: HashSet<String> = HashSet::new();
         let mut cosmetic_exceptions_generic: HashSet<String> = HashSet::new();
-        // host -> selectors; and (domains, selector) exceptions to
+        // Host -> selectors; and (domains, selector) exceptions to
         // subtract after all lists are read.
         let mut specific: HashMap<String, HashSet<String>> = HashMap::new();
         let mut specific_exceptions: Vec<(DomainSet, String)> = Vec::new();
         let mut page_flags = PageFlags::default();
-        // Scriptlets (v23): per-host entries, generic entries,
+        // Scriptlets: per-host entries, generic entries,
         // and exceptions to subtract after all lists are read.
         let mut specific_scriptlets: HashMap<String, Vec<ScriptletEntry>> = HashMap::new();
         let mut generic_scriptlets: Vec<ScriptletEntry> = Vec::new();
         let mut scriptlet_exceptions: Vec<(DomainSet, ScriptletEntry)> = Vec::new();
 
         for list in lists {
-            // `!#if` conditional stack (revamp 05, G4): scoped
+            // `!#if` conditional stack: scoped
             // to ONE list — a directive never spans lists, and
             // an unterminated frame dies with its list.
             let mut if_stack: Vec<IfFrame> = Vec::new();
@@ -1850,7 +1724,7 @@ impl ShieldEngine {
                     continue;
                 }
                 report.total_lines += 1;
-                // --- preprocessor directives (revamp 05) ----
+                // --- preprocessor directives ----
                 // Checked before the comment catch-all, and
                 // processed even inside an inactive branch
                 // (nesting must be tracked to find the matching
@@ -1861,7 +1735,7 @@ impl ShieldEngine {
                     .filter(|r| r.is_empty() || r.starts_with(char::is_whitespace))
                 {
                     report.comments += 1;
-                    let parent_active = if_stack.last().map(|f| f.active).unwrap_or(true);
+                    let parent_active = if_stack.last().is_none_or(|f| f.active);
                     let active = parent_active && eval_if_condition(rest.trim());
                     if_stack.push(IfFrame {
                         parent_active,
@@ -1894,15 +1768,11 @@ impl ShieldEngine {
                     .filter(|r| r.is_empty() || r.starts_with(char::is_whitespace))
                     .is_some()
                 {
-                    // Unresolved at compile time (revamp 05,
-                    // G1): acquisition expands these before the
-                    // compiler ever runs; one that still arrives
-                    // here names a sublist this edition does not
-                    // carry. Counted apart, never a comment.
+                    // Counted apart, never a comment.
                     report.includes_dropped += 1;
                     continue;
                 }
-                if if_stack.last().map(|f| !f.active).unwrap_or(false) {
+                if if_stack.last().is_some_and(|f| !f.active) {
                     // Inside a branch the environment profile
                     // turns off: the line is not compiled.
                     report.skipped_conditional += 1;
@@ -1917,7 +1787,7 @@ impl ShieldEngine {
                     report.skipped_procedural += 1;
                     continue;
                 }
-                // --- scriptlets (v23) --------------------------
+                // --- scriptlets --------------------------
                 // `host##+js(name, args...)` compiles into the
                 // per-host payload when the name is in the
                 // supported dispatch set; `#@#+js` lines are
@@ -1956,7 +1826,7 @@ impl ShieldEngine {
                                 if !domains.exclude.is_empty() {
                                     scriptlet_exceptions.push((
                                         DomainSet {
-                                            include: domains.exclude.clone(),
+                                            include: domains.exclude,
                                             exclude: Vec::new(),
                                         },
                                         entry,
@@ -2020,19 +1890,12 @@ impl ShieldEngine {
                         report.skipped_invalid += 1;
                         continue;
                     }
-                    // v23: uBO ships PROCEDURAL filters under
-                    // `##` too — `##^script:has-text(...)` html
-                    // filters and selectors built on extended
+                    // UBO ships PROCEDURAL filters under `##` too
+                    // — `##^script:has-text(...)` html filters
+                    // and selectors built on extended
                     // pseudo-classes (`:has-text`, `:upward`, …).
-                    // They are not CSS: shipped in the stylesheet
-                    // they are invalid selectors, and CSS drops
-                    // the ENTIRE comma-joined rule on the first
-                    // invalid selector — so in v21/v22 one such
-                    // selector silently disabled every cosmetic
-                    // on its host (159 shipped specific selectors
-                    // were of this shape). They are classified
-                    // procedural and skipped, like their `#?#`
-                    // spellings.
+                    // They are classified procedural and skipped,
+                    // like their `#?#` spellings.
                     if is_procedural_selector(sel) {
                         report.skipped_procedural += 1;
                         continue;
@@ -2040,19 +1903,16 @@ impl ShieldEngine {
                     report.cosmetic_lines += 1;
                     let domains = DomainSet::parse_cosmetic(lhs);
                     if domains.include.is_empty() {
-                        // Generic. exclusions
-                        // used to be dropped here (the selector
-                        // then hid on the very hosts it was meant
-                        // to spare — 2 shipped lines). They are now
-                        // recorded as inverted exceptions, exactly
-                        // like the include+exclude case below, and
-                        // reach the page through the generic-
-                        // exception channel (A2-M4).
+                        // They are now recorded as inverted
+                        // exceptions, exactly like the
+                        // include+exclude case below, and reach the
+                        // page through the generic- exception
+                        // channel.
                         generic_cosmetic.insert(sel.to_string());
                         if !domains.exclude.is_empty() {
                             specific_exceptions.push((
                                 DomainSet {
-                                    include: domains.exclude.clone(),
+                                    include: domains.exclude,
                                     exclude: Vec::new(),
                                 },
                                 sel.to_string(),
@@ -2070,7 +1930,7 @@ impl ShieldEngine {
                         if !domains.exclude.is_empty() {
                             specific_exceptions.push((
                                 DomainSet {
-                                    include: domains.exclude.clone(),
+                                    include: domains.exclude,
                                     exclude: Vec::new(),
                                 },
                                 sel.to_string(),
@@ -2132,18 +1992,14 @@ impl ShieldEngine {
                 } else {
                     (None, body.as_str())
                 };
-                // remember whether that anchor
-                // is a PLAIN host. A host cut short by `*`
-                // (||torlock.*/…, ||geo*targetly…), ending in `.`
-                // or `-` (||adservice.google.^), or carrying a
-                // port produced a by_host key no real host suffix
-                // can ever equal — ~194 shipped lines were filed,
+                // Remember whether that anchor is a PLAIN host. A
+                // host cut short by `*` (||torlock.*/…,
+                // ||geo*targetly…), ending in `.` or `-`
+                // (||adservice.google.^), or carrying a port
+                // produced a by_host key no real host suffix can
+                // ever equal — ~194 shipped lines were filed,
                 // counted, and permanently dead, including @@
-                // exceptions. Non-flag rules with such anchors are
-                // downgraded to generic patterns below (after the
-                // flag branch): a flag's SCOPE keeps the raw
-                // anchor, because a scoped-dead flag is safe
-                // while a global one is the V23-3 failure shape.
+                // exceptions.
                 let anchor_plain = match body.strip_prefix("||") {
                     Some(rest) => {
                         let cut = rest
@@ -2159,14 +2015,7 @@ impl ShieldEngine {
                     None => true,
                 };
                 // Page-flag rules ($generichide & friends): the
-                // flag never enters the matcher. Its scope is the
-                // domain= option when present, else the rule's
-                // domain anchor — `@@||tvtoday.de^$ghide` is how
-                // the lists actually spell it (401 of the 405
-                // shipped flag lines). v21–v22 ignored the anchor
-                // and filed every such rule as GLOBAL, which (once
-                // V22-7 made global flags reach the runtime)
-                // suppressed generic cosmetics on EVERY site.
+                // flag never enters the matcher.
                 if let Some(flag) = opts.page_flag {
                     let scope = match (&opts.domains, &anchor_host) {
                         (Some(d), _) => Some(d.clone()),
@@ -2180,12 +2029,6 @@ impl ShieldEngine {
                     report.page_flag_rules += 1;
                     continue;
                 }
-                // A2-M5 downgrade (see anchor_plain above): an
-                // implausible anchor becomes a generic pattern
-                // over the text after `||` — the generic matcher
-                // handles `*` and `^`, so ||torlock.*/sww.js
-                // compiles to segments "torlock." + "/sww.js"
-                // instead of a by_host entry that never fires.
                 // One spelling needs care: a trailing "^" right
                 // after a "." (||adservice.google.^ — a host-
                 // PREFIX rule) would demand a separator byte
@@ -2225,7 +2068,7 @@ impl ShieldEngine {
                     remove_param: opts.remove_param.clone(),
                 };
                 let identity = rule.identity(&opts.key);
-                // `$removeparam` rules (revamp 05, G3) are
+                // `$removeparam` rules are
                 // filed apart: they rewrite instead of blocking,
                 // so they must never enter the block indexes.
                 if opts.remove_param.is_some() {
@@ -2266,8 +2109,8 @@ impl ShieldEngine {
             rules.push(rule);
         }
 
-        // The same neutralization for the rewrite table
-        // (revamp 05, G3): a `$badfilter` removeparam line
+        // The same neutralization for the rewrite table:
+        // a `$badfilter` removeparam line
         // disables its twin, duplicates collapse, and the
         // survivors are counted as removeparam rules — never
         // as network rules.
@@ -2320,14 +2163,14 @@ impl ShieldEngine {
                 (host, v)
             })
             .collect();
-        // the generic-exception
-        // channel. A scoped exception whose selector lives in the
-        // GENERIC set cannot subtract from the specific map (the
-        // selector isn't there); it is recorded per host instead
-        // and the cosmetic runtime suppresses those selectors
-        // from the combined list on matching pages. Scopes with
-        // their own exclusions stay specific-only (documented
-        // approximation — the runtime walk has no DomainSet).
+        // The generic-exception channel. A scoped exception whose
+        // selector lives in the GENERIC set cannot subtract from
+        // the specific map (the selector isn't there); it is
+        // recorded per host instead and the cosmetic runtime
+        // suppresses those selectors from the combined list on
+        // matching pages. Scopes with their own exclusions stay
+        // specific-only (documented approximation — the runtime
+        // walk has no DomainSet).
         let generic_exceptions: HashMap<String, Vec<String>> = {
             let mut map: HashMap<String, HashSet<String>> = HashMap::new();
             for (domains, sel) in &specific_exceptions {
@@ -2348,9 +2191,9 @@ impl ShieldEngine {
         };
         report.cosmetic_generic = generic_cosmetic.len();
         report.cosmetic_specific_hosts = specific_cosmetic.len();
-        report.cosmetic_specific_rules = specific_cosmetic.values().map(|v| v.len()).sum();
+        report.cosmetic_specific_rules = specific_cosmetic.values().map(std::vec::Vec::len).sum();
 
-        // Scriptlet exceptions subtract (v23): an exception
+        // Scriptlet exceptions subtract: an exception
         // removes entries with the same canonical name and the
         // same normalized argument vector on every host its
         // scope matches; an exception with NO arguments removes
@@ -2394,8 +2237,11 @@ impl ShieldEngine {
         }
         report.scriptlet_generic = generic_scriptlets.len();
         report.scriptlet_hosts = specific_scriptlets.len();
-        report.scriptlet_entries =
-            specific_scriptlets.values().map(|v| v.len()).sum::<usize>() + generic_scriptlets.len();
+        report.scriptlet_entries = specific_scriptlets
+            .values()
+            .map(std::vec::Vec::len)
+            .sum::<usize>()
+            + generic_scriptlets.len();
 
         // Index network rules.
         let mut by_host: HashMap<String, Vec<u32>> = HashMap::new();
@@ -2409,7 +2255,7 @@ impl ShieldEngine {
                 Some(host) => by_host.entry(host.clone()).or_default().push(i),
                 None => {
                     if rule.page_flag.is_some()
-                        && rule.pattern.segments.iter().all(|s| s.is_empty())
+                        && rule.pattern.segments.iter().all(std::vec::Vec::is_empty)
                     {
                         continue; // patternless flag rule: no network effect
                     }
@@ -2435,7 +2281,7 @@ impl ShieldEngine {
         let mut generic_cosmetic_vec: Vec<String> = generic_cosmetic.into_iter().collect();
         generic_cosmetic_vec.sort();
 
-        ShieldEngine {
+        Self {
             rules,
             by_host,
             ac,
@@ -2457,14 +2303,10 @@ impl ShieldEngine {
     }
 
     fn page_flag_active(&self, flag: PageFlag, page_host: &str) -> bool {
-        // PERF 0.41.2: only this kind's scopes are scanned
-        // (the flags are partitioned at compile — see
-        // `PageFlags`); the per-scope verdict is the old
-        // expression verbatim.
         self.page_flags
             .scopes(flag)
             .iter()
-            .any(|scope| scope.as_ref().map(|s| s.matches(page_host)).unwrap_or(true))
+            .any(|scope| scope.as_ref().is_none_or(|s| s.matches(page_host)))
     }
 
     /// Decide one request. Pure, total, panic-free; every doubt
@@ -2474,7 +2316,7 @@ impl ShieldEngine {
     }
 
     /// [`decide`](Self::decide) with the request's HTTP method,
-    /// for `$method=` rules (v23). `None` = method unknown:
+    /// for `$method=` rules. `None` = method unknown:
     /// method-scoped rules then do not apply (fail-open).
     pub fn decide_with_method(
         &self,
@@ -2497,12 +2339,8 @@ impl ShieldEngine {
         if is_local_host(&page_host) {
             return Decision::Allow;
         }
-        // PERF (0.41.2): the lowercase copy is borrowed when
-        // the URL is already lowercase (the common case —
-        // `to_ascii_lowercase` only rewrites ASCII A–Z, so
-        // "no ASCII uppercase byte" means the copy would be
-        // byte-identical). The string every step below reads
-        // is the same either way.
+        // The string every step below reads is the same either
+        // way.
         let lowered;
         let url_lower: &str = if url.bytes().any(|b| b.is_ascii_uppercase()) {
             lowered = url.to_ascii_lowercase();
@@ -2518,11 +2356,6 @@ impl ShieldEngine {
         let mut any_important_block = false;
         let mut any_important_exception = false;
 
-        // Returns true when the verdict is FINAL (revamp 05,
-        // G10): under the aligned resolution below, an
-        // important BLOCK beats every exception, so once one
-        // lands no later candidate can change the outcome and
-        // the caller stops scanning.
         let mut consider = |rule: &NetRule, url: &str, start: usize, exact: bool| -> bool {
             if rule.page_flag.is_some() {
                 return false;
@@ -2557,7 +2390,7 @@ impl ShieldEngine {
                     return false;
                 }
             }
-            // `$to=` scopes by the REQUEST host (v23).
+            // `$to=` scopes by the REQUEST host.
             if let Some(to) = &rule.to {
                 if !to.matches(&req_host) {
                     return false;
@@ -2582,33 +2415,25 @@ impl ShieldEngine {
         // string over the whole URL can land inside userinfo or
         // the path when those contain the same text, and for an
         // IPv6 literal the first ':' sits inside the brackets.
-        let after_host = host_span(url_lower, &req_host)
-            .map(|(_, after)| after)
-            .unwrap_or(url_lower.len());
-        // PERF (0.41.2): the suffix walk yields &str slices
-        // of the host instead of allocating one String per
-        // label (the old `host_suffix_walk`): the sequence
-        // of suffixes — full host, then each parent — is
-        // identical, and `by_host` lookups take the slice
-        // directly.
+        let after_host =
+            host_span(url_lower, &req_host).map_or(url_lower.len(), |(_, after)| after);
         let mut suffix = req_host.as_str();
         let mut stop = false;
         loop {
             if let Some(idxs) = self.by_host.get(suffix) {
                 for &idx in idxs {
                     let rule = &self.rules[idx as usize];
-                    // an anchored pattern
-                    // body that begins with '/' describes the
-                    // PATH — but with an explicit port the
-                    // remainder after the host begins with ':',
-                    // so the slash form could never match a
-                    // ported URL (`||ads.example.com/banner.js`
-                    // vs `https://ads.example.com:8443/banner.js`).
+                    // An anchored pattern body that begins with '/'
+                    // describes the PATH — but with an explicit
+                    // port the remainder after the host begins with
+                    // ':', so the slash form could never match a
+                    // ported URL (`||ads.example.com/banner.js` vs
+                    // `https://ads.example.com:8443/banner.js`).
                     // Skip the `:port` segment (through the next
                     // '/') before matching those rules only;
                     // `||host^` and friends keep matching at
-                    // `after_host`, where ':' is the separator
-                    // they expect.
+                    // `after_host`, where ':' is the separator they
+                    // expect.
                     let mut start = after_host;
                     if rule.pattern.begins_with_slash() && url_lower[start..].starts_with(':') {
                         start = match url_lower[start..].find('/') {
@@ -2631,21 +2456,16 @@ impl ShieldEngine {
             }
         }
 
-        // Generic candidates via the AC needle index.
-        // the scan reads at
-        // most GENERIC_SCAN_CAP bytes of the URL. decide()
-        // had no length budget at all — its cost is
-        // linear in URL length (~110 ns/byte measured),
-        // so a page minting 100 KB request URLs (long
-        // query strings are page-controlled) taxed every
-        // resource check ~10 ms on the resource path.
-        // Real request URLs are far under the cap; a
-        // generic rule whose needle sits past it in an
-        // absurdly long URL no longer fires — the
-        // documented trade. Host-anchored rules above
-        // still see the full URL, and a candidate the
-        // scan DOES surface is still pattern-matched
-        // against the full URL below.
+        // Generic candidates via the AC needle index. the scan
+        // reads at most GENERIC_SCAN_CAP bytes of the URL.
+        // decide() had no length budget at all — its cost is
+        // linear in URL length (~110 ns/byte measured), so a
+        // page minting 100 KB request URLs (long query strings
+        // are page-controlled) taxed every resource check ~10
+        // ms on the resource path. Host-anchored rules above
+        // still see the full URL, and a candidate the scan
+        // DOES surface is still pattern-matched against the
+        // full URL below.
         if !stop {
             let scan_end = url_lower.floor_char_boundary(GENERIC_SCAN_CAP);
             let mut candidates: Vec<u32> = Vec::new();
@@ -2665,16 +2485,6 @@ impl ShieldEngine {
             }
         }
 
-        // Resolution (revamp 05, G7 — aligned to the reference
-        // semantics): an `$important` block ignores ALL
-        // exception filters, important ones included (uBO wiki
-        // §important; adblock-rust never consults exceptions
-        // after an important match). Through 0.41.x an
-        // `@@…$important` exception cancelled an important
-        // block (the A2-L14 pin) — zero shipped-list impact
-        // (the corpus carries no `@@…$important` lines against
-        // 163 important blocks), but the divergence is now
-        // closed and re-pinned by tests.
         if any_important_block {
             return Decision::Block;
         }
@@ -2687,7 +2497,7 @@ impl ShieldEngine {
         Decision::Allow
     }
 
-    /// The `$removeparam` pass (revamp 05, G3): if any compiled
+    /// The `$removeparam` pass: if any compiled
     /// removeparam rule applies to this request, return the URL
     /// with the named query parameters stripped; otherwise
     /// `None`. Pure and fail-open like [`decide`](Self::decide):
@@ -2723,9 +2533,8 @@ impl ShieldEngine {
             url
         };
         let third_party = registrable_domain(&req_host) != registrable_domain(&page_host);
-        let after_host = host_span(url_lower, &req_host)
-            .map(|(_, after)| after)
-            .unwrap_or(url_lower.len());
+        let after_host =
+            host_span(url_lower, &req_host).map_or(url_lower.len(), |(_, after)| after);
         let mut specs: Vec<&RemoveParam> = Vec::new();
         let mut cancelled: Vec<&RemoveParam> = Vec::new();
         for rule in &self.remove_rules {
@@ -2755,8 +2564,7 @@ impl ShieldEngine {
                     if req_host != *anchor
                         && !req_host
                             .strip_suffix(anchor.as_str())
-                            .map(|pre| pre.ends_with('.'))
-                            .unwrap_or(false)
+                            .is_some_and(|pre| pre.ends_with('.'))
                     {
                         false
                     } else {
@@ -2790,8 +2598,8 @@ impl ShieldEngine {
 
     // -- cosmetic layer ------------------------------------------------------
 
-    /// The cosmetic byte budget this engine actually needs
-    /// (revamp 05, G12): the measured full payload (every
+    /// The cosmetic byte budget this engine actually needs:
+    /// the measured full payload (every
     /// compiled specific host, built once with an unbounded
     /// budget) plus 10% headroom and a fixed 1 KiB, floored at
     /// the shipped constant. The constant alone was a cliff —
@@ -2807,7 +2615,7 @@ impl ShieldEngine {
         (full + full / 10 + 1024).max(COSMETIC_SCRIPT_BUDGET)
     }
 
-    /// The scriptlet counterpart (revamp 05, G5 fallout): the
+    /// The scriptlet counterpart: the
     /// second-wave scriptlet families roughly doubled the
     /// compiled entry count, and the fixed budget became the
     /// same cliff the cosmetic budget was — hosts past it lost
@@ -2836,22 +2644,10 @@ impl ShieldEngine {
     /// (safety law 2, cosmetic half) and cannot throw into the
     /// page.
     pub fn build_cosmetic_script(&self, byte_budget: usize) -> (String, usize, usize) {
-        // Page-flag cosmetics data: generichide
-        // domains (generic set suppressed there), elemhide
-        // domains (ALL cosmetics suppressed there), and the two
-        // global forms (scope None = everywhere). v21 collected
-        // only scoped generichide hosts: elemhide was parsed but
-        // never honored, and a global generichide reached no
-        // list at all.
         let mut gh_hosts: Vec<String> = Vec::new();
         let mut gh_all = false;
         let mut eh_hosts: Vec<String> = Vec::new();
         let mut eh_all = false;
-        // PERF 0.41.2: the flags are partitioned by kind;
-        // generichide scopes feed `gh_*`, elemhide scopes
-        // feed `eh_*`, genericblock never reaches the
-        // cosmetic payload — exactly the old mixed-Vec
-        // walk, per kind, in the same per-kind order.
         for (scopes, hosts, all) in [
             (
                 self.page_flags.scopes(PageFlag::Generichide),
@@ -2876,36 +2672,18 @@ impl ShieldEngine {
             }
         }
         // Generic selectors are the core value and always ship in
-        // full. Host-specific sets join in rule-volume order until
-        // the byte budget is spent (the script's payload ceiling
-        // is a hard number, measured in BUILD_NOTES).
+        // full.
         let generic_json =
             serde_json::to_string(&self.generic_cosmetic).unwrap_or_else(|_| "[]".to_string());
         let mut ordered: Vec<(&String, &Vec<String>)> = self.specific_cosmetic.iter().collect();
         ordered.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then(a.0.cmp(b.0)));
         let mut map = serde_json::Map::new();
         let mut count = 0usize;
-        // v23: the flag-host JSON (generichide/elemhide lists)
-        // is counted too — v22's allowance ignored it, so the
-        // shipped script drifted ~8 KB over the nominal budget
-        // once the anchor-scoped flags (V23-3) were carried.
-        // the accounting now starts from the REAL
-        // runtime length. Through v27 a flat 512-byte allowance
-        // stood in for it, so the "budget" never quite meant
-        // script bytes; the runtime grew (entity walk, the ge
-        // suppression block) and the fiction started cutting
-        // real hosts while the script still fit.
         let mut len = COSMETIC_RUNTIME.len()
             + generic_json.len()
-            + serde_json::to_string(&gh_hosts)
-                .map(|s| s.len())
-                .unwrap_or(0)
-            + serde_json::to_string(&eh_hosts)
-                .map(|s| s.len())
-                .unwrap_or(0)
-            + serde_json::to_string(&self.generic_exceptions)
-                .map(|s| s.len())
-                .unwrap_or(0)
+            + serde_json::to_string(&gh_hosts).map_or(0, |s| s.len())
+            + serde_json::to_string(&eh_hosts).map_or(0, |s| s.len())
+            + serde_json::to_string(&self.generic_exceptions).map_or(0, |s| s.len())
             + 256; // JSON braces/keys overhead allowance
         for (host, sels) in ordered {
             let approx = host.len() + sels.iter().map(|s| s.len() + 3).sum::<usize>() + 8;
@@ -2927,15 +2705,14 @@ impl ShieldEngine {
             .unwrap_or_else(|_| "{}".to_string());
         let gh_json = serde_json::to_string(&gh_hosts).unwrap_or_else(|_| "[]".to_string());
         let eh_json = serde_json::to_string(&eh_hosts).unwrap_or_else(|_| "[]".to_string());
-        // the generic-exception channel ships
+        // The generic-exception channel ships
         // in full (it is small: exceptions against the generic
         // set, keyed by host/entity) and counts toward the same
         // budget accounting.
         let ge_json =
             serde_json::to_string(&self.generic_exceptions).unwrap_or_else(|_| "{}".to_string());
         let data = format!(
-            "{{\"g\":{},\"s\":{},\"ge\":{},\"gh\":{},\"ghAll\":{},\"eh\":{},\"ehAll\":{}}}",
-            generic_json, specific_json, ge_json, gh_json, gh_all, eh_json, eh_all
+            "{{\"g\":{generic_json},\"s\":{specific_json},\"ge\":{ge_json},\"gh\":{gh_json},\"ghAll\":{gh_all},\"eh\":{eh_json},\"ehAll\":{eh_all}}}"
         );
         let data = data.replace("</", "<\\/");
         let script = COSMETIC_RUNTIME.replace("__PICO_SHIELD_DATA__", &data);
@@ -2968,7 +2745,7 @@ const EXTENDED_PSEUDOS: &[&str] = &[
     ":watch-attr(",
     ":min-text-length(",
     ":has-display",
-    // the v23 denylist was incomplete —
+    // The denylist was incomplete —
     // these uBO actions shipped as plain CSS selectors, and
     // because the cosmetic runtime concatenates a host's
     // selectors into ONE rule, one invalid selector killed the
@@ -2993,7 +2770,7 @@ fn is_procedural_selector(sel: &str) -> bool {
 /// not per-element JS — so late-inserted nodes are covered by
 /// the CSS engine itself; no MutationObserver needed.
 ///
-/// the runtime normalizes its hostname
+/// The runtime normalizes its hostname
 /// ONCE at acquisition — `.replace(/\.+$/, "")` strips
 /// trailing dots like the Rust layer's `host_of` — so a
 /// trailing-dot FQDN (www.youtube.com.) hits its host-specific
@@ -3007,10 +2784,6 @@ const COSMETIC_RUNTIME: &str = r#"(function () {
     window.__picoShieldCosmetic = 1;
     if (location.protocol !== "http:" && location.protocol !== "https:") return;
     var host = (location.hostname || "").toLowerCase().replace(/\.+$/, "");
-    // AUDIT V28 (A2-L2): the JS spelling of the loopback law now
-    // matches the Rust one exactly — 127.0.0.0/8 as a numeric
-    // IPv4 literal. The old prefix test also exempted public
-    // names like 127.example.com, which Rust treats as public.
     if (!host || host === "localhost" || host === "localhost." || host === "::1" || host === "0.0.0.0" || host.endsWith(".localhost") || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)) return;
     var D = __PICO_SHIELD_DATA__;
     function walk(obj, h) {
@@ -3022,11 +2795,6 @@ const COSMETIC_RUNTIME: &str = r#"(function () {
         cur = cur.slice(i + 1);
       }
     }
-    // AUDIT V28 (A2-M3): entity scopes (example.*) compiled into
-    // the payload but the walk never synthesised the key, so
-    // they could never match. The entity of a host is its
-    // registrable domain + ".*", with the two-level-suffix
-    // adjustment the scriptlet runtime also uses (A2-L12).
     function entityKey(h) {
       var labels = h.split(".");
       if (labels.length < 2) return null;
@@ -3035,8 +2803,6 @@ const COSMETIC_RUNTIME: &str = r#"(function () {
           /^(co|com|org|net|ac|gov|edu|or|ne)$/.test(labels[labels.length - 2])) take = 2;
       return labels[labels.length - 1 - take] + ".*";
     }
-    // elemhide (AUDIT V22-6): no cosmetics at all on flagged
-    // pages — global, or this host (or a parent of it).
     if (D.ehAll) return;
     for (var k2 = 0; k2 < D.eh.length; k2++) {
       var e2 = D.eh[k2];
@@ -3053,10 +2819,6 @@ const COSMETIC_RUNTIME: &str = r#"(function () {
     if (sp) sels = sels.concat(sp);
     var ek = entityKey(host);
     if (ek && D.s[ek]) sels = sels.concat(D.s[ek]);
-    // AUDIT V28 (A2-M4): suppress generic-set selectors a scoped
-    // exception lifts on this host. Exceptions are collected at
-    // EVERY suffix level plus the entity key — an exception wins
-    // wherever it is scoped.
     if (D.ge) {
       var banned = null;
       var cur = host;
@@ -3089,14 +2851,14 @@ const COSMETIC_RUNTIME: &str = r#"(function () {
 "#;
 
 // ---------------------------------------------------------------------------
-// Scriptlets (v23) — the `##+js(...)` layer
+// Scriptlets — the `##+js(...)` layer
 // ---------------------------------------------------------------------------
 
 /// One compiled scriptlet invocation: a canonical dispatch
 /// name plus its RAW argument tokens (quotes and `/regex/`
 /// literals preserved exactly as written in the list). The
 /// tokens cross into the page as JSON data and are interpreted
-/// by the hand-written [`SCRIPTLET_RUNTIME`]; list content is
+/// by the hand-written `SCRIPTLET_RUNTIME`; list content is
 /// never interpolated into code.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ScriptletEntry {
@@ -3118,7 +2880,6 @@ fn canonical_scriptlet_name(raw: &str) -> String {
         "remove-attr" => "ra".to_string(),
         "trusted-replace-fetch-response" => "trusted-rpfr".to_string(),
         "prevent-xhr" => "no-xhr-if".to_string(),
-        // Revamp 05 (G5): the second-wave families' long forms.
         "cookie-remover" => "remove-cookie".to_string(),
         "no-settimeout-if" => "nostif".to_string(),
         "no-setinterval-if" => "nosiif".to_string(),
@@ -3129,16 +2890,9 @@ fn canonical_scriptlet_name(raw: &str) -> String {
 }
 
 /// The dispatch set the runtime implements — chosen from the
-/// Phase 0 census of the shipped lists (v23): these
-/// names cover every YouTube rule and the highest-value
-/// families overall. Revamp 05 (G5) adds the next census tier
-/// (aeld, nostif/nosiif, nowoif, href-sanitizer, the storage
-/// setters, remove-cookie, nowebrtc) under the same discipline:
-/// data-only entries, one audited runtime, fixed dispatch.
-/// `nano-sib`/`nano-stb` stay skipped — their booster
-/// semantics rewrite page timer behavior wholesale and need
-/// their own audit. Any other name is skipped-and-counted,
-/// never faked.
+/// Phase 0 census of the shipped lists: these names cover every
+/// YouTube rule and the highest-value families overall. Any
+/// other name is skipped-and-counted, never faked.
 fn scriptlet_supported(name: &str) -> bool {
     matches!(
         name,
@@ -3399,7 +3153,7 @@ impl ShieldEngine {
         }
         let specific_json = serde_json::to_string(&serde_json::Value::Object(map))
             .unwrap_or_else(|_| "{}".to_string());
-        let data = format!("{{\"g\":{},\"s\":{}}}", generic_json, specific_json);
+        let data = format!("{{\"g\":{generic_json},\"s\":{specific_json}}}");
         let data = data.replace("</", "<\\/");
         let script = SCRIPTLET_RUNTIME.replace("__PICO_SCRIPTLET_DATA__", &data);
         (script, hosts, entries)
@@ -3408,9 +3162,8 @@ impl ShieldEngine {
     /// The ONE document-start script the app injects: scriptlet
     /// runtime first (its traps must exist before any page
     /// script runs), then the cosmetic runtime, then the
-    /// filter pipeline's ghost-box collapse layer (
-    /// D6-a — it must be registered before page images can
-    /// fail). All three are independently guarded, so a page
+    /// filter pipeline's ghost-box collapse layer (it must be
+    /// registered before page images can fail). All three are independently guarded, so a page
     /// that already received one is never double-wrapped.
     pub fn build_document_script(
         &self,
@@ -3451,29 +3204,24 @@ pub struct DocumentScriptInfo {
     pub scriptlet_entries: usize,
 }
 
-/// The scriptlet runtime (document-start, v23). ONE hand-written
-/// implementation for every supported scriptlet; the compiled
-/// list rules arrive as DATA (`__PICO_SCRIPTLET_DATA__`: name +
-/// raw argument tokens) and are interpreted through the fixed
-/// dispatch at the bottom — list content is never evaluated as
-/// code. Discipline, mirroring the cosmetic runtime and the
-/// engine's laws: no-op on non-http(s) and loopback pages
-/// (checked BEFORE any wrapper is installed, so on a localhost
-/// page `window.fetch` keeps its exact original identity),
-/// every entry and every wrapper is individually try/caught
-/// (any failure degrades to unmodified browsing), and the one
-/// atomic OFF flag (`window.__picoShieldOff`, set by the app's
-/// toggle) disarms every wrapper dynamically.
+/// ONE hand-written implementation for every supported
+/// scriptlet; the compiled list rules arrive as DATA
+/// (`__PICO_SCRIPTLET_DATA__`: name + raw argument tokens) and
+/// are interpreted through the fixed dispatch at the bottom —
+/// list content is never evaluated as code. Discipline,
+/// mirroring the cosmetic runtime and the engine's laws: no-op
+/// on non-http(s) and loopback pages (checked BEFORE any wrapper
+/// is installed, so on a localhost page `window.fetch` keeps its
+/// exact original identity), every entry and every wrapper is
+/// individually try/caught (any failure degrades to unmodified
+/// browsing), and the one atomic OFF flag
+/// (`window.__picoShieldOff`, set by the app's toggle) disarms
+/// every wrapper dynamically.
 const SCRIPTLET_RUNTIME: &str = r#"(function () {
   "use strict";
   try {
     if (window.__picoShieldScriptlets) return;
     if (location.protocol !== "http:" && location.protocol !== "https:") return;
-    // AUDIT 0.31 (A2-F4+F5): normalize the hostname ONCE at
-    // acquisition — strip trailing dots, like the Rust layer's
-    // host_of already does — so a trailing-dot FQDN
-    // (www.youtube.com.) hits its host-specific scriptlets and
-    // foo.localhost. / 127.0.0.1. classify loopback here too.
     var host = (location.hostname || "").toLowerCase().replace(/\.+$/, "");
     if (!host || host === "localhost" || host === "localhost." || host === "::1" || host === "[::1]" || host === "0.0.0.0" || host.endsWith(".localhost") || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)) return;
     var D = __PICO_SCRIPTLET_DATA__;
@@ -3501,10 +3249,6 @@ const SCRIPTLET_RUNTIME: &str = r#"(function () {
       cur = cur.slice(di + 1);
     }
     var labels = host.split(".");
-    // AUDIT V28 (A2-L12): the entity key is the registrable
-    // domain + ".*"; on two-level suffixes (foo.co.uk) the old
-    // labels[len-2] produced "co.*" — entity scriptlets were
-    // missed there entirely.
     if (labels.length >= 2) {
       var etake = 1;
       if (labels.length >= 3 && labels[labels.length - 1].length === 2 &&
@@ -3529,14 +3273,6 @@ const SCRIPTLET_RUNTIME: &str = r#"(function () {
         if (!flushTimer) flushTimer = setTimeout(flushCounts, 2500);
       } catch (e) {}
     }
-    // 0.30: the MEASURED half of prune accounting — the exact
-    // serialized byte size of every subtree prunePath deletes,
-    // accumulated by notePruned() and flushed as
-    // {kind:"shield_pruned", bytes, events} on the same
-    // throttle. The host validates the shape, rate-caps per
-    // tab, and keeps the figure OUT of the estimated-savings
-    // totals (these bytes were downloaded inside the JSON;
-    // they are a separate, exact line — see core::stats).
     var prunedBytes = 0;
     var prunedEvents = 0;
     window.__picoShieldPruned = { bytes: 0, events: 0 };
@@ -3552,22 +3288,12 @@ const SCRIPTLET_RUNTIME: &str = r#"(function () {
       try {
         var items = [];
         for (var k in counts) {
-          // AUDIT 0.31 (A2-F16): delete ONLY the keys actually
-          // included in this 16-item payload — through 0.30.1
-          // every key was deleted, so counts past the cap were
-          // silently discarded instead of riding the next flush.
           if (items.length < 16) { items.push({ p: k, n: Math.min(counts[k], 100000) }); delete counts[k]; }
         }
         if (items.length && window.ipc && window.ipc.postMessage) {
           window.ipc.postMessage(JSON.stringify({ kind: "shield_prune", items: items }));
         }
         if ((prunedBytes > 0 || prunedEvents > 0) && window.ipc && window.ipc.postMessage) {
-          // One report carries at most the host's per-report
-          // ceilings (bytes AND events — AUDIT 0.30 A2: the
-          // first cut capped only bytes, so a >100k-event
-          // flush was rejected whole by the host AFTER the
-          // runtime had discarded it); any remainder of
-          // either rides the next flush.
           var sendBytes = Math.min(prunedBytes, 16777216);
           var sendEvents = Math.min(prunedEvents, 100000);
           window.ipc.postMessage(JSON.stringify({ kind: "shield_pruned", bytes: sendBytes, events: sendEvents }));
@@ -3634,17 +3360,6 @@ const SCRIPTLET_RUNTIME: &str = r#"(function () {
       return false;
     }
 
-    // ---- property-path engine. Segments: plain keys, numeric
-    // indices, `[]` (any array element), `[-]` (last element),
-    // `*` (any key). The `..` recursive-descent and `*[?...]`
-    // filter forms belong to the json-edit family, which this
-    // runtime deliberately does not implement (AUDIT v23).
-    // The exact serialized size (UTF-8 bytes) of a value
-    // about to be pruned — measured BEFORE deletion, counted
-    // only when the deletion lands (see prunePath's leaf).
-    // JSON.stringify of an already-parsed subtree cannot
-    // cycle (JSON.parse output is a tree); a hostile getter
-    // could still throw, which the guard turns into 0.
     function byteSizeOf(v) {
       try {
         var s = JSON.stringify(v);
@@ -3742,7 +3457,7 @@ const SCRIPTLET_RUNTIME: &str = r#"(function () {
       }
       return out;
     }
-    // json-prune argument shape: arg0 = paths (or required
+    // Json-prune argument shape: arg0 = paths (or required
     // paths when arg1 is present), arg1 = paths to prune,
     // later args = needle (substring the raw JSON must
     // contain). Fetch/XHR variants: arg0 = prune paths,
@@ -3817,25 +3532,6 @@ const SCRIPTLET_RUNTIME: &str = r#"(function () {
       }
       return cur;
     }
-    // AUDIT V28 (A2-H1): the pin must honor the OFF law. The
-    // accessor tracks the page's own assigned value; the getter
-    // serves the pinned constant only while Shield is on, and
-    // the real value while off — so toggling Shield off
-    // restores the property's behavior exactly, and back on
-    // re-pins it, with no reload. Through v27 the `set` family
-    // never consulted off() at all: pinned globals stayed
-    // pinned for the document's life after toggle-off.
-    //
-    // The pin state lives in a shared record (WeakMap-keyed by
-    // object) because applySet legitimately applies a chain
-    // TWICE at install — once for the already-present root and
-    // once through the root handler's initial call. A naive
-    // per-call capture reads the CURRENT value on the second
-    // application, which by then is the first pin's own value:
-    // the record of "real" would be poisoned with the constant
-    // and the pin could never yield. Re-pinning an already-
-    // pinned property therefore only updates the constant in
-    // the existing record; the original real value stands.
     var pinRecords = new WeakMap();
     function defineConst(obj, key, value) {
       try {
@@ -3882,8 +3578,6 @@ const SCRIPTLET_RUNTIME: &str = r#"(function () {
       if (segs.length === 1) { defineConst(window, leaf, value); return; }
       var root = segs[0], mid = segs.slice(1, -1);
       var applyTo = function (rootObj) {
-        // A2-H1: while off, do not even create the intermediate
-        // objects — installing structure is a side effect too.
         if (off()) return;
         var parent = mid.length ? walkTo(rootObj, mid, true) : rootObj;
         if (parent) defineConst(parent, leaf, value);
@@ -3895,7 +3589,7 @@ const SCRIPTLET_RUNTIME: &str = r#"(function () {
       addRootHandler(root, applyTo);
     }
     function applyTrap(chain, kind, needle) {
-      // kind: "aopr" (getter throws), "aopw" (setter throws),
+      // Kind: "aopr" (getter throws), "aopw" (setter throws),
       // "acs" (getter throws when an inline script reads).
       if (!CHAIN_OK.test(chain)) return;
       var segs = chainSegs(chain);
@@ -3945,7 +3639,7 @@ const SCRIPTLET_RUNTIME: &str = r#"(function () {
 
     // ---- text replace (trusted-rpfr / trusted-replace-xhr):
     // needle is a /regex/flags (its `$1` backrefs work through
-    // String.replace), a quoted literal (split/join), or a bare
+    // string.replace), a quoted literal (split/join), or a bare
     // token treated as a regex source (uBO's `player?` form).
     function replaceRule(args) {
       var needle = args[0] || "", repl = unq(args[1] || "");
@@ -3983,7 +3677,6 @@ const SCRIPTLET_RUNTIME: &str = r#"(function () {
     // traps immediately, and wrap fetch/XHR/JSON.parse once.
     var jPrune = [], fPrune = [], xPrune = [], fReplace = [], xReplace = [];
     var fBlock = [], xBlock = [], domJobs = [];
-    // Revamp 05 (G5) second-wave collections.
     var stBlock = [], siBlock = [], woBlock = [], aelRules = [], cookiePats = [], hrefJobs = [], rtcBlock = false;
     for (var ei = 0; ei < entries.length; ei++) {
       var en = entries[ei], ea = en.a || [];
@@ -4015,12 +3708,8 @@ const SCRIPTLET_RUNTIME: &str = r#"(function () {
       } catch (e) { /* one bad entry never stops the rest */ }
     }
 
-    // ---- revamp 05 (G5) helpers + installers. Same laws as
-    // every family above: each wrapper consults off() at call
-    // time, each step is individually guarded, and a failure
-    // anywhere degrades to unmodified browsing.
     function timerRule(args) {
-      // nostif/nosiif shape: (needle, delay?) — the needle is
+      // Nostif/nosiif shape: (needle, delay?) — the needle is
       // a /regex/ or substring matched against the callback's
       // source (or the string code itself); the optional delay
       // must equal the call's delay when present.
@@ -4104,7 +3793,7 @@ const SCRIPTLET_RUNTIME: &str = r#"(function () {
       };
     }
     function cookiePat(a) {
-      // remove-cookie's argument names cookies to delete: a
+      // Remove-cookie's argument names cookies to delete: a
       // /regex/flags literal, or a plain token uBO likewise
       // treats as a regex source over the cookie NAME.
       var re = asRegex(a || "");
@@ -4149,7 +3838,7 @@ const SCRIPTLET_RUNTIME: &str = r#"(function () {
       try { document.addEventListener("DOMContentLoaded", sweepCookies); } catch (e) {}
     }
     function storageSet(store, args) {
-      // set-*-storage-item: (key, value) — the value token is
+      // Set-*-storage-item: (key, value) — the value token is
       // stored verbatim (unquoted); storage itself may throw
       // (opaque origins), which the dispatch's guard absorbs.
       if (off()) return;
@@ -4191,7 +3880,7 @@ const SCRIPTLET_RUNTIME: &str = r#"(function () {
       } catch (e) {}
     }
     if (rtcBlock) {
-      // nowebrtc: hand the page an inert RTCPeerConnection —
+      // Nowebrtc: hand the page an inert RTCPeerConnection —
       // its constructor returns a no-op surface while Shield
       // is on, and the real constructor while off (the OFF
       // law), so a toggle restores calling exactly.
@@ -4225,7 +3914,7 @@ const SCRIPTLET_RUNTIME: &str = r#"(function () {
       } catch (e) {}
     }
 
-    // json-prune: intercept JSON.parse.
+    // Json-prune: intercept JSON.parse.
     if (jPrune.length && typeof JSON !== "undefined" && JSON.parse) {
       var origParse = JSON.parse;
       JSON.parse = function (text) {
@@ -4243,7 +3932,7 @@ const SCRIPTLET_RUNTIME: &str = r#"(function () {
       };
     }
 
-    // fetch: block-listed requests resolve to an empty 200;
+    // Fetch: block-listed requests resolve to an empty 200;
     // matching responses are pruned/replaced on a CLONE (the
     // original stream is never consumed by the wrapper), and
     // any failure returns the original response untouched.
@@ -4271,11 +3960,6 @@ const SCRIPTLET_RUNTIME: &str = r#"(function () {
         if (!condsMatch(r.pats, url)) continue;
         if (r.needle !== null && out.indexOf(r.needle) === -1) continue;
         try {
-          // AUDIT V28 (A2-L11): parse with the ORIGINAL
-          // JSON.parse. Calling the wrapped one re-ran every
-          // host json-prune rule inside each fetch/XHR
-          // transform — idempotent deletes, but every hit was
-          // counted twice in the prune telemetry.
           var rawParse = (typeof origParse === "function") ? origParse : JSON.parse;
           var obj = rawParse(out);
           if (obj !== null && typeof obj === "object" && applyPrune(obj, r)) out = JSON.stringify(obj);
@@ -4301,10 +3985,6 @@ const SCRIPTLET_RUNTIME: &str = r#"(function () {
               var p = origFetch.apply(this, arguments);
               return Promise.resolve(p).then(function (resp) {
                 try {
-                  // AUDIT V28 (A2-L10): re-check the OFF flag at
-                  // completion — a response that was in flight
-                  // when the user toggled Shield off is delivered
-                  // untouched.
                   if (off()) return resp;
                   var relevant = false, j;
                   for (j = 0; j < fReplace.length && !relevant; j++) relevant = condsMatch(fReplace[j].pats, url);
@@ -4316,12 +3996,6 @@ const SCRIPTLET_RUNTIME: &str = r#"(function () {
                       if (off()) return resp;
                       var out = transformText(text, url, fPrune, fReplace);
                       if (out !== text && typeof Response === "function") {
-                        // AUDIT V28 (A2-L9): never inherit the
-                        // original Content-Length — the prune
-                        // changed the body's length. (The
-                        // replacement's `url` is empty and
-                        // cannot be set from script; that part
-                        // is a platform limit, documented.)
                         var hdrs = resp.headers;
                         try {
                           var nh = new Headers(resp.headers);
@@ -4353,17 +4027,6 @@ const SCRIPTLET_RUNTIME: &str = r#"(function () {
       var XP = window.XMLHttpRequest.prototype;
       var origOpen = XP.open, origSend = XP.send;
       XP.open = function (method, url) {
-        // AUDIT 0.30.1 (A2-C2): open() begins a NEW request on
-        // this instance — retire whatever a previous request
-        // installed on it (the A2-M6 getter gate, the fallback
-        // path's shadowed response properties, a blocked
-        // request's synthetic state) and bump the generation
-        // the fallback hooks check. Through 0.30 the gate was
-        // never removed: a page reusing one XHR object for a
-        // second, non-relevant request kept reading the FIRST
-        // response's transformed text through the stale
-        // per-instance getters, whose cache is keyed to the
-        // first request's URL.
         try {
           resetXhrInstance(this);
           this.__picoXhrGen = (this.__picoXhrGen || 0) + 1;
@@ -4383,26 +4046,8 @@ const SCRIPTLET_RUNTIME: &str = r#"(function () {
             for (j = 0; j < xReplace.length && !relevant; j++) relevant = condsMatch(xReplace[j].pats, url);
             for (j = 0; j < xPrune.length && !relevant; j++) relevant = condsMatch(xPrune[j].pats, url);
             if (relevant) {
-              // AUDIT V28 (A2-M6): the transform must be visible
-              // to page handlers registered BEFORE send() — a
-              // readystatechange hook registered inside send()
-              // runs after them (dispatch is registration
-              // ordered), so the classic jQuery/raw-XHR pattern
-              // read the untransformed body. The gate therefore
-              // intercepts the READS: per-instance getters over
-              // responseText/response transform lazily on first
-              // read at readyState 4, which is after ANY handler
-              // ordering. The event hook remains only as a
-              // fallback for hosts where the getters cannot be
-              // installed.
               if (!installXhrGate(self, url)) {
                 var doneFlag = false;
-                // AUDIT 0.30.1 (A2-C2): the fallback hook is
-                // armed for THIS request only — open() bumps
-                // the instance generation, and a hook left
-                // over from a previous request on a reused
-                // instance must never transform (or shadow)
-                // the new response under the old URL.
                 var hookGen = 0;
                 try { hookGen = self.__picoXhrGen || 0; } catch (e) {}
                 var hook = function () {
@@ -4414,11 +4059,6 @@ const SCRIPTLET_RUNTIME: &str = r#"(function () {
                   doneFlag = true;
                   try { transformXhr(self, url); } catch (e) {}
                 };
-                // AUDIT 0.31 (A2-F7): keep the fallback listener
-                // refs on the instance so resetXhrInstance (from
-                // the next open()) can removeEventListener them —
-                // through 0.30.1 they leaked onto reused instances
-                // and were disarmed only by their generation check.
                 try { self.__picoFbHooks = { rs: hook, load: hook }; } catch (e) {}
                 try { self.addEventListener("readystatechange", hook); self.addEventListener("load", hook); } catch (e) {}
               }
@@ -4431,22 +4071,8 @@ const SCRIPTLET_RUNTIME: &str = r#"(function () {
         try { xhr.__picoXhrTouched = 1; } catch (e) {}
         try { Object.defineProperty(xhr, prop, { configurable: true, enumerable: true, writable: true, value: val }); } catch (e) {}
       }
-      // AUDIT 0.30.1 (A2-C2): remove everything a previous
-      // request installed on this instance — the getter
-      // gate's own accessors and every shadow()ed property.
-      // All of Pico's own properties are defined
-      // configurable, so `delete` restores the prototype's
-      // native accessors; a property Pico never touched is
-      // not the instance's to lose (the touched marker is
-      // set by shadow() and installXhrGate, the only two
-      // installers). Called from open(), where the platform
-      // itself resets the response state.
       function resetXhrInstance(xhr) {
         try {
-          // AUDIT 0.31 (A2-F7): the fallback hooks come off
-          // FIRST and unconditionally — installing them never
-          // set the touched marker, so the old early return
-          // below would have skipped their removal entirely.
           try {
             var fb = xhr.__picoFbHooks;
             if (fb) {
@@ -4461,11 +4087,6 @@ const SCRIPTLET_RUNTIME: &str = r#"(function () {
           xhr.__picoXhrTouched = 0;
         } catch (e) {}
       }
-      // A2-M6 getter gate (see the send() call site). Returns
-      // false when the prototype exposes no accessor to shadow
-      // (exotic hosts); the caller then falls back to the event
-      // hook. The transform is computed once per request and
-      // cached on the instance's closure.
       function installXhrGate(xhr, url) {
         var dText, dResp;
         try {
@@ -4492,11 +4113,6 @@ const SCRIPTLET_RUNTIME: &str = r#"(function () {
               } catch (e) { return raw; }
             }
           });
-          // AUDIT 0.31 (A2-F6): mark the instance touched
-          // IMMEDIATELY after the FIRST defineProperty succeeds
-          // — if the second define throws, the partial gate
-          // must still be tear-down-able by resetXhrInstance,
-          // which keys entirely off this marker.
           try { xhr.__picoXhrTouched = 1; } catch (e) {}
           Object.defineProperty(xhr, "response", {
             configurable: true, enumerable: true,
@@ -4531,8 +4147,6 @@ const SCRIPTLET_RUNTIME: &str = r#"(function () {
         } catch (e) { return false; }
       }
       function transformXhr(xhr, url) {
-        // A2-L10: the fallback path also honors a toggle that
-        // landed while the request was in flight.
         if (off()) return;
         var rt = "";
         try { rt = xhr.responseType || ""; } catch (e) {}
@@ -4572,12 +4186,6 @@ const SCRIPTLET_RUNTIME: &str = r#"(function () {
               if (typeof h === "function") h.call(xhr, ev);
             } catch (e) {}
           };
-          // AUDIT 0.31 (A2-F7): capture the instance generation
-          // at scheduling and re-check it in the callback —
-          // mirror of the fallback hook's check. If open() has
-          // reused this instance for a new request in the
-          // meantime, the synthetic completion of the BLOCKED
-          // request must not fire into the new one.
           var fakeGen = 0;
           try { fakeGen = xhr.__picoXhrGen || 0; } catch (e) {}
           setTimeout(function () {
@@ -4588,7 +4196,7 @@ const SCRIPTLET_RUNTIME: &str = r#"(function () {
       }
     }
 
-    // remove-attr / set-attr: applied now, at DOMContentLoaded,
+    // Remove-attr / set-attr: applied now, at DOMContentLoaded,
     // and on DOM mutations (guarded so our own writes cannot
     // loop: a write happens only when the value differs).
     if (domJobs.length) {
@@ -4638,7 +4246,7 @@ pub enum Decision {
 
 impl Decision {
     pub fn is_block(self) -> bool {
-        matches!(self, Decision::Block)
+        matches!(self, Self::Block)
     }
 }
 
@@ -4658,7 +4266,7 @@ pub fn neutered_body(rtype: ResourceType) -> (Option<&'static [u8]>, &'static st
 /// the media probe's discipline: classify, don't mirror).
 pub const SHIELD_LOG_SAMPLE: usize = 20;
 
-/// Cap on individually-logged prune lines per session (v23):
+/// Cap on individually-logged prune lines per session:
 /// the scriptlet payload reports per-path prune counts; the
 /// app logs a sample, never a mirror.
 pub const SHIELD_PRUNE_LOG_SAMPLE: usize = 20;
@@ -4691,7 +4299,7 @@ impl Default for ShieldRuntime {
 
 impl ShieldRuntime {
     pub fn new(on: bool) -> Self {
-        ShieldRuntime {
+        Self {
             engine: RwLock::new(None),
             script: RwLock::new(None),
             on: AtomicBool::new(on),
@@ -4718,12 +4326,6 @@ impl ShieldRuntime {
         self.script.read().ok().and_then(|s| s.clone())
     }
 
-    /// A snapshot of the compiled engine, when it exists
-    /// the unified filter pipeline
-    /// (`core::filterpipe`) takes the engine as a value so the
-    /// one decision site owns the Shield/Lite composition;
-    /// through v25 the runtime's `should_block` hid the engine
-    /// and the handler composed Lite around its answer.
     pub fn engine_snapshot(&self) -> Option<std::sync::Arc<ShieldEngine>> {
         self.engine.read().ok().and_then(|s| s.clone())
     }
@@ -4734,7 +4336,7 @@ impl ShieldRuntime {
         let mut left = self
             .prune_log_left
             .lock()
-            .unwrap_or_else(|p| p.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if *left > 0 {
             *left -= 1;
             true
@@ -4743,22 +4345,21 @@ impl ShieldRuntime {
         }
     }
 
-    // the v25-era `should_block` one-call
-    // seam was deleted. The unified pipeline (filterpipe) has
-    // owned the handler's decision since v26, leaving
-    // should_block with zero production callers — while its
-    // tests kept asserting behavior (POST blocking) the real
-    // browser never performed. Decisions live in
-    // filterpipe::decide; the main-frame reclassification it
-    // used to bundle is the pure `effective_rtype` below, used
-    // by the handler itself.
+    // The unified pipeline (filterpipe) has owned the
+    // handler's decision, leaving should_block with zero
+    // production callers — while its tests kept asserting
+    // behavior (POST blocking) the real browser never
+    // performed.
 
     /// Record a block: bump session + per-tab counters, and say
     /// whether this block may consume a log-sample slot.
     pub fn record_block(&self, tab: u64) -> (u64, u64, bool) {
         let total = self.session_blocked.fetch_add(1, Ordering::Relaxed) + 1;
         let tab_count = {
-            let mut map = self.per_tab.lock().unwrap_or_else(|p| p.into_inner());
+            let mut map = self
+                .per_tab
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let e = map.entry(tab).or_insert(0);
             *e += 1;
             *e
@@ -4767,7 +4368,7 @@ impl ShieldRuntime {
             let mut left = self
                 .log_sample_left
                 .lock()
-                .unwrap_or_else(|p| p.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if *left > 0 {
                 *left -= 1;
                 true
@@ -4781,8 +4382,7 @@ impl ShieldRuntime {
     pub fn tab_blocked(&self, tab: u64) -> u64 {
         self.per_tab
             .lock()
-            .map(|m| m.get(&tab).copied().unwrap_or(0))
-            .unwrap_or(0)
+            .map_or(0, |m| m.get(&tab).copied().unwrap_or(0))
     }
 
     pub fn set_page_url(&self, tab: u64, committed: &str) {
@@ -4805,10 +4405,10 @@ impl ShieldRuntime {
 
     /// (committed page URL, pending main-frame target) for a tab.
     pub fn page_state(&self, tab: u64) -> (String, String) {
-        self.page_urls
-            .lock()
-            .map(|m| m.get(&tab).cloned().unwrap_or_default())
-            .unwrap_or_else(|_| (String::new(), String::new()))
+        self.page_urls.lock().map_or_else(
+            |_| (String::new(), String::new()),
+            |m| m.get(&tab).cloned().unwrap_or_default(),
+        )
     }
 
     pub fn forget_tab(&self, tab: u64) {

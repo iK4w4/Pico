@@ -54,11 +54,6 @@ fn full_urls_pass_through() {
 
 #[test]
 fn folded_start_url_typed_by_hand_is_the_start_page() {
-    // AUDIT 0.30.1 (A6-M1 residue): wry's folded spelling of
-    // the internal start URL, typed into the address bar,
-    // must parse to the canonical start target — through
-    // 0.30 it parsed as a web URL and bypassed the shell's
-    // go-home guard.
     // The spellings wry's rewrite actually produces (and a
     // hand-typed lowercase twin) — the fold is deliberately
     // case-sensitive, matching normalize_pico_url.
@@ -73,7 +68,6 @@ fn folded_start_url_typed_by_hand_is_the_start_page() {
             "{spelling} is the start page"
         );
     }
-    // Real pico.* websites are NOT folded (the V15-2 law).
     assert_eq!(
         parse_input("https://pico.dev/"),
         Some(Target::Url("https://pico.dev/".to_string()))
@@ -98,11 +92,7 @@ fn domain_without_scheme_gets_https() {
 
 #[test]
 fn junk_inputs_are_rejected() {
-    // v24 note: "hello world" and "a b c" USED to be junk —
-    // since the address bar learned to search (AUDIT V24-4),
-    // prose is a query, not junk, and they are pinned in the
-    // search matrix below. What remains junk: empties and
-    // scheme-smuggling.
+    // What remains junk: empties and scheme-smuggling.
     for junk in [
         "",
         "   ",
@@ -121,7 +111,7 @@ fn search(query: &str) -> Option<Target> {
     )))
 }
 
-/// The v24 address-bar search matrix (AUDIT V24-4): what
+/// The address-bar search matrix: what
 /// becomes a Google search, what still navigates, what still
 /// belongs to the file logic — and what stays refused.
 #[test]
@@ -147,7 +137,7 @@ fn address_bar_search_matrix() {
             assert!(
                 u.starts_with("https://www.google.com/search?q=%D9%BE"),
                 "{u}"
-            )
+            );
         }
         other => panic!("a unicode single word must search, got {other:?}"),
     }
@@ -183,8 +173,8 @@ fn address_bar_search_matrix() {
     );
     // A bare IPv4 navigates (it is a host, not a query).
     assert_eq!(
-        parse_input("192.168.1.1"),
-        Some(Target::Url("https://192.168.1.1".to_string()))
+        parse_input("8.8.8.8"),
+        Some(Target::Url("https://8.8.8.8".to_string()))
     );
     // Local forms are untouched.
     assert_eq!(
@@ -195,16 +185,12 @@ fn address_bar_search_matrix() {
         parse_input("127.0.0.1:8080"),
         Some(Target::Url("http://127.0.0.1:8080".to_string()))
     );
-    // Full URLs pass through byte-identical.
     assert_eq!(
         parse_input("https://example.com/a?b=1"),
         Some(Target::Url("https://example.com/a?b=1".to_string()))
     );
 
-    // ---- file-name-shaped tokens follow the FILE logic ----
-    // A typed "LLM.html" that does not exist on disk takes the
-    // file logic's legacy https tail — NEVER a search. (The
-    // existing-file case is File, pinned by
+    // (The existing-file case is File, pinned by
     // existing_file_path_becomes_file_target.)
     for name in [
         "LLM.html",
@@ -240,7 +226,7 @@ fn control_characters_are_rejected() {
 
 #[test]
 fn existing_file_path_becomes_file_target() {
-    let f = std::env::temp_dir().join("pico-v15-addr-test.html");
+    let f = std::env::temp_dir().join("pico-addr-test.html");
     std::fs::write(&f, "<title>x</title>").expect("write temp file");
     let got = parse_input(&f.to_string_lossy());
     assert_eq!(got, Some(Target::File(f.clone())));
@@ -337,9 +323,8 @@ fn commands_parse() {
 }
 
 #[test]
-fn v25_commands_parse() {
-    // The wire names the chrome page emits (scripts/dom_test.mjs
-    // pins the emitting side of the same strings).
+fn tab_and_tool_commands_parse() {
+    // The wire names the chrome page emits.
     for (wire, want) in [
         ("lite_toggle", Command::LiteToggle),
         ("teleport", Command::Teleport),
@@ -383,7 +368,7 @@ fn dedupe_drops_replays_and_resets_on_new_boot() {
     let env = parse_command(&cmd_json("reload")).expect("parse");
     assert!(d.check(&env), "first delivery accepted");
     assert!(!d.check(&env), "exact replay dropped");
-    // AUDIT V28 A1-L1: a different boot's ordinary command does
+    // A different boot's ordinary command does
     // NOT flip the live boot (a stale queued command from a
     // reloaded generation must not clear the live seen-set)…
     let other_boot =
@@ -402,9 +387,7 @@ fn dedupe_drops_replays_and_resets_on_new_boot() {
 }
 
 #[test]
-fn v28_command_parse_pins_and_cycle_dir_validation() {
-    // A1-I2: direct parse pins for the verbs that previously had
-    // none, and A1-L3: cycle_tab dir is ±1 or rejection.
+fn command_parse_pins_and_cycle_dir_validation() {
     for (body, want) in [
         (
             r#"{"boot":"b","req":1,"t":"switch_tab","tab":3}"#,
@@ -438,10 +421,6 @@ fn v28_command_parse_pins_and_cycle_dir_validation() {
         );
     }
 }
-
-// ---------------------------------------------------------------------------
-// social command (v15 branding): enum-only, constant URLs
-// ---------------------------------------------------------------------------
 
 #[test]
 fn social_command_carries_only_the_enum() {
@@ -486,7 +465,7 @@ fn social_command_carries_only_the_enum() {
 }
 
 // ---------------------------------------------------------------------------
-// dedupe retirement (AUDIT V15-1): a destroyed chrome generation
+// dedupe retirement: a destroyed chrome generation
 // must never speak again
 // ---------------------------------------------------------------------------
 
@@ -525,12 +504,12 @@ fn dedupe_retired_boot_is_dropped_forever() {
 }
 
 // ---------------------------------------------------------------------------
-// normalize_pico_url (AUDIT V15-2): fold ONLY Pico's internal hosts
+// normalize_pico_url: fold ONLY Pico's internal hosts
 // ---------------------------------------------------------------------------
 
 #[test]
 fn normalize_folds_only_internal_hosts() {
-    // wry's rewrites of Pico's own pages/actions fold back.
+    // Wry's rewrites of Pico's own pages/actions fold back.
     for (raw, want) in [
         ("https://pico.chrome/", "pico://chrome/"),
         ("https://pico.chrome", "pico://chrome"),
@@ -538,7 +517,7 @@ fn normalize_folds_only_internal_hosts() {
         ("https://pico.recent/3", "pico://recent/3"),
         ("https://pico.pick-file/", "pico://pick-file/"),
         ("https://pico.social/telegram", "pico://social/telegram"),
-        // 0.30: the band's Reset anchor folds too (A1/A4).
+        // The band's Reset anchor folds too (A1/A4).
         ("https://pico.stats-reset/", "pico://stats-reset/"),
         ("https://pico.stats-reset", "pico://stats-reset"),
         ("pico://chrome", "pico://chrome"),
@@ -602,8 +581,8 @@ fn nav_notes_parse_and_classify() {
 
 #[test]
 fn nav_notes_reject_unknown_fields_and_duplicate_keys() {
-    // Worker F (research 10 §3.4): parse_nav_note is at
-    // family strictness, like its sibling report parsers.
+    // parse_nav_note is at family strictness, like its
+    // sibling report parsers.
     for bad in [
         r#"{"kind":"nav","how":"push","href":"http://a.test/x","title":"T","extra":1}"#,
         r#"{"kind":"nav","how":"push","how":"pop","href":"http://a.test/x"}"#,
@@ -658,7 +637,7 @@ fn file_url_conversion_is_windows_only_safe() {
 
 #[test]
 fn file_url_drive_forms_share_one_pipeline() {
-    // AUDIT 0.40.2: the backslash drive form converts like
+    // The backslash drive form converts like
     // the slash form — through the same percent-decoding
     // and control rejection, not a parallel early return.
     let norm = |p: PathBuf| p.to_string_lossy().replace('\\', "/");
@@ -669,8 +648,6 @@ fn file_url_drive_forms_share_one_pipeline() {
         ),
         "C:/Users/me/page.html"
     );
-    // The slash form still percent-decodes (the regression
-    // an early-return version of this fix introduced).
     assert_eq!(
         norm(
             pico_core::core::addr::file_url_to_path("file://C:/my%20file.html")
@@ -688,7 +665,7 @@ fn file_url_drive_forms_share_one_pipeline() {
 
 #[test]
 fn mixed_separator_unc_and_device_forms_are_refused() {
-    // AUDIT 0.40.2: Windows treats `/` and `\` as the same
+    // Windows treats `/` and `\` as the same
     // separator, so mixed spellings are UNC/device paths
     // too — the gates classify on both-separator prefixes
     // and separator-squashed namespace spellings.
@@ -704,7 +681,6 @@ fn mixed_separator_unc_and_device_forms_are_refused() {
     }
     assert!(is_unc_address(r"\/evil.example\share"));
     assert!(is_unc_address(r"/\evil.example\share"));
-    // The homogeneous verdicts are unchanged.
     assert!(!is_safe_local_path(Path::new(r"\\evil.example\share")));
     assert!(!is_safe_local_path(Path::new("//evil.example/share")));
     assert!(is_safe_local_path(Path::new(r"\\?\C:\Users\me")));
@@ -715,7 +691,7 @@ fn mixed_separator_unc_and_device_forms_are_refused() {
 
 #[test]
 fn dirty_tails_are_not_minted_into_urls() {
-    // AUDIT 0.40.2: whitespace/backslash tails fall through
+    // Whitespace/backslash tails fall through
     // (to search / refusal) instead of riding verbatim into
     // a minted URL the navigation allowlist would reject.
     for input in ["localhost/my page.html", "[::1]/my page.html"] {
@@ -732,7 +708,7 @@ fn dirty_tails_are_not_minted_into_urls() {
 
 #[test]
 fn localhost_subdomains_are_http() {
-    // AUDIT 0.40.2: `*.localhost` is a local dev host in
+    // `*.localhost` is a local dev host in
     // every form, like `localhost` itself.
     assert_eq!(
         parse_input("foo.localhost:5173"),
@@ -770,7 +746,7 @@ fn navigate_text_boundary_is_exact() {
 }
 
 // ---------------------------------------------------------------------
-// v23: shield_prune IPC parsing (caps, shape, forgery posture)
+// shield_prune IPC parsing (caps, shape, forgery posture)
 // ---------------------------------------------------------------------
 
 use pico_core::core::ipc::{looks_like_shield_prune, parse_shield_prune};
@@ -805,7 +781,7 @@ fn shield_prune_rejects_other_kinds_and_garbage() {
 
 #[test]
 fn report_pre_filters_match_the_kind_assignment_not_quoted_words() {
-    // AUDIT 0.30 (A1-2): a nav note whose page TITLE contains
+    // A nav note whose page TITLE contains
     // the quoted marker words must route as a nav note, never
     // into a report branch (each handler branch returns
     // unconditionally, so a misroute swallows the note).
@@ -851,7 +827,7 @@ fn shield_prune_caps_items_paths_and_counts() {
 }
 
 // ---------------------------------------------------------------------------
-// v29: lite_chosen IPC parsing (payload-free, forgery posture)
+// lite_chosen IPC parsing (payload-free, forgery posture)
 // ---------------------------------------------------------------------------
 
 use pico_core::core::ipc::{looks_like_lite_chosen, parse_lite_chosen};
@@ -881,8 +857,6 @@ fn lite_chosen_parses_only_the_exact_report() {
     assert!(!parse_lite_chosen(&big));
 }
 
-// ---- AUDIT V26 (D5): address-submit routing ----
-
 use pico_core::core::addr::{submit_route, SubmitRoute};
 
 /// The dispatch-layer distinction the brief pins: an address-bar
@@ -892,7 +866,7 @@ use pico_core::core::addr::{submit_route, SubmitRoute};
 /// actions never pass through submit_route at all — they are
 /// dispatched by core::action and keep OpenNew semantics there.
 #[test]
-fn v26_submit_route_matrix() {
+fn submit_route_matrix() {
     let url = Target::Url("https://example.com/".to_string());
     let search = Target::Url("https://www.google.com/search?q=x".to_string());
     let file = Target::File(std::path::PathBuf::from("/tmp/a.html"));
@@ -903,13 +877,11 @@ fn v26_submit_route_matrix() {
     assert_eq!(submit_route(false, &file), SubmitRoute::OpenFileInNewTab);
 }
 
-// ---- AUDIT V27 (Workstream A): theme picker commands ----
-
 /// The picker speaks three verbs: open, close, and set. The
 /// set id is bounded at parse time (the app re-validates it
 /// against the palette table before persisting anything).
 #[test]
-fn v27_theme_commands_parse() {
+fn theme_commands_parse() {
     let env = parse_command(&cmd_json("palette")).expect("palette parses");
     assert_eq!(env.cmd, Command::Palette);
     let env = parse_command(&cmd_json("palette_close")).expect("palette_close parses");
@@ -934,11 +906,11 @@ fn v27_theme_commands_parse() {
 }
 
 // ---------------------------------------------------------------------------
-// AUDIT V28 (A6-5/A6-6/A6-12): the bad-port and bracket matrices
+// The bad-port and bracket matrices
 // ---------------------------------------------------------------------------
 
 #[test]
-fn v28_bad_ports_are_refused_uniformly() {
+fn bad_ports_are_refused_uniformly() {
     for bad in [
         "127.0.0.1:99999",
         "127.0.0.1:0",
@@ -971,7 +943,7 @@ fn v28_bad_ports_are_refused_uniformly() {
 }
 
 #[test]
-fn v28_bracketed_ipv6_suffixes_navigate() {
+fn bracketed_ipv6_suffixes_navigate() {
     for (input, want) in [
         ("[::1]/path", "http://[::1]/path"),
         ("[::1]?q=1", "http://[::1]?q=1"),
@@ -987,7 +959,7 @@ fn v28_bracketed_ipv6_suffixes_navigate() {
 }
 
 #[test]
-fn v28_bare_loopback_and_unspecified_go_http() {
+fn bare_loopback_and_unspecified_go_http() {
     assert_eq!(
         parse_input("127.0.0.1"),
         Some(Target::Url("http://127.0.0.1".to_string()))
@@ -1000,15 +972,47 @@ fn v28_bare_loopback_and_unspecified_go_http() {
         parse_input("0.0.0.0"),
         Some(Target::Url("http://0.0.0.0".to_string()))
     );
-    // The pinned historical half: a bare PRIVATE address is https.
-    assert_eq!(
-        parse_input("192.168.1.1"),
-        Some(Target::Url("https://192.168.1.1".to_string()))
-    );
+    // LAN addresses cannot hold public certificates: plain http,
+    // the same as their with-port form. Public addresses keep https.
+    for (typed, want) in [
+        ("192.168.1.1", "http://192.168.1.1"),
+        ("10.0.0.5/admin", "http://10.0.0.5/admin"),
+        ("172.16.4.2", "http://172.16.4.2"),
+        ("169.254.10.1", "http://169.254.10.1"),
+        ("100.64.0.1", "http://100.64.0.1"),
+        ("172.32.0.1", "https://172.32.0.1"),
+        ("1.1.1.1", "https://1.1.1.1"),
+    ] {
+        assert_eq!(
+            parse_input(typed),
+            Some(Target::Url(want.to_string())),
+            "{typed}"
+        );
+    }
 }
 
 #[test]
-fn v28_credentialed_urls_typed_pass_pageminted_denied() {
+fn local_only_host_names_open_over_http() {
+    for (typed, want) in [
+        ("printer.local", "http://printer.local"),
+        ("app.test:3000/x", "http://app.test:3000/x"),
+        ("nas.home.arpa", "http://nas.home.arpa"),
+        ("api.internal:8080", "http://api.internal:8080"),
+        ("router.lan", "http://router.lan"),
+        ("app.localhost", "http://app.localhost"),
+        ("example.com:8443", "https://example.com:8443"),
+        ("local.com", "https://local.com"),
+    ] {
+        assert_eq!(
+            parse_input(typed),
+            Some(Target::Url(want.to_string())),
+            "{typed}"
+        );
+    }
+}
+
+#[test]
+fn credentialed_urls_typed_pass_pageminted_denied() {
     use pico_core::core::addr::{route_new_window, NewWindowRoute};
     // Typed by the user: preserved verbatim (their own act).
     assert_eq!(
@@ -1027,12 +1031,12 @@ fn v28_credentialed_urls_typed_pass_pageminted_denied() {
 }
 
 // ---------------------------------------------------------------------------
-// AUDIT 0.31 (A1-F5): parse_command rejects unknown fields;
-// (A6-F2): the userinfo navigation predicate's decision table.
+// parse_command rejects unknown fields;:
+// the userinfo navigation predicate's decision table.
 // ---------------------------------------------------------------------------
 
 #[test]
-fn v31_commands_reject_unknown_fields() {
+fn commands_reject_unknown_fields() {
     // A valid navigate command carrying an extra field is
     // rejected — serde's internally-tagged enum would
     // otherwise ignore the key silently.
@@ -1064,7 +1068,7 @@ fn v31_commands_reject_unknown_fields() {
 }
 
 #[test]
-fn v31_userinfo_nav_allowed_decision_table() {
+fn userinfo_nav_allowed_decision_table() {
     use pico_core::core::ipc::userinfo_nav_allowed;
     let typed = "https://user:pass@example.com/account";
     // No userinfo: not this predicate's concern, always true.
@@ -1094,8 +1098,8 @@ fn v31_userinfo_nav_allowed_decision_table() {
 }
 
 // ---------------------------------------------------------------------------
-// Downloads commands (0.34): the downloads variants of the chrome
-// `Command` enum were deleted by design in the 0.34 rebuild — every
+// Downloads commands: the downloads variants of the chrome
+// `Command` enum were deleted by design in the rebuild — every
 // downloads verb on every surface now travels as a canonical
 // `{"kind":"dl", ...}` body, and its parse contract lives in
 // `core::dlcmd`'s unit tests plus `tests/dl_replay.rs` (dispatch)
@@ -1104,8 +1108,8 @@ fn v31_userinfo_nav_allowed_decision_table() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn v28_parse_input_direct_over_cap_prose_searches_without_panic() {
-    // A6-14 gap: parse_input called directly (no IPC cap in the
+fn parse_input_direct_over_cap_prose_searches_without_panic() {
+    // Gap: parse_input called directly (no IPC cap in the
     // way) with a multi-KB prose string produces a search URL —
     // linear work, no panic, no truncation of the query.
     let prose = "word ".repeat(5000);
@@ -1119,7 +1123,7 @@ fn v28_parse_input_direct_over_cap_prose_searches_without_panic() {
 }
 
 // ---------------------------------------------------------------------
-// 0.32.1: userinfo helpers + shield_prune strictness
+// Userinfo helpers + shield_prune strictness
 // ---------------------------------------------------------------------
 
 use pico_core::core::ipc::{url_has_userinfo, userinfo_adoption_allowed};
@@ -1135,7 +1139,7 @@ fn url_has_userinfo_reads_the_authority_only() {
 
 #[test]
 fn userinfo_adoption_requires_an_exact_marker() {
-    // AUDIT 0.32.1 (P3-1): on_page_load is the second layer
+    // on_page_load is the second layer
     // behind the navigation handler. A credentialed URL may
     // be ADOPTED into tab state only when the navigation
     // handler recorded an exact expectation match for it —
@@ -1154,7 +1158,7 @@ fn userinfo_adoption_requires_an_exact_marker() {
 
 #[test]
 fn shield_prune_rejects_unknown_fields() {
-    // AUDIT 0.32.1 (P3-4): parse_shield_prune was the one
+    // parse_shield_prune was the one
     // report parser without deny_unknown_fields — its two
     // siblings (lite_chosen, shield_pruned) both reject.
     assert!(
@@ -1171,11 +1175,8 @@ fn shield_prune_rejects_unknown_fields() {
 
 #[test]
 fn shield_prune_paths_are_cut_at_query_and_fragment() {
-    // AUDIT 0.32.1 (P3-4): item paths are page-controlled
-    // text logged verbatim under a trusted-looking prefix.
-    // A JS property path never contains '?' or '#', so the
-    // path is cut there — a forged URL-with-query can no
-    // longer land in pico.log dressed as Shield telemetry.
+    // Item paths are page-controlled text logged verbatim
+    // under a trusted-looking prefix.
     let body = r#"{"kind":"shield_prune","items":[{"p":"https://x.example/a?code=SECRET#tok","n":1},{"p":"real.prop.path","n":2}]}"#;
     let items = parse_shield_prune(body).expect("well-formed");
     assert_eq!(items.len(), 2);
@@ -1184,13 +1185,8 @@ fn shield_prune_paths_are_cut_at_query_and_fragment() {
     assert_eq!(items[1].path, "real.prop.path");
 }
 
-// ---------------------------------------------------------------------------
-// 0.41.1 — Front E/F: envelope strictness, duplicate keys, prune drop
-// ---------------------------------------------------------------------------
-
 #[test]
 fn strict_envelope_id_enforces_version_and_boot_bounds() {
-    // AUDIT 0.41.1 (Front E F2).
     use pico_core::core::ipc::strict_envelope_id;
     let ok = serde_json::json!({"v": 1, "boot": "b1", "req": 7});
     assert_eq!(strict_envelope_id(&ok), Some(("b1".to_string(), 7)));
@@ -1208,7 +1204,6 @@ fn strict_envelope_id_enforces_version_and_boot_bounds() {
 
 #[test]
 fn duplicate_top_level_keys_are_detected() {
-    // AUDIT 0.41.1 (Front E F3).
     use pico_core::core::ipc::{json_object_has_duplicate_keys, parse_command};
     assert!(json_object_has_duplicate_keys(
         r#"{"action":"pause","action":"clear-all"}"#
@@ -1234,12 +1229,12 @@ fn duplicate_top_level_keys_are_detected() {
 
 #[test]
 fn web_origin_canonicalizes_ipv6_spellings() {
-    // AUDIT 0.41.3 (Front A F7): the expanded and
-    // compressed spellings of one IPv6 host are ONE
-    // origin — the host renders from the parsed
-    // Ipv6Addr, not the as-written literal. (No test
-    // pinned the long form before this change; the
-    // split was the bug, not a contract.)
+    // The expanded and compressed spellings of one
+    // IPv6 host are ONE origin — the host renders
+    // from the parsed Ipv6Addr, not the as-written
+    // literal. (No test pinned the long form before
+    // this change; the split was the bug, not a
+    // contract.)
     use pico_core::core::addr::{same_origin, web_origin};
     assert_eq!(
         web_origin("http://[0:0:0:0:0:0:0:1]/"),
@@ -1259,9 +1254,9 @@ fn web_origin_canonicalizes_ipv6_spellings() {
 
 #[test]
 fn shield_prune_drops_url_shaped_paths() {
-    // AUDIT 0.41.1 (Front F F1): a forged prune "path"
-    // carrying a full credentialed URL must never reach
-    // the log; genuine property paths still parse.
+    // A forged prune "path" carrying a full
+    // credentialed URL must never reach the log;
+    // genuine property paths still parse.
     use pico_core::core::ipc::parse_shield_prune;
     let forged = r#"{"kind":"shield_prune","items":[
         {"p":"https://user:pass@example.com/secret","n":3},
@@ -1274,7 +1269,7 @@ fn shield_prune_drops_url_shaped_paths() {
 
 #[test]
 fn shield_prune_drops_schemeless_credential_heads() {
-    // AUDIT 0.41.3 (Front C F2): credential-shaped heads
+    // Credential-shaped heads
     // with NO scheme slipped the `://` userinfo check —
     // bare, slash-prefixed and colon-bearing spellings
     // all carry the secret in the head segment.
@@ -1298,10 +1293,10 @@ fn shield_prune_drops_schemeless_credential_heads() {
 
 #[test]
 fn report_prefilters_are_structural_and_whitespace_tolerant() {
-    // AUDIT 0.41.3 (Front C F5): whitespace-variant
-    // bodies route exactly like compact ones; a kind
-    // that merely CONTAINS the word, or a non-object
-    // body, does not route at all.
+    // Whitespace-variant bodies route exactly like
+    // compact ones; a kind that merely CONTAINS the
+    // word, or a non-object body, does not route at
+    // all.
     use pico_core::core::ipc::{
         looks_like_lite_chosen, looks_like_shield_prune, looks_like_shield_pruned,
     };

@@ -1,4 +1,4 @@
-//! Downloads coordinator (0.34) — the pure, host-testable
+//! Downloads coordinator — the pure, host-testable
 //! state machine that owns downloads coordination: capture
 //! triage and tab fate, the cookie race, the notice
 //! machine, and command dispatch.
@@ -10,16 +10,13 @@
 //! pushes, shell opens, tab fates. Every decision that can
 //! be made without a window or a network lives here.
 //!
-//! THE DESIGN LAW (learned across the 0.32.x patch rounds
-//! and 0.33's WS1): decisions are made ONCE, at capture
-//! time, from capture-time facts. A tab's fate is decided
-//! by [`decide_tab_fate`] when the download is captured;
-//! at landing time the coordinator only REVALIDATES plain
-//! facts the app supplies (is the tab alive, is its
-//! navigation epoch still the capture epoch, is it the
-//! only tab now) — it never re-derives history from a live
-//! tab whose state the captured navigation itself may
-//! have polluted.
+//! A tab's fate is decided by [`decide_tab_fate`] when the
+//! download is captured; at landing time the coordinator only
+//! REVALIDATES plain facts the app supplies (is the tab alive,
+//! is its navigation epoch still the capture epoch, is it the
+//! only tab now) — it never re-derives history from a live tab
+//! whose state the captured navigation itself may have
+//! polluted.
 //!
 //! The coordinator talks to the download manager only
 //! through [`DlBackend`]; the app implements that trait
@@ -70,7 +67,7 @@ pub trait DlBackend {
     fn refresh_link(&self, id: u64, url: &str);
     /// Remove a task's record from the list.
     ///
-    /// MAPPING (flagged for integration): the 0.33 manager
+    /// MAPPING (flagged for integration): the manager
     /// has NO pure remove-record verb. The page's `remove`
     /// was served by `DownloadManager::cancel`, whose
     /// semantics are exactly the page's intent — a Complete
@@ -109,7 +106,7 @@ pub trait DlBackend {
 /// `DownloadView`, field for field. `status` is the core
 /// [`TaskStatus`]; in the serialized snapshot it renders
 /// through `TaskStatus::label()` — the page vocabulary
-/// ("done", not "complete") the 0.33 surfaces used.
+/// ("done", not "complete") the surfaces used.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DlTaskView {
     pub id: u64,
@@ -130,16 +127,15 @@ pub struct DlTaskView {
     pub retry_text: Option<String>,
     pub retry_pending: bool,
     pub refreshing: bool,
-    /// Live transfer rate in bytes/sec (0.35), mirrored
+    /// Live transfer rate in bytes/sec, mirrored
     /// field-for-field from the manager's `DownloadView`.
     pub speed_bps: Option<u64>,
-    /// Seconds left at the current rate (0.35), mirrored
+    /// Seconds left at the current rate, mirrored
     /// field-for-field from the manager's `DownloadView`.
     pub eta_secs: Option<u64>,
-    /// The task is owned by another live Pico process
-    /// (Polish F1/F20): shown read-only; every verb on it
-    /// is refused by the manager and the row renders no
-    /// action buttons.
+    /// The task is owned by another live Pico process:
+    /// shown read-only; every verb on it is refused by
+    /// the manager and the row renders no action buttons.
     pub foreign: bool,
 }
 
@@ -150,9 +146,6 @@ impl Serialize for DlTaskView {
         s.serialize_field("id", &self.id)?;
         s.serialize_field("name", &self.name)?;
         s.serialize_field("host", &self.host)?;
-        // The wire status is the core LABEL ("done" for
-        // Complete), exactly as app.rs's DownloadSnap and
-        // downloads_page_json rendered it in 0.33.
         s.serialize_field("status", &self.status.label())?;
         s.serialize_field("total", &self.total)?;
         s.serialize_field("downloaded", &self.downloaded)?;
@@ -203,33 +196,30 @@ pub enum NoticeKind {
 }
 
 impl NoticeKind {
-    /// The 0.33 wire/log spelling.
+    /// The wire/log spelling.
     pub fn label(self) -> &'static str {
         match self {
-            NoticeKind::Started => "started",
-            NoticeKind::Finished => "finished",
-            NoticeKind::Failed => "failed",
-            NoticeKind::Blocked => "blocked",
+            Self::Started => "started",
+            Self::Finished => "finished",
+            Self::Failed => "failed",
+            Self::Blocked => "blocked",
         }
     }
 }
 
 /// The newest download notice (the toast): born `open`,
 /// retired by expiry (seq-checked), a panel opening, or a
-/// click. Absorbs app.rs's `dl_notice` state (0.33).
+/// click. Absorbs app.rs's `dl_notice` state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Notice {
     pub seq: u64,
     pub kind: NoticeKind,
     pub name: String,
-    /// The refusal/failure reason, or — for a Finished
-    /// notice — the finished task's size text (0.33's
-    /// finished toast carries name + size).
     pub reason: Option<String>,
     pub open: bool,
 }
 
-/// The start page's Downloads card model (0.35.1): a pure
+/// The start page's Downloads card model: a pure
 /// reduction of the task views + the unseen-failed count
 /// into the ONE glance the card renders. The field names
 /// are FROZEN (serde snake_case, exactly as declared) —
@@ -252,7 +242,7 @@ pub struct DlCardView {
 impl DlCardView {
     /// The empty card: no tasks, nothing to say.
     pub fn empty() -> Self {
-        DlCardView {
+        Self {
             state: "empty".to_string(),
             count: 0,
             speed_bps: None,
@@ -270,7 +260,7 @@ impl Default for DlCardView {
     }
 }
 
-/// Reduce the task views to the card model (0.35.1). Pure:
+/// Reduce the task views to the card model. Pure:
 /// the same inputs always give the same card. Precedence,
 /// first match wins:
 ///
@@ -383,12 +373,9 @@ pub fn card_view(tasks: &[DlTaskView], failed_unseen: u32) -> DlCardView {
     }
 }
 
-/// The ONE downloads data shape (0.34): it replaces both
-/// the chrome snapshot's `downloads`/`downloads_notice`
-/// fields and the downloads page's init/push JSON. The
-/// field names are FROZEN — Worker 3's JS rebuild reads
-/// exactly these. 0.35.1 adds `card` (the start page's
-/// Downloads card model, [`DlCardView`]).
+/// The ONE downloads data shape: it replaces both the chrome
+/// snapshot's `downloads`/`downloads_notice` fields and the
+/// downloads page's init/push JSON.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct DlSnapshot {
     pub version: u64,
@@ -467,14 +454,11 @@ pub struct CaptureFacts {
     pub live_url: String,
     /// The URL the download was captured from.
     pub captured_url: String,
-    /// Every URL of the navigation being captured (0.35,
-    /// WS2): the navigation's initial target plus each
-    /// redirect hop, ending at `captured_url`. The app
-    /// assembles it from the tab's pending-navigation
-    /// record plus the live and captured URLs. A capture
-    /// that is not a navigation (a context-menu link)
-    /// carries `vec![captured_url]` alone, so the page
-    /// being read is never in it and its fate stays None.
+    /// The app assembles it from the tab's pending-navigation
+    /// record plus the live and captured URLs. A capture that
+    /// is not a navigation (a context-menu link) carries
+    /// `vec![captured_url]` alone, so the page being read is
+    /// never in it and its fate stays None.
     pub chain: Vec<String>,
     /// The history machine's current entry: the last page
     /// that actually committed.
@@ -512,26 +496,10 @@ pub enum TabFate {
     CloseTab,
 }
 
-/// Decide a captured tab's fate — the 0.33 decision matrix
-/// in its 0.35 chain form, delegated to the proven
+/// Decide a captured tab's fate — the decision matrix
+/// in its chain form, delegated to the proven
 /// `core::download::unwind_action` (its test matrix in
 /// `tests/download_tests.rs` is the contract):
-///
-/// - live ∉ chain → [`TabFate::None`] (through 0.34 this
-///   gate was the exact match live ≠ captured, which a
-///   redirected navigation could never pass: the tab's
-///   live URL is the pre-redirect hop, the captured URL
-///   is post-redirect);
-/// - a traversal is pending → [`TabFate::None`];
-/// - a real page is committed (∉ the chain) →
-///   [`TabFate::RestoreTo`] of it;
-/// - a chain member itself committed and a different,
-///   non-chain previous entry exists → [`TabFate::GoBack`]
-///   (a previous entry that is itself a chain member is
-///   a redirect hop, dropped before judging);
-/// - a chain member (or nothing) committed, origin
-///   Adopted and not the only tab → [`TabFate::CloseTab`];
-/// - otherwise → [`TabFate::ConvertToStart`].
 pub fn decide_tab_fate(f: &CaptureFacts) -> TabFate {
     let origin = match f.origin {
         CaptureOrigin::Adopted => UnwindOrigin::Adopted,
@@ -592,10 +560,6 @@ struct Capture {
     epoch: u64,
     fate: TabFate,
     uri: String,
-    /// The captured navigation's URL chain (0.35, WS2),
-    /// copied from the capture facts: the finish swallow
-    /// recognises a Finished for ANY member of it, not
-    /// only the post-redirect captured URI.
     chain: Vec<String>,
     suggested: String,
     referer: Option<String>,
@@ -625,50 +589,38 @@ pub struct Coordinator<B: DlBackend> {
     failed_unseen: u32,
     prev_views: Vec<DlTaskView>,
     prev_version: u64,
-    /// Startup restore is silent (0.33 rule — a restored
-    /// failed or finished task fires no toast). Seeded
-    /// `true` by `Coordinator::new` since 0.41.1 (Front D
-    /// D-1): the restored set is snapshotted at
-    /// construction, so the silent-startup branch is a
-    /// formality — the field stays so the drain logic
-    /// reads the same as the model it was proven against.
+    /// Seeded `true` by `Coordinator::new`: the
+    /// restored set is snapshotted at construction, so the
+    /// silent-startup branch is a formality — the field stays
+    /// so the drain logic reads the same as the model it was
+    /// proven against.
     started: bool,
-    /// Ids the coordinator has already accounted for
-    /// (0.41.0, Workstream D / F-1): seeded with every id
-    /// present at the silent startup call, then extended
-    /// with every id a later `backend_changed` has seen,
-    /// and with the ids of records the coordinator itself
-    /// creates already-final via `add_failed` (those carry
-    /// their own Blocked notice at creation, so a later
-    /// first sight must not notice them a second time).
     /// After startup, an id NOT in this set that appears
-    /// already Complete/Failed was born and finished
-    /// between two drains of the event loop — it counts
-    /// as newly final, exactly like a witnessed
-    /// transition. Ids are monotonic and never reused, so
-    /// the set only ever grows within a session.
+    /// already Complete/Failed was born and finished between
+    /// two drains of the event loop — it counts as newly final,
+    /// exactly like a witnessed transition. Ids are monotonic
+    /// and never reused, so the set only ever grows within a
+    /// session.
     seen_ids: HashSet<u64>,
 }
 
 impl<B: DlBackend> Coordinator<B> {
     pub fn new(backend: B, settings: DlSettings) -> Self {
-        // the startup snapshot
-        // is seeded HERE, at construction — not at the
-        // first `backend_changed`. The F-1 design modeled
-        // a silent startup drain, but production's first
-        // drain is the first DownloadsChanged EVENT, which
-        // can already carry a runtime-born task that
-        // finished before the event loop got to it; that
-        // task took the silent `first` branch and was
-        // seeded as seen, losing its notice permanently.
-        // The backend's tasks at construction are exactly
-        // the restored set (the manager loads before the
-        // coordinator exists), so seeding from it makes
-        // the restored/runtime distinction exact.
+        // The startup snapshot is seeded HERE, at construction —
+        // not at the first `backend_changed`. The born-failed
+        // design modeled a silent startup drain, but production's
+        // first drain is the first DownloadsChanged EVENT, which
+        // can already carry a runtime-born task that finished
+        // before the event loop got to it; that task took the
+        // silent `first` branch and was seeded as seen, losing
+        // its notice permanently. The backend's tasks at
+        // construction are exactly the restored set (the manager
+        // loads before the coordinator exists), so seeding from
+        // it makes the restored/runtime distinction exact.
         let prev_views = backend.views();
         let prev_version = backend.version();
         let seen_ids: HashSet<u64> = prev_views.iter().map(|v| v.id).collect();
-        Coordinator {
+        Self {
             backend,
             settings,
             captures: HashMap::new(),
@@ -695,15 +647,13 @@ impl<B: DlBackend> Coordinator<B> {
         self.settings
     }
 
-    /// Is a download capture MID-FLIGHT on `tab` (0.41.0,
-    /// Workstream C)? A capture is mid-flight while its
-    /// cookie race is still open (`AwaitingCookies`): the
-    /// capture record — and the tab fate it carries —
-    /// belongs to this process until it lands, so the
-    /// tab-move-to-new-Pico decision (`core::tabcmd`)
-    /// treats such a tab as not closable. A landed capture
-    /// record (kept only so the captured navigation's
-    /// Finished is swallowed) is NOT mid-flight.
+    /// A capture is mid-flight while its cookie race is still
+    /// open (`AwaitingCookies`): the capture record — and the
+    /// tab fate it carries — belongs to this process until it
+    /// lands, so the tab-move-to-new-Pico decision
+    /// (`core::tabcmd`) treats such a tab as not closable. A
+    /// landed capture record (kept only so the captured
+    /// navigation's Finished is swallowed) is NOT mid-flight.
     pub fn has_pending_capture(&self, tab: u64) -> bool {
         self.captures
             .values()
@@ -724,7 +674,7 @@ impl<B: DlBackend> Coordinator<B> {
     /// The current data shape, pulled fresh from the
     /// backend: `{version, tasks, active_count,
     /// failed_unseen, settings, notice, card}` — the card
-    /// (0.35.1) is reduced from the SAME views + unseen
+    /// is reduced from the SAME views + unseen
     /// count this snapshot carries, so it can never
     /// disagree with them.
     pub fn snapshot(&self) -> DlSnapshot {
@@ -755,16 +705,11 @@ impl<B: DlBackend> Coordinator<B> {
     /// (phase Landed) so the captured navigation's
     /// Finished is swallowed like an accepted capture's.
     ///
-    /// ACCEPT: the capture is stored as AwaitingCookies
-    /// and the ONLY effect is the fate-decided log line
-    /// (0.35, WS2 — no silent fates) — the app starts the
-    /// cookie fetch + timer and answers with
-    /// [`Coordinator::cookies_arrived`] /
-    /// [`Coordinator::cookies_timeout`]. When the app
-    /// already knows cookies cannot apply (cross-site, per
+    /// When the app already knows cookies cannot apply
+    /// (cross-site, per
     /// `core::download::cookie_capture_allowed`), it calls
-    /// `cookies_arrived` immediately with an empty vec;
-    /// the coordinator itself fetches nothing.
+    /// `cookies_arrived` immediately with an empty vec; the
+    /// coordinator itself fetches nothing.
     ///
     /// Returns the capture token (minted here, from 1) —
     /// the app hands it back to the cookie answers — plus
@@ -779,28 +724,17 @@ impl<B: DlBackend> Coordinator<B> {
     ) -> (u64, Vec<DlEffect>) {
         let token = self.next_token;
         self.next_token = self.next_token.saturating_add(1).max(1);
-        // The stored chain and the fate decision must see
-        // the SAME chain (0.35, WS2): the facts' chain is
-        // normalized once, here — an empty chain becomes
-        // the captured URL alone, and a chain missing the
-        // captured URL gains it (it is the navigation's
-        // final hop by definition). The decision is NOT
-        // widened anywhere else: the live URL is never
-        // added, so a non-navigation capture (context
-        // menu, live = the page being read) still refuses.
+        // The decision is NOT widened anywhere else: the live
+        // URL is never added, so a non-navigation capture
+        // (context menu, live = the page being read) still
+        // refuses.
         let mut facts = facts;
         if !facts.chain.contains(&facts.captured_url) {
             facts.chain.push(facts.captured_url.clone());
         }
         let fate = decide_tab_fate(&facts);
-        // No silent fates (0.35, WS2): EVERY capture emits
-        // exactly one fate-decided line at capture time, in
-        // the same shape — through 0.34 a None fate was
-        // silent (`fate_step` returns an empty vec for it),
-        // so a field log showed a download task and no fate
-        // line at all for exactly the captures whose tab
-        // was left wedged. The line names no URL (a
-        // RestoreTo fate is named by kind alone).
+        // The line names no URL (a RestoreTo fate is named by
+        // kind alone).
         let fate_effect = DlEffect::Log(format!(
             "download capture {token}: fate decided {}",
             fate_name(&fate)
@@ -821,7 +755,7 @@ impl<B: DlBackend> Coordinator<B> {
                         Some(suggested.as_str())
                     };
                     let id = self.backend.add_failed(&uri, suggested_opt, reason);
-                    // F-1 (0.41.0 WS-D): this record is born
+                    // This record is born
                     // Failed and already noticed (Blocked,
                     // below) — mark it seen so its first
                     // `backend_changed` sight is not counted
@@ -844,7 +778,7 @@ impl<B: DlBackend> Coordinator<B> {
                         token,
                         tab,
                         epoch: facts.nav_epoch,
-                        fate: fate.clone(),
+                        fate,
                         uri,
                         chain: facts.chain.clone(),
                         suggested,
@@ -967,14 +901,7 @@ impl<B: DlBackend> Coordinator<B> {
         effects
     }
 
-    /// A tab's navigation Finished. Returns true (swallow
-    /// the event whole — no commit, no error state) iff a
-    /// capture record exists for `tab` whose captured
-    /// navigation's CHAIN contains `uri` (0.35, WS2 —
-    /// through 0.34 only the captured URI itself matched,
-    /// so a Finished carrying the live Source at
-    /// completion, or an intermediate hop, could miss the
-    /// swallow in the mirror direction of the fate gate):
+    /// A tab's navigation Finished.
     ///
     /// - a Landed record swallows once and is dropped;
     /// - an AwaitingCookies record swallows its FIRST
@@ -1021,13 +948,8 @@ impl<B: DlBackend> Coordinator<B> {
     // -- notice machine --------------------------------------------------
 
     fn set_notice(&mut self, kind: NoticeKind, name: String, reason: Option<String>) {
-        // 0.35 (WS5): an open, unseen Failed notice is
-        // sticky — a Started / Finished / Blocked notice
-        // must not silently bury it (through 0.34 every
-        // set_notice overwrote the single slot, so the
-        // failure the user never saw vanished under the
-        // next routine toast). A Failed notice replaces
-        // anything, including another Failed notice.
+        // A Failed notice replaces anything, including another
+        // Failed notice.
         if kind != NoticeKind::Failed {
             if let Some(current) = &self.notice {
                 if current.open && current.kind == NoticeKind::Failed {
@@ -1055,14 +977,9 @@ impl<B: DlBackend> Coordinator<B> {
         }
     }
 
-    /// Retire the open notice UNLESS it is a Failed one
-    /// (0.35, WS5): the guarded retire for panel open/close
-    /// paths in the app (closing panels, opening Teleport
-    /// or the palette) — those gestures are not the user
-    /// looking at the failure, so an unseen Failed notice
-    /// survives them. Genuine exits (notice click,
-    /// DismissNotice, panel_opened, page_visited, expiry)
-    /// keep the hard `retire_notice`.
+    /// Genuine exits (notice click, DismissNotice,
+    /// panel_opened, page_visited, expiry) keep the hard
+    /// `retire_notice`.
     pub fn retire_notice_unless_failed(&mut self) -> Vec<DlEffect> {
         if let Some(notice) = &self.notice {
             if notice.open && notice.kind == NoticeKind::Failed {
@@ -1080,30 +997,14 @@ impl<B: DlBackend> Coordinator<B> {
     /// views + version and diffs them against the previous
     /// views:
     ///
-    /// - a task newly Done (from Queued/Downloading/
-    ///   Paused) → a Finished notice (name + size text);
-    /// - a task newly Failed-and-final (not
-    ///   `retry_pending`) → a Failed notice and
-    ///   `failed_unseen += 1`. "Newly final" includes a
-    ///   task that was Failed with a retry pending and is
-    ///   now Failed without one (its retries ran out);
-    /// - the FIRST call after construction is silent
-    ///   (startup restore — 0.33 rule), whatever it holds.
-    ///
-    /// F-1 (0.41.0 WS-D): after startup, a task whose id
-    /// has never been seen (not in `seen_ids`, no entry
-    /// in `prev_views`) and which is ALREADY Complete or
-    /// Failed-and-final at its first sight was born and
-    /// finished between two drains of the event loop —
-    /// the manager's notify for its creation and for its
-    /// transition both read the same live final state.
+    /// After startup, a task whose id has never been seen
+    /// (not in `seen_ids`, no entry in `prev_views`) and which
+    /// is ALREADY Complete or Failed-and-final at its first
+    /// sight was born and finished between two drains of the
+    /// event loop — the manager's notify for its creation and
+    /// for its transition both read the same live final state.
     /// It counts as newly final, with exactly the normal
-    /// transition's toast + badge rules. (Through 0.40.3
-    /// the `None => false` arms below silently dropped
-    /// exactly those fast downloads.) Ids the coordinator
-    /// itself created already-final via `add_failed` are
-    /// pre-marked seen at creation, so they never take
-    /// this path — their Blocked notice already spoke.
+    /// transition's toast + badge rules.
     ///
     /// Any views/version change pushes both surfaces; a
     /// notice change rides the same pushes.
@@ -1113,20 +1014,13 @@ impl<B: DlBackend> Coordinator<B> {
         let first = !self.started;
         self.started = true;
         if !first {
-            // the notice is
-            // chosen ONCE per drain, after the loop.
-            // Through 0.41.0 each newly-final task called
-            // set_notice as the loop walked the views
-            // newest-first, so when two tasks finalized in
-            // one drain the LAST call — the OLDEST task —
-            // won the single toast slot and the newer
-            // task's toast never existed. The badge count
-            // was always per-task and stays so; the toast
-            // now names the NEWEST task of the winning
-            // kind, and a Failed still outranks a Finished
-            // (the 0.35 WS5 stickiness law, preserved: the
-            // single set_notice call below applies it
-            // against any notice already open).
+            // The notice is chosen ONCE per drain, after the
+            // loop. The badge count was always per-task and
+            // stays so; the toast now names the NEWEST task of
+            // the winning kind, and a Failed still outranks a
+            // Finished (the WS5 stickiness law, preserved: the
+            // single set_notice call below applies it against
+            // any notice already open).
             let mut finished_pick: Option<&DlTaskView> = None;
             let mut failed_pick: Option<&DlTaskView> = None;
             for view in &views {
@@ -1197,7 +1091,7 @@ impl<B: DlBackend> Coordinator<B> {
 
     /// The notice's display window ended. Closes the
     /// current notice iff `seq` matches it (an older timer
-    /// must never retire a newer notice — the 0.33 rule).
+    /// must never retire a newer notice — the rule).
     pub fn notice_expired(&mut self, seq: u64) -> Vec<DlEffect> {
         let matches = self.notice.as_ref().is_some_and(|n| n.seq == seq && n.open);
         if matches && self.retire_notice() {
@@ -1217,12 +1111,6 @@ impl<B: DlBackend> Coordinator<B> {
         }
     }
 
-    /// The downloads page was visited: every failed task
-    /// counts as seen, and an open notice retires (0.35,
-    /// WS5 — the page IS the failure list, so visiting it
-    /// is a legitimate exit for even a Failed notice; the
-    /// app-side comments claimed this through 0.34 but the
-    /// retire never happened here).
     pub fn page_visited(&mut self) -> Vec<DlEffect> {
         let retired = self.retire_notice();
         if self.failed_unseen > 0 {
@@ -1271,15 +1159,15 @@ impl<B: DlBackend> Coordinator<B> {
                 pushes()
             }
             DlCommand::Resume(id) => {
-                // a record the
-                // coordinator created already-final (Blocked)
-                // was marked seen at creation — that mark
-                // spoke for the BLOCKED failure only. A
-                // restart begins a new attempt whose final
-                // state is a new event: clear the mark, or
-                // an undrained restart→refinalize cycle can
-                // never take the first-sight path again and
-                // its notice is lost.
+                // A record the coordinator created
+                // already-final (Blocked) was marked seen at
+                // creation — that mark spoke for the BLOCKED
+                // failure only. A restart begins a new
+                // attempt whose final state is a new event:
+                // clear the mark, or an undrained
+                // restart→refinalize cycle can never take the
+                // first-sight path again and its notice is
+                // lost.
                 self.seen_ids.remove(&id);
                 self.backend.resume(id);
                 pushes()
@@ -1289,15 +1177,15 @@ impl<B: DlBackend> Coordinator<B> {
                 pushes()
             }
             DlCommand::Restart(id) => {
-                // see Resume.
+                // See Resume.
                 self.seen_ids.remove(&id);
                 self.backend.restart(id);
                 pushes()
             }
             DlCommand::Refresh(id, url) => {
-                // a refresh
-                // also begins a new attempt — same
-                // seen-mark clearing as Restart/Resume.
+                // A refresh also begins a new attempt —
+                // same seen-mark clearing as
+                // Restart/Resume.
                 self.seen_ids.remove(&id);
                 self.backend.refresh_link(id, &url);
                 pushes()
@@ -1348,7 +1236,7 @@ impl<B: DlBackend> Coordinator<B> {
                     Some(id) => self
                         .backend
                         .completed_path(id)
-                        .and_then(|p| p.parent().map(|parent| parent.to_path_buf()))
+                        .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
                         .unwrap_or_else(|| self.backend.downloads_dir()),
                     None => self.backend.downloads_dir(),
                 };
@@ -1374,7 +1262,7 @@ impl<B: DlBackend> Coordinator<B> {
                 ))];
                 if !url.trim().is_empty() {
                     let id = self.backend.add_failed(&url, None, reason);
-                    // F-1: born-Failed and already noticed
+                    // Born-Failed and already noticed
                     // (Blocked) — mark seen, as in the
                     // capture reject path.
                     if let Some(id) = id {
@@ -1441,10 +1329,6 @@ fn persist_then_pushes(settings: DlSettings) -> Vec<DlEffect> {
     ]
 }
 
-/// A fate's name for the capture-time fate-decided log
-/// line (0.35, WS2): the variant name alone — a RestoreTo
-/// fate's URL is deliberately NOT part of it (the line
-/// carries no URLs at all).
 fn fate_name(fate: &TabFate) -> &'static str {
     match fate {
         TabFate::None => "None",
@@ -1476,13 +1360,6 @@ fn suggested_or_host(suggested: &str, url: &str) -> String {
 /// - a CloseTab fate on what is NOW the only tab →
 ///   ConvertToStart (a window never ends with zero tabs);
 /// - otherwise the capture-time fate executes.
-///
-/// the only-tab conversion
-/// used to be SILENT — the fate changed shape with no log
-/// line naming why. It now emits its Log line BEFORE the
-/// ExecuteFate effect, so this step returns a Vec (it was
-/// an Option through 0.34): drops and plain executions
-/// are one-element vectors, the conversion is two.
 fn fate_step(capture: &Capture, facts: &LandingFacts) -> Vec<DlEffect> {
     if capture.fate == TabFate::None {
         return Vec::new();
@@ -1537,8 +1414,8 @@ mod tests {
             live_url: live.to_string(),
             captured_url: FILE.to_string(),
             chain: vec![FILE.to_string()],
-            committed_url: committed.map(|s| s.to_string()),
-            prev_url: prev.map(|s| s.to_string()),
+            committed_url: committed.map(std::string::ToString::to_string),
+            prev_url: prev.map(std::string::ToString::to_string),
             origin,
             only_tab,
             traversal_pending: traversal,
@@ -1673,11 +1550,6 @@ mod tests {
 
     #[test]
     fn fate_closes_an_adopted_tab_through_a_redirect_chain() {
-        // 0.35, WS2 — his exact shape at the matrix level:
-        // the tab's live URL is the PRE-redirect hop, the
-        // captured URL is the POST-redirect final, and the
-        // chain carries both. The pre-0.35 exact-match gate
-        // decided None here; the chain gate closes.
         const HOP: &str = "https://dl2.example.com/get/tool.rar";
         let mut f = facts(HOP, None, None, CaptureOrigin::Adopted, false, false);
         f.chain = vec![HOP.to_string(), FILE.to_string()];
@@ -1796,13 +1668,13 @@ mod tests {
         assert_eq!(
             json["tasks"][0]["speed_bps"],
             serde_json::Value::Null,
-            "0.35: the producer fields ride the snapshot under exactly these names"
+            "the producer fields ride the snapshot under exactly these names"
         );
         assert_eq!(json["tasks"][0]["eta_secs"], serde_json::Value::Null);
         assert_eq!(json["notice"]["kind"], "finished");
         assert_eq!(json["notice"]["seq"], 1);
         assert_eq!(json["notice"]["open"], true);
-        // 0.35.1: the card rides the snapshot under exactly
+        // The card rides the snapshot under exactly
         // these snake_case names — pinned here for the
         // empty case (the literal above carries the empty
         // card).
@@ -1815,7 +1687,7 @@ mod tests {
         assert_eq!(json["card"]["unseen"], false);
     }
 
-    // -- card_view (0.35.1) ---------------------------------------------
+    // -- card_view ---------------------------------------------
 
     fn card_task(
         name: &str,

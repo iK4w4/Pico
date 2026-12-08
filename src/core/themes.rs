@@ -1,18 +1,5 @@
-//! The theme system (Workstream A; extended
-//! 0.31): sixteen user-supplied palettes, ONE role mapping,
-//! ONE derivation.
-//!
-//! Through v26 the UI carried exactly one palette (the violet
-//! D8 set) hand-written into `assets/style.css` as two
-//! `[data-theme]` blocks. The user then supplied NINE palettes
-//! (screenshots of the @uiuxaadi stack cards, hexes read from
-//! the images) and asked for all of them as switchable themes,
-//! with Forest — the first card of the set — as the new
-//! default theme. 0.31 added seven more cards (the light-
-//! anchored set; mapping addendum below).
-//!
 //! A theme here is DATA, not CSS: [`PALETTES`] holds the six
-//! hexes per palette in stack order, and [`derive`] turns a
+//! hexes per palette in stack order, and [`derive()`] turns a
 //! palette + mode into the full design-token set by the single
 //! documented mapping below. [`themes_css`] renders every
 //! palette × mode into `[data-palette="…"][data-theme="…"]`
@@ -32,84 +19,34 @@
 //!   slot 6  dual       → per-palette override (see below)
 //!
 //! SLOT 6 is an accent-2 (orange/gold/coral/pink) in six stacks
-//! and a slate in three (Forest, Violet, Bronze). The override
-//! is one column of the table ([`Slot6::Accent2`] /
-//! [`Slot6::Slate`]): an Accent2 slot 6 feeds `--glow-soft`
-//! AND the theme's `--danger` step (a hot color the user
-//! picked is a better danger than an imported red); a Slate
-//! slot 6 becomes the well/inset tint, and danger falls back
-//! to the standing semantic hue class (a red stepped in-family
-//! for AA, the pre-v27 exception rule). `--ok` / `--warn` are
-//! the same standing-hue class in every theme.
-//! (slot 6 and slot 3 used to also be emitted
-//! as the `--accent2` / `--accent-strong` tokens. Nothing in
-//! any stylesheet consumed either — and accent-strong was
-//! unstepped, an AA trap documented as "fills". Both tokens
-//! are gone; the values live on inside the derivation.)
+//! and a slate in three (Forest, Violet, Bronze). `--ok` /
+//! `--warn` are the same standing-hue class in every theme.
+//! Nothing in any stylesheet consumed either — and
+//! accent-strong was unstepped, an AA trap documented as
+//! "fills".
 //!
-//! 0.31 ADDENDUM — SEVEN MORE CARDS, LIGHT-ANCHORED: the user
-//! supplied seven further @uiuxaadi cards (sixteen palettes
-//! total). These cards differ from the v27 set in two ways:
-//! they NAME their roles (Primary / Accent / Secondary /
-//! Surface / Background, plus a Muted on the slate card), and
-//! they are light-anchored ramps — one deep color, then a
-//! vivid accent, then pale tints down to near-white. The
-//! mapping into the six slots (one mapping, all seven):
-//!   slot 1 = the card's Primary (deep base / light ink)
-//!   slot 2 = DERIVED: mix(Primary → Accent, 0.35). The one
-//!            rung the light-anchored cards don't carry (their
-//!            stacks jump from Primary straight to the vivid
-//!            Accent); derived from the card's own two deep
-//!            colors with the same mix() the derivation uses,
-//!            pinned as a literal and re-checked by a test
-//!            against the recipe.
-//!   slot 3 = the card's Accent (the saturated workhorse:
-//!            light-mode accent/muted, stepped in-hue to AA)
-//!   slot 4 = the card's Secondary (the pale in-family tint:
-//!            dark-mode accent/faint — the same role slot 4
-//!            plays for the v27 palettes)
-//!   slot 5 = the card's Surface (dark-mode text; light-mode
-//!            material base). The card's Background is NOT a
-//!            slot: Pico's one-material law makes --bg ==
-//!            --surface, so the card's Background/Surface
-//!            pair collapses to its Surface rung.
-//!   slot 6 = Slate class for all seven (no card carries a
-//!            hot second accent): Mist Slate's own Muted
-//!            (#C5BAC4 — the one card that ships a sixth
-//!            color); for the other six, DERIVED:
-//!            mix(Secondary → Surface, 0.50), a muted
-//!            mid-pale in-family tone, pinned + recipe-tested
-//!            like slot 2. Danger falls back to the standing
-//!            red hue class, as for Forest/Violet/Bronze.
-//! All hexes below were read from the seven uploaded images
-//! and verified slot-by-slot against the parent's
-//! transcription — the two agreed on every slot, so no
-//! image-vs-transcription correction was needed. (File order
-//! is not palette order: photo_7 = Deep Teal, photo_1 = Mist
+//! These cards differ from the set in two ways: they NAME their
+//! roles (Primary / Accent / Secondary / Surface / Background,
+//! plus a Muted on the slate card), and they are light-anchored
+//! ramps — one deep color, then a vivid accent, then pale tints
+//! down to near-white. The one rung the light-anchored cards
+//! don't carry (their stacks jump from Primary straight to the
+//! vivid Accent); derived from the card's own two deep colors
+//! with the same mix() the derivation uses, pinned as a literal
+//! and re-checked by a test against the recipe. slot 3 = the
+//! card's Accent (the saturated workhorse: light-mode
+//! accent/muted, stepped in-hue to AA) slot 4 = the card's
+//! Secondary (the pale in-family tint: dark-mode accent/faint —
+//! the same role slot 4 plays for the palettes) slot 5 = the
+//! card's Surface (dark-mode text; light-mode material base).
+//! Danger falls back to the standing red hue class, as for
+//! Forest/Violet/Bronze. All hexes below were read from the
+//! seven uploaded images and verified slot-by-slot against the
+//! parent's transcription — the two agreed on every slot, so no
+//! image-vs-transcription correction was needed. (File order is
+//! not palette order: photo_7 = Deep Teal, photo_1 = Mist
 //! Slate, photo_2 = Lavender, photo_3 = Royal Blue, photo_4 =
 //! Tangerine, photo_5 = Amethyst, photo_6 = Rose.)
-//!
-//! DERIVATION (deterministic; the test suite re-runs it):
-//! - DARK: surface = slot 1 verbatim (the D8 law: the base is
-//!   not lifted); raised = mix(slot 1 → slot 2, 0.50); text =
-//!   slot 5; muted = mix(slot 5 → slot 4, 0.30); faint/accent =
-//!   slot 4. Text-class tokens (text,
-//!   muted, faint, accent, danger) are stepped in HSL lightness
-//!   toward white until they hold 4.5:1 on the surface (in
-//!   practice only a few move, and only within their hue).
-//! - LIGHT: surface = mix(slot 5 → white, 0.30); raised = one
-//!   more tint step; text = slot 1; muted/accent = slot 3;
-//!   faint = mix(slot 1 → surface, 0.42); text-class tokens
-//!   stepped toward black to the same 4.5:1.
-//! - `--accent-text` is whichever of slot 1 / slot 5 / white
-//!   contrasts best on the accent.
-//! - Shadow tints, focus tints, feather shade and backdrop are
-//!   rgba() of palette colors at the alphas v26 pinned.
-//! - `--glow` / `--glow-soft` (the v27 futuristic layer) are
-//!   box-shadow values built from the theme's OWN accent (and
-//!   accent-2): the glow can never be a foreign color. Light
-//!   mode carries a reduced alpha — glow on a pale material
-//!   reads as haze, not neon.
 //!
 //! RAISED PAIRINGS: text-class tokens are
 //! stepped for AA on the SURFACE, not on `--raised`. The one
@@ -130,30 +67,21 @@ pub struct Rgb {
 }
 
 impl Rgb {
-    pub fn from_hex(s: &str) -> Rgb {
-        // The palette table's literals are pinned by tests, so
-        // a malformed literal is a bug the suite catches, never
-        // a runtime case. the function is
-        // total anyway — a short string used to panic on the
-        // byte indexing; it yields black instead.
-        if s.len() < 7 {
+    /// Parse `#RRGGBB`. Anything else is black, so a bad
+    /// palette entry shows up as an obvious color instead of
+    /// a half-parsed one.
+    pub fn from_hex(s: &str) -> Self {
+        let Some(hex) = s.strip_prefix('#') else {
+            return BLACK;
+        };
+        if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             return BLACK;
         }
-        fn nib(b: &[u8], i: usize) -> u8 {
-            let c = b[i] as char;
-            match c {
-                '0'..='9' => (c as u8) - b'0',
-                'a'..='f' => (c as u8) - b'a' + 10,
-                'A'..='F' => (c as u8) - b'A' + 10,
-                _ => 0,
-            }
-        }
-        let b = s.as_bytes();
-        // `s` is "#RRGGBB".
-        Rgb {
-            r: nib(b, 1) * 16 + nib(b, 2),
-            g: nib(b, 3) * 16 + nib(b, 4),
-            b: nib(b, 5) * 16 + nib(b, 6),
+        let ch = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).unwrap_or(0);
+        Self {
+            r: ch(0),
+            g: ch(2),
+            b: ch(4),
         }
     }
 
@@ -163,11 +91,13 @@ impl Rgb {
 
     /// Linear mix toward `other` by `t` (0 = self, 1 = other),
     /// per channel in sRGB space — the same "mix of two palette
-    /// colors" operation the v26 hand-written CSS documented.
-    pub fn mix(&self, other: Rgb, t: f64) -> Rgb {
+    /// colors" operation the hand-written CSS documented.
+    pub fn mix(&self, other: Self, t: f64) -> Self {
         let t = t.clamp(0.0, 1.0);
-        let ch = |a: u8, b: u8| -> u8 { (a as f64 + (b as f64 - a as f64) * t).round() as u8 };
-        Rgb {
+        let ch = |a: u8, b: u8| -> u8 {
+            (f64::from(a) + (f64::from(b) - f64::from(a)) * t).round() as u8
+        };
+        Self {
             r: ch(self.r, other.r),
             g: ch(self.g, other.g),
             b: ch(self.b, other.b),
@@ -177,8 +107,8 @@ impl Rgb {
     /// WCAG relative luminance.
     pub fn luminance(&self) -> f64 {
         let f = |c: u8| -> f64 {
-            let s = c as f64 / 255.0;
-            // WCAG 2.2 threshold (research 08 G4): 0.04045,
+            let s = f64::from(c) / 255.0;
+            // WCAG 2.2 threshold: 0.04045,
             // aligned from the pre-2021 0.03928. For 8-bit
             // channels the two are indistinguishable — no
             // k/255 falls between them (k=10 is below both,
@@ -194,7 +124,7 @@ impl Rgb {
     }
 
     /// WCAG contrast ratio against another color (1.0–21.0).
-    pub fn contrast(&self, other: Rgb) -> f64 {
+    pub fn contrast(&self, other: Self) -> f64 {
         let (a, b) = (self.luminance(), other.luminance());
         let (hi, lo) = if a >= b { (a, b) } else { (b, a) };
         (hi + 0.05) / (lo + 0.05)
@@ -202,9 +132,9 @@ impl Rgb {
 
     fn to_hsl(self) -> (f64, f64, f64) {
         let (r, g, b) = (
-            self.r as f64 / 255.0,
-            self.g as f64 / 255.0,
-            self.b as f64 / 255.0,
+            f64::from(self.r) / 255.0,
+            f64::from(self.g) / 255.0,
+            f64::from(self.b) / 255.0,
         );
         let max = r.max(g).max(b);
         let min = r.min(g).min(b);
@@ -228,7 +158,7 @@ impl Rgb {
         ((h + 360.0) % 360.0, s, l)
     }
 
-    fn from_hsl(h: f64, sat: f64, l: f64) -> Rgb {
+    fn from_hsl(h: f64, sat: f64, l: f64) -> Self {
         let h = ((h % 360.0) + 360.0) % 360.0;
         let c = (1.0 - (2.0 * l - 1.0).abs()) * sat;
         let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
@@ -242,7 +172,7 @@ impl Rgb {
             _ => (c, 0.0, x),
         };
         let ch = |v: f64| -> u8 { ((v + m) * 255.0).round().clamp(0.0, 255.0) as u8 };
-        Rgb {
+        Self {
             r: ch(r),
             g: ch(g),
             b: ch(b),
@@ -252,18 +182,18 @@ impl Rgb {
     /// Step HSL lightness by `dl` (hue and saturation fixed —
     /// an in-family step, the only adjustment the AA discipline
     /// is allowed).
-    pub fn step_lightness(&self, dl: f64) -> Rgb {
+    pub fn step_lightness(&self, dl: f64) -> Self {
         let (h, s, l) = self.to_hsl();
-        Rgb::from_hsl(h, s, (l + dl).clamp(0.0, 1.0))
+        Self::from_hsl(h, s, (l + dl).clamp(0.0, 1.0))
     }
 
     /// A color of a standing hue (the semantic exception class:
     /// ok/warn/danger when the palette supplies none), at the
     /// lightness that holds `target` contrast on `bg`.
-    fn standing(h: f64, s: f64, bg: Rgb, target: f64, lighten: bool) -> Rgb {
+    fn standing(h: f64, s: f64, bg: Self, target: f64, lighten: bool) -> Self {
         let mut l = 0.45;
         for _ in 0..40 {
-            let c = Rgb::from_hsl(h, s, l);
+            let c = Self::from_hsl(h, s, l);
             if c.contrast(bg) >= target {
                 return c;
             }
@@ -272,14 +202,10 @@ impl Rgb {
                 break;
             }
         }
-        Rgb::from_hsl(h, s, l.clamp(0.02, 0.98))
+        Self::from_hsl(h, s, l.clamp(0.02, 0.98))
     }
 }
 
-/// Step `color` in lightness (toward white when `lighten`,
-/// toward black otherwise) until it holds `target` contrast
-/// on `bg`, at most 16 steps of 0.03. Returns the color
-/// unchanged when it already passes — most palette colors do.
 fn ensure_contrast(color: Rgb, bg: Rgb, target: f64, lighten: bool) -> Rgb {
     let mut c = color;
     for _ in 0..16 {
@@ -303,9 +229,6 @@ fn rgba(c: Rgb, alpha: f64) -> String {
 }
 
 fn trim_alpha(a: f64) -> String {
-    // Stable two-decimal rendering (0.55, 0.3 → "0.3"): the CSS
-    // is string-compared by tests against re-derivation, so the
-    // float formatting must be deterministic.
     let s = format!("{a:.2}");
     s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
@@ -344,14 +267,10 @@ const fn pal(
     }
 }
 
-/// The sixteen palettes, in the order the user supplied
-/// them (the v27 nine first, then the 0.31 seven). Hexes are
-/// the TEXT values read from his images — they govern over
-/// any pixel sampling of the screenshots. For the 0.31
-/// seven, slots 2 (all) and 6 (six of seven) are derived
-/// literals per the 0.31 addendum at the top of this file;
-/// the recipe test pins them against the derivation's own
-/// mix(), so a hand-slip in a literal fails the suite.
+/// The sixteen palettes, in the order the user supplied them
+/// (the nine first, then the seven). Hexes are the TEXT values
+/// read from his images — they govern over any pixel sampling
+/// of the screenshots.
 pub const PALETTES: &[Palette] = &[
     pal(
         "forest",
@@ -425,7 +344,7 @@ pub const PALETTES: &[Palette] = &[
         ],
         Slot6::Slate,
     ),
-    // The 0.31 seven (light-anchored cards; mapping in the
+    // The seven (light-anchored cards; mapping in the
     // addendum at the top of this file). Slot order here is
     // the SLOT order, not the card order: [Primary, derived
     // raised rung, Accent, Secondary, Surface, slot 6].
@@ -489,13 +408,9 @@ pub const PALETTES: &[Palette] = &[
 
 /// The default palette for a fresh install (the user's "use
 /// this as the new theme": the first card of his set). Existing
-/// installs are migrated TO it on the v27 first run as well —
+/// installs are migrated TO it on the first run as well —
 /// see `core::state` and for the resolved rule.
 pub const DEFAULT_PALETTE_ID: &str = "forest";
-// a LEGACY_PALETTE_ID constant ("violet")
-// used to sit here; nothing referenced it — the pre-v27 palette
-// is simply the "violet" entry of PALETTES, one click away in
-// the picker like any other.
 
 pub fn palette_by_id(id: &str) -> Option<&'static Palette> {
     PALETTES.iter().find(|p| p.id == id)
@@ -556,11 +471,8 @@ fn best_on(bg: Rgb, candidates: &[Rgb]) -> Rgb {
     best
 }
 
-/// Polish A1: the smallest alpha at or above the historic
-/// base (0.55 dark / 0.50 light), in 0.05 steps up to fully
-/// opaque, whose accent-over-surface composite holds 3:1
-/// against the surface. The accent itself is stepped to
-/// >=4.5:1 as a solid, so a qualifying alpha always exists.
+/// The accent itself is stepped to >=4.5:1 as a solid, so a
+/// qualifying alpha always exists.
 fn focus_outline_alpha(accent: Rgb, surface: Rgb, dark: bool) -> f64 {
     let base = if dark { 0.55 } else { 0.50 };
     let mut a = base;
@@ -637,7 +549,7 @@ pub fn derive(p: &Palette, dark: bool) -> Vec<(&'static str, String)> {
         backdrop = rgba(s2, 0.38);
         glow_alpha = 0.22;
     }
-    // like --on-danger below, the best
+    // Like --on-danger below, the best
     // candidate is stepped in its own direction until it
     // holds AA on the accent. Today every candidate already
     // passes (empirical minimum 4.82:1), so this is a no-op
@@ -652,7 +564,7 @@ pub fn derive(p: &Palette, dark: bool) -> Vec<(&'static str, String)> {
         aa,
         accent_text_cand.luminance() > accent.luminance(),
     );
-    // the foreground for content sitting ON
+    // The foreground for content sitting ON
     // the danger color (the close button's hover paints the
     // glyph on --danger). Chrome used a hard-coded white,
     // which fails contrast on the light danger steps (Indigo
@@ -666,14 +578,11 @@ pub fn derive(p: &Palette, dark: bool) -> Vec<(&'static str, String)> {
         aa,
         on_danger_cand.luminance() > danger.luminance(),
     );
-    // REMASTER (03-F2): the foreground for content sitting ON
-    // the warn color (the failed-downloads badge). The badge
-    // used to hard-code white, which fails AA on warn in
-    // every dark theme (warn is stepped for AA against the
-    // surface, not for white text on itself). Derived like
-    // on-danger: whichever of black / white contrasts better
-    // on this theme's warn, stepped in its own direction
-    // until it holds AA on warn.
+    // The foreground for content sitting ON the warn color
+    // (the failed-downloads badge). Derived like on-danger:
+    // whichever of black / white contrasts better on this
+    // theme's warn, stepped in its own direction until it
+    // holds AA on warn.
     let on_warn_cand = best_on(warn, &[BLACK, WHITE]);
     let on_warn = ensure_contrast(
         on_warn_cand,
@@ -686,17 +595,13 @@ pub fn derive(p: &Palette, dark: bool) -> Vec<(&'static str, String)> {
     } else {
         rgba(s1, 0.14)
     };
-    // the text-selection tint for the shell's
-    // inputs (the address bar above all — through 0.32.2 a
-    // selected URL painted the OS default: a solid blue
-    // block with white text, foreign to every palette). The
-    // tint is the theme's OWN accent at the largest alpha
-    // whose composite over the surface still keeps --text
-    // at AA — the discipline every other text-bearing
-    // token is derived under. The ladder's floor sits close
-    // to the surface, where --text holds AA by
-    // construction, so a rung always qualifies; the floor
-    // is the fallback regardless.
+    // The tint is the theme's OWN accent at the largest alpha
+    // whose composite over the surface still keeps --text at
+    // AA — the discipline every other text-bearing token is
+    // derived under. The ladder's floor sits close to the
+    // surface, where --text holds AA by construction, so a
+    // rung always qualifies; the floor is the fallback
+    // regardless.
     let selection_alpha = [0.42, 0.36, 0.30, 0.24, 0.18]
         .iter()
         .copied()
@@ -729,13 +634,8 @@ pub fn derive(p: &Palette, dark: bool) -> Vec<(&'static str, String)> {
         ("--focus-glow", rgba(accent, if dark { 0.18 } else { 0.16 })),
         (
             "--focus-outline",
-            // Polish A1: the focus ring is the accent at an
-            // alpha stepped UP from the old 0.55/0.50 until the
-            // ring composited over the surface holds the 3:1
-            // focus-indicator floor (WCAG 1.4.11) — the old
-            // fixed alphas measured 2.01-2.95:1 in 27 of 32
-            // combos. Same derive() discipline as the text
-            // tokens: step within the family until it passes.
+            // Same derive() discipline as the text tokens: step
+            // within the family until it passes.
             rgba(accent, focus_outline_alpha(accent, surface, dark)),
         ),
         ("--selection", rgba(accent, selection_alpha)),
@@ -771,9 +671,7 @@ pub fn surface_rgba(palette_id: &str, dark: bool) -> (u8, u8, u8, u8) {
 /// a block via their `data-palette` + `data-theme` attributes.
 pub fn themes_css() -> String {
     let mut out = String::with_capacity(16 * 1024);
-    out.push_str(
-        "/* Theme token sets — GENERATED by core::themes from the sixteen\n   user-supplied palettes (AUDIT V27-A, 0.31). One derivation,\n   sixteen palettes, two modes; do not hand-edit values here,\n   they are re-derived and pinned by the theme tests. */\n",
-    );
+    out.push_str("/* Theme tokens, generated by core::themes; do not hand-edit. */\n");
     for p in PALETTES {
         for dark in [true, false] {
             let mode = if dark { "dark" } else { "light" };
@@ -796,7 +694,7 @@ mod tests {
 
     #[test]
     fn focus_outline_ring_holds_3_to_1_in_all_32_combos() {
-        // Polish A1: parse the emitted rgba() token, composite
+        // Parse the emitted rgba() token, composite
         // it over the combo's surface, and require the 3:1
         // focus-indicator floor in every palette x mode.
         for p in PALETTES {
@@ -809,7 +707,7 @@ mod tests {
                     .unwrap()
                     .strip_suffix(')')
                     .unwrap();
-                let parts: Vec<&str> = inner.split(',').map(|x| x.trim()).collect();
+                let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
                 let accent = Rgb {
                     r: parts[0].parse().unwrap(),
                     g: parts[1].parse().unwrap(),
@@ -859,9 +757,7 @@ mod tests {
     fn palette_hexes_match_the_user_images() {
         // The TEXT hexes read from the user's sixteen images,
         // pinned verbatim — a transcription slip here recolors
-        // his browser. (0.31 entries: card colors verbatim in
-        // slots 1/3/4/5; slots 2 and 6 are the documented
-        // derived literals — see the recipe test below.)
+        // his browser.
         let expect: &[(&str, [&str; 6])] = &[
             (
                 "forest",
@@ -967,8 +863,8 @@ mod tests {
     }
 
     #[test]
-    fn violet_dark_recovers_the_v26_material() {
-        // The v26 shipped look must survive as the Violet
+    fn violet_dark_recovers_material() {
+        // The shipped look must survive as the Violet
         // theme's dark mode: same material, same text, same
         // accent (the derivation was built to land here).
         let v = palette_by_id("violet").unwrap();
@@ -978,9 +874,6 @@ mod tests {
         assert_eq!(token(&t, "--text"), Some("#C9C2E3"));
         assert_eq!(token(&t, "--accent"), Some("#8B7CC7"));
         let l = derive(v, false);
-        // Light text is slot 1 by the v27 role mapping (v26's
-        // hand-written block used slot 2, #2A1E4D — one in-family
-        // step lighter; the uniform mapping wins).
         assert_eq!(token(&l, "--text"), Some("#0E0B1D"));
         assert_eq!(token(&l, "--accent"), Some("#5A3B8C"));
     }
@@ -1040,7 +933,7 @@ mod tests {
                         c.contrast(surface)
                     );
                 }
-                // accent-text on the accent itself.
+                // Accent-text on the accent itself.
                 let accent = Rgb::from_hex(token(&t, "--accent").unwrap());
                 let at = Rgb::from_hex(token(&t, "--accent-text").unwrap());
                 assert!(
@@ -1076,9 +969,6 @@ mod tests {
             let d = derive(p, true);
             match p.slot6 {
                 Slot6::Accent2 => {
-                    // --accent2 is no longer
-                    // a token; slot 6's visible role is the
-                    // --glow-soft tint (and the danger step).
                     let soft = token(&d, "--glow-soft").unwrap();
                     let s6 = p.slot(5);
                     assert!(
@@ -1101,21 +991,16 @@ mod tests {
     }
 
     #[test]
-    fn v28_contrast_ratios_match_independent_recomputation() {
-        // the suite's contrast tests compare
-        // Rgb::contrast against itself — circular. These
-        // constants were recomputed INDEPENDENTLY from the
-        // shipped palette hexes (WCAG formula, by the v28
-        // themes auditor), so a derivation change that moves a
-        // real ratio breaks this test even if the internal
-        // machinery stays self-consistent.
+    fn contrast_ratios_match_independent_recomputation() {
+        // The suite's contrast tests compare Rgb::contrast
+        // against itself — circular.
         let cases: [(&str, bool, &str, f64); 10] = [
             ("forest", true, "--text", 10.31),
             ("forest", true, "--accent", 4.88),
             ("violet", true, "--text", 11.35),
             ("graphite", false, "--text", 17.58),
             ("bronze", false, "--accent", 5.55),
-            // 0.31: the seven light-anchored palettes, ratios
+            // The seven light-anchored palettes, ratios
             // recomputed independently (Python WCAG) from the
             // derived token values, same discipline as above.
             ("teal", true, "--text", 11.50),
@@ -1138,9 +1023,9 @@ mod tests {
     }
 
     #[test]
-    fn v28_every_theme_holds_aa_on_its_real_pairings() {
+    fn every_theme_holds_aa_on_its_real_pairings() {
         // Text-class tokens on the surface, and the on-danger
-        // foreground on danger (A3-M1's pairing), for all 32
+        // foreground on danger, for all 32
         // derived themes — including the ensure_contrast cap:
         // if stepping ever runs out of steps, this fails.
         for p in PALETTES {
@@ -1172,11 +1057,11 @@ mod tests {
 
     #[test]
     fn on_warn_holds_aa_on_warn_for_all_32() {
-        // REMASTER (03-F2): the RENDERED pairing of the
-        // failed-downloads badge — --on-warn text on the
-        // --warn pill — holds AA in every derivation. The
-        // pre-fix badge hard-coded white, which measured
-        // 1.96:1–3.86:1 on warn across the 16 dark themes.
+        // The RENDERED pairing of the failed-downloads
+        // badge — --on-warn text on the --warn pill —
+        // holds AA in every derivation. The pre-fix badge
+        // hard-coded white, which measured 1.96:1–3.86:1
+        // on warn across the 16 dark themes.
         for p in PALETTES {
             for dark in [true, false] {
                 let t = derive(p, dark);
@@ -1206,8 +1091,8 @@ mod tests {
     }
 
     #[test]
-    fn v31_derived_slots_follow_the_documented_recipes() {
-        // The 0.31 light-anchored cards carry no raised rung
+    fn derived_slots_follow_the_documented_recipes() {
+        // The light-anchored cards carry no raised rung
         // and (Mist Slate excepted) no sixth color, so two
         // slots are derived literals. This test re-runs the
         // documented recipes from the card colors in the
@@ -1224,8 +1109,7 @@ mod tests {
             "rose",
         ];
         for id in NEW {
-            let p = palette_by_id(id).expect("0.31 palette exists");
-            // Slot 2 = mix(Primary → Accent, 0.35).
+            let p = palette_by_id(id).expect("palette exists");
             let want2 = p.slot(0).mix(p.slot(2), 0.35).to_hex();
             assert_eq!(p.slots[1], want2, "{id} slot 2 must be the recipe mix");
             assert_eq!(p.slot6, Slot6::Slate, "{id} slot 6 class must be Slate");
@@ -1234,7 +1118,6 @@ mod tests {
                 // Muted, verbatim.
                 assert_eq!(p.slots[5], "#C5BAC4", "mist slot 6 is the card Muted");
             } else {
-                // Slot 6 = mix(Secondary → Surface, 0.50).
                 let want6 = p.slot(3).mix(p.slot(4), 0.50).to_hex();
                 assert_eq!(p.slots[5], want6, "{id} slot 6 must be the recipe mix");
             }
@@ -1243,7 +1126,7 @@ mod tests {
 
     #[test]
     fn accent_text_pins_all_32() {
-        // the --accent-text values dumped
+        // The --accent-text values dumped
         // from the derivation BEFORE accent_text was routed
         // through ensure_contrast. Routing it through the
         // stepper must be a no-op today (empirical minimum
@@ -1343,7 +1226,7 @@ mod tests {
 
     #[test]
     fn text_on_raised_holds_aa_for_all_32() {
-        // the RENDERED pairing of --text
+        // The RENDERED pairing of --text
         // on --raised holds AA in every derivation (observed
         // minimum ~5.22:1, Mist Slate dark). This pins only
         // that rendered pairing — arbitrary token-on---raised

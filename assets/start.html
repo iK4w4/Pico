@@ -10,10 +10,6 @@
 body { min-height: 100vh; }
 .page { max-width: 880px; margin: 0 auto; padding: 32px 28px 44px; }
 
-/* v24: the hero is COMPACT — mark, wordmark, one tagline. The
-   byline/social row moved down to the footer zone and the drop
-   hint moved to the file-opening (recents) section it belongs
-   to. */
 .hero { text-align: center; margin-bottom: 24px; }
 .hero .ring {
   width: 64px; height: 64px; margin: 0 auto 12px; border-radius: 50%;
@@ -30,15 +26,6 @@ body { min-height: 100vh; }
 .hero h1 .v { color: var(--accent); }
 .hero p { margin: 0; color: var(--muted); font-size: 14px; }
 
-/* Branding: a quiet byline in the FOOTER zone (v24 moved it
-   down from the hero) — the author's handle flanked by two
-   neumorphic social chips. Brand colors appear ONLY as the
-   hover tint of each chip's icon; labels stay in the normal
-   text color. The chips are start-page actions: a click posts
-   {action:"social", site:<name>} over IPC (the
-   pico://social/<name> href remains as the no-IPC fallback);
-   Rust maps the enum name to the constant URL and opens it in
-   a NEW tab — no URL string lives in this page. */
 .byline {
   display: flex; align-items: center; justify-content: center;
   gap: 12px; margin: 16px 0 12px; flex-wrap: wrap;
@@ -57,14 +44,6 @@ body { min-height: 100vh; }
 .chip:hover svg.tg { color: #229ED9; }
 .chip:hover svg.yt { color: #FF0033; }
 
-/* 0.30: the savings band — two neumorphic tiles (Shield /
-   Lite) under the hero, one combined time-saved line, and a
-   zero state. Resting tiles carry no glow (resting surfaces
-   never glow); the tiles do nothing on click, so their
-   hover is a purely tonal shift — no lift, no glow, nothing
-   that promises an action. Figures are set
-   with textContent only; the ≈ marks the estimates, the
-   counts are exact (title tooltips carry the method). */
 .stats-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 @media (max-width: 560px) { .stats-grid { grid-template-columns: 1fr; } }
 .stat-tile {
@@ -86,9 +65,6 @@ body { min-height: 100vh; }
 .stats-time { margin-top: 12px; text-align: center; font-size: 13px; color: var(--muted); }
 .stats-time b { color: var(--accent); font-weight: 700; }
 
-/* Section headers (v24): one component for every section —
-   letter-spaced small-caps title, a muted meta note, a hairline,
-   and (for Recents) the management tools on the right. */
 .sec-head {
   display: flex; align-items: center; gap: 12px; margin: 28px 0 12px;
 }
@@ -144,10 +120,6 @@ body { min-height: 100vh; }
 .empty b { color: var(--muted); }
 
 .recents { display: flex; flex-direction: column; gap: 8px; }
-/* v24: a recent row is a container — the main anchor (opens the
-   file) plus a small remove (x) anchor that appears on hover /
-   focus-within. Both are plain anchors so the no-IPC legacy
-   transport works for the new actions exactly like the old. */
 .recent {
   display: flex; align-items: center; gap: 8px;
   border-radius: var(--r-lg); padding: 6px 8px 6px 6px; background: var(--surface);
@@ -175,13 +147,6 @@ body { min-height: 100vh; }
 .recent .rn { font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; unicode-bidi: plaintext; }
 .recent .rp { font-size: 11.5px; color: var(--faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; unicode-bidi: plaintext; }
 
-/* Bookmarks + Recent (0.41.0): the bookmark cards reuse
-   the service-card language wholesale (initial-letter
-   tile in the .port slot, scheme chip, title, host line);
-   the only new piece is the wrapper that carries the
-   per-card remove (x), hover-revealed like the recents
-   rows'. Recent-history tiles reuse the recents row
-   anatomy with an initial-letter tile. */
 .bm-card { position: relative; }
 .bm-x {
   position: absolute; top: 8px; right: 8px; z-index: 1;
@@ -200,14 +165,6 @@ body { min-height: 100vh; }
   color: var(--accent); box-shadow: var(--neu-inset);
 }
 
-/* Favicons (0.41.2): a bookmark card's letter tile gains
-   the same fixed slot the Recent tiles already had, and
-   the site's real icon — when the payload carries one —
-   paints OVER the letter inside that slot (opaque
-   surface backing, so the letter never bleeds through).
-   No icon, a bad icon field, or an image error leaves
-   the letter exactly where it was: the slot's size
-   never depends on the image, so rows never shift. */
 .bm-card .favtile {
   width: 28px; height: 28px; flex: none; display: grid; place-items: center;
   border-radius: var(--r-md); font-size: 13px; font-weight: 700;
@@ -220,8 +177,6 @@ body { min-height: 100vh; }
   background: var(--surface);
 }
 
-/* The file-opening cluster sits attached to the Recents
-   section: the picker button and the drop hint (v24). */
 .actions { display: flex; gap: 12px; margin-top: 16px; flex-wrap: wrap; align-items: center; }
 .actions-hint { font-size: 12px; color: var(--faint); }
 .actions-hint b { color: var(--muted); font-weight: 650; }
@@ -367,17 +322,6 @@ body { min-height: 100vh; }
 
 <script>
 "use strict";
-/* Pico v24 start page. Initial data is rendered server-side into
-   the INIT object; live updates arrive through the __picoSet*
-   hooks. Every server-supplied string is placed with
-   textContent only. Theme has exactly ONE channel story:
-   INIT at serve gives the first paint, and live theme pushes
-   arrive only through window.__picoTheme with the versioned
-   object payload — no other hook carries theme data.
-   v24: the Recents section is MANAGEABLE from here — a per-row
-   remove (x), Clear all, and a Hide/Show toggle — all posted as
-   actions through the same single dispatch as every other
-   gesture; Rust owns the list and pushes the new state back. */
 var INIT = __PICO_INIT_JSON__ || {};
 
 /* Shared page runtime (the post helpers, the theme entry
@@ -427,12 +371,6 @@ function baseName(p) {
   return parts[parts.length - 1] || p;
 }
 
-/* Recents rendering (v24). The page keeps the last list Rust
-   pushed (currentRecents) plus the visibility flag; every
-   mutation is requested over the action dispatch and comes
-   BACK through these hooks — the page never edits the list
-   itself. Hidden state collapses the section to its header
-   line: "RECENT FILES — hidden" + the Show tool. */
 var currentRecents = [];
 var recentsHidden = !!INIT.recentsHidden;
 
@@ -485,19 +423,6 @@ function setRecentsHidden(h) {
   renderRecents();
 }
 
-/* ------------------------------------------------------------
-   0.41.0: Bookmarks + Recent (history). The data rides the
-   INIT object (`bookmarks`, `recentHistory`) and the
-   __picoSetBookmarks / __picoSetRecentHistory pushes —
-   Rust owns the store (core::navstore) and this page only
-   renders it. Opening a card/tile rides the EXISTING
-   service action (the start dispatch validates the URL
-   and opens it in a new tab, exactly like a service
-   card); removing a bookmark posts the nav verb
-   bookmark-remove (core::navcmd) through postNav. The
-   Bookmarks section renders ONLY when bookmarks exist;
-   the Recent head always renders (it carries the History
-   link), its tiles only when history does. */
 function navHost(url) {
   try { return new URL(url).host || url; } catch (e) { return url; }
 }
@@ -594,14 +519,6 @@ function renderOthers(n) {
     n + " other local listener" + (n === 1 ? "" : "s") + " (not dev servers)";
 }
 
-/* ------------------------------------------------------------
-   0.30: the savings band. The figures arrive in INIT and via
-   __picoSetStats pushes (Rust owns the book; this page only
-   renders it). All values are
-   placed with textContent; the ≈ is part of the copy, not
-   decoration: counts are exact, bytes and time are calibrated
-   estimates (see the tiles' title tooltips for the method).
-   ------------------------------------------------------------ */
 function statNum(x) {
   return typeof x === "number" && isFinite(x) && x > 0 ? Math.floor(x) : 0;
 }
@@ -661,17 +578,6 @@ function renderStats(s) {
   }
 }
 
-/* ------------------------------------------------------------
-   0.40.2: the Downloads card. The model rides the start INIT
-   JSON's `downloads` field and __picoSetDownloadsCard pushes,
-   in the contract shape {state, count, speed_bps, paused,
-   queued, newest_name, unseen} with state one of "empty",
-   "active", "waiting", "failed", "finished"; the card is a
-   plain anchor to pico://downloads — the app funnels the
-   navigation to the Downloads page. An absent model or an
-   unknown state renders the empty state; rendering never
-   throws. Names are placed with textContent only (setText).
-   ------------------------------------------------------------ */
 function dlCardCount(x) {
   return typeof x === "number" && isFinite(x) && x > 0 ? Math.floor(x) : 0;
 }
@@ -758,9 +664,6 @@ recentsVis.addEventListener("click", function (ev) {
 recentsClear.addEventListener("click", function (ev) {
   postAction({ action: "recents-clear" }, ev);
 });
-/* 0.30: Reset stats rides the same dispatch (the anchor's
-   pico://stats-reset href is the no-IPC fallback). Rust
-   zeroes the book and pushes the zero view back here. */
 var statsReset = document.getElementById("stats-reset");
 if (statsReset) {
   statsReset.addEventListener("click", function (ev) {
@@ -802,9 +705,6 @@ renderServices(INIT.services);
 renderOthers(INIT.otherListeners);
 renderRecents(INIT.recents);
 renderStats(INIT.stats);
-/* 0.41.0: ask the shell for the current bookmark list —
-   the answer rides __picoSetBookmarks and converges any
-   drift between this render's INIT and the live store. */
 postNav({ action: "bookmarks-list" });
 </script>
 </body>

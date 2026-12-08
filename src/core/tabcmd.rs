@@ -1,9 +1,5 @@
-//! The tab-command vocabulary (0.41.0, Workstream C) —
-//! the strict protocol for every movable-tab gesture the
-//! chrome can ask the shell to perform: drag-to-reorder,
-//! keyboard move, and the tab context menu's
-//! open-in-a-new-Pico action. It mirrors `core::navcmd`
-//! (and through it `core::dlcmd`) in shape and discipline:
+//! It mirrors `core::navcmd` (and through it `core::dlcmd`) in
+//! shape and discipline:
 //!
 //! ```json
 //! {"kind":"tab","action":"<kebab-verb>", ...args}
@@ -32,28 +28,21 @@
 //! an index) stays active and each tab's WebView follows
 //! its record.
 //!
-//! GAP (insertion) INDICES: a drop position is a gap
-//! between tabs, numbered `0..=len` — gap `g` sits BEFORE
-//! the tab currently at index `g` (gap `len` is after the
-//! last tab). [`insertion_to_final`] converts (old index,
-//! gap) to the dragged tab's final index: removing the
-//! tab shifts every later gap down by one, so a gap past
-//! the old index lands one lower. Gaps `from` and
-//! `from + 1` are the tab's own two edges — the identity.
+//! GAP (insertion) INDICES: a drop position is a gap between
+//! tabs, numbered `0..=len` — gap `g` sits BEFORE the tab
+//! currently at index `g` (gap `len` is after the last tab).
+//! Gaps `from` and `from + 1` are the tab's own two edges — the
+//! identity.
 //!
-//! NAMED NEIGHBOURS: through
-//! 0.41.2 the drop verb carried the bare gap (`to`). A
-//! gap is a position in an order the SENDER rendered —
-//! if the shell's order moved between render and drop,
-//! the same gap named a different landing spot and the
-//! tab landed somewhere the user never pointed at. The
-//! verb now carries `before`: the id of the tab the
-//! dragged tab should land immediately before (absent /
-//! null = the end of the strip). Ids name the same
-//! landing spot in any order, and
-//! [`final_from_neighbor`] converts (ids, dragged id,
-//! neighbour id) to the final index with the same
-//! remove-then-insert semantics as the gap math.
+//! A gap is a position in an order the SENDER rendered — if the
+//! shell's order moved between render and drop, the same gap
+//! named a different landing spot and the tab landed somewhere
+//! the user never pointed at. The verb now carries `before`:
+//! the id of the tab the dragged tab should land immediately
+//! before (absent / null = the end of the strip). Ids name the
+//! same landing spot in any order, and [`final_from_neighbor`]
+//! converts (ids, dragged id, neighbour id) to the final index
+//! with the same remove-then-insert semantics as the gap math.
 
 use serde::Deserialize;
 
@@ -84,10 +73,6 @@ pub enum TabArgSchema {
     TabDir,
     /// `tab` (u64) only.
     TabOnly,
-    /// No arguments at all: the verb acts on shell state,
-    /// not on a named tab (revamp 02 R1's reopen verb —
-    /// the closed-tab stack is the shell's, and a body
-    /// naming a tab for it would be a forgery surface).
     NoArgs,
 }
 
@@ -139,7 +124,7 @@ pub const TAB_COMMANDS: &[TabCommandSpec] = &[
         args: TabArgSchema::TabOnly,
         surfaces: &[Chrome],
     },
-    // Reopen the most recently closed tab (revamp 02 R1):
+    // Reopen the most recently closed tab:
     // Ctrl+Shift+T in the chrome and the tab menu's
     // Reopen Closed Tab row. No arguments — the entry
     // comes from the shell's own closed-tab stack, never
@@ -176,7 +161,7 @@ pub enum TabCommand {
         tab: u64,
     },
     /// Reopen the most recently closed tab from the
-    /// shell's closed-tab stack (revamp 02 R1).
+    /// shell's closed-tab stack.
     ReopenClosed,
 }
 
@@ -184,10 +169,10 @@ impl TabCommand {
     /// The wire spelling (the log line's verb).
     pub fn name(&self) -> &'static str {
         match self {
-            TabCommand::Move { .. } => "move",
-            TabCommand::MoveStep { .. } => "move-step",
-            TabCommand::OpenInNewPico { .. } => "open-in-new-pico",
-            TabCommand::ReopenClosed => "reopen-closed",
+            Self::Move { .. } => "move",
+            Self::MoveStep { .. } => "move-step",
+            Self::OpenInNewPico { .. } => "open-in-new-pico",
+            Self::ReopenClosed => "reopen-closed",
         }
     }
 
@@ -196,10 +181,10 @@ impl TabCommand {
     /// closed-tab stack — and reports 0.
     pub fn tab(&self) -> u64 {
         match self {
-            TabCommand::Move { tab, .. }
-            | TabCommand::MoveStep { tab, .. }
-            | TabCommand::OpenInNewPico { tab } => *tab,
-            TabCommand::ReopenClosed => 0,
+            Self::Move { tab, .. } | Self::MoveStep { tab, .. } | Self::OpenInNewPico { tab } => {
+                *tab
+            }
+            Self::ReopenClosed => 0,
         }
     }
 }
@@ -222,10 +207,10 @@ pub enum TabDeny {
 impl TabDeny {
     pub fn as_str(&self) -> &'static str {
         match self {
-            TabDeny::Malformed => "malformed",
-            TabDeny::WrongKind => "wrong-kind",
-            TabDeny::UnknownAction => "unknown-action",
-            TabDeny::BadArgs => "bad-args",
+            Self::Malformed => "malformed",
+            Self::WrongKind => "wrong-kind",
+            Self::UnknownAction => "unknown-action",
+            Self::BadArgs => "bad-args",
         }
     }
 }
@@ -250,13 +235,12 @@ pub fn parse_tab_body(raw: &str) -> Result<TabCommand, TabDeny> {
         return Err(TabDeny::WrongKind);
     }
     let spec = spec_for(&parsed.action).ok_or(TabDeny::UnknownAction)?;
-    // tab ids start at 1 —
-    // dlcmd's `require_id` has always refused 0, this
-    // parser accepted it (the shell's id lookup then
-    // missed and the command died silently downstream).
-    // Same rule, same place in the pipeline.
-    // the `before` neighbour is a tab id
-    // too — the same rule covers it when present.
+    // Tab ids start at 1 — dlcmd's `require_id` has
+    // always refused 0, this parser accepted it (the
+    // shell's id lookup then missed and the command
+    // died silently downstream). Same rule, same place
+    // in the pipeline. the `before` neighbour is a tab
+    // id too — the same rule covers it when present.
     if parsed.tab == Some(0) || parsed.before == Some(0) {
         return Err(TabDeny::BadArgs);
     }
@@ -402,7 +386,7 @@ pub fn step_final(len: usize, from: usize, dir: i32) -> Option<usize> {
     if len == 0 || from >= len || (dir != -1 && dir != 1) {
         return None;
     }
-    let next = from as i64 + dir as i64;
+    let next = from as i64 + i64::from(dir);
     Some(next.clamp(0, len as i64 - 1) as usize)
 }
 
@@ -429,11 +413,6 @@ pub struct NewPicoFacts {
     /// The URL carries userinfo (credentials): it must
     /// never cross a process boundary on a command line.
     pub has_userinfo: bool,
-    /// The URL's query or fragment carries a secret-
-    /// looking parameter (`?token=`, `#access_token=`,
-    /// a signature): the same command-line exposure as
-    /// userinfo, one spelling over (through 0.41.0 only userinfo was
-    /// kept off argv).
     pub has_query_secret: bool,
     /// A download capture is mid-flight on this tab (the
     /// coordinator is still awaiting its cookies): the
@@ -495,16 +474,15 @@ pub fn new_pico_plan(f: &NewPicoFacts) -> NewPicoPlan {
 /// the key alone marks the URL as carrying credential
 /// material that must not ride a command line.
 ///
-/// Two matches (adds the
-/// second): the whole key, lowercased, in the exact
-/// list — or any SEGMENT of the key (split on `_` and
-/// `-`, lowercased) in the segment list. The segment
-/// rule is what catches the composed names real
-/// services use (`refresh_token`, `client_secret`,
-/// `x-amz-signature`); segment equality, never
-/// substring, is what keeps `author` (one segment,
-/// "author") and `design` (one segment, "design" —
-/// despite its "sig" substring) OUT.
+/// Two matches (adds the second): the whole key,
+/// lowercased, in the exact list — or any SEGMENT of
+/// the key (split on `_` and `-`, lowercased) in the
+/// segment list. The segment rule is what catches the
+/// composed names real services use (`refresh_token`,
+/// `client_secret`, `x-amz-signature`); segment
+/// equality, never substring, is what keeps `author`
+/// (one segment, "author") and `design` (one segment,
+/// "design" — despite its "sig" substring) OUT.
 pub fn has_query_secret(url: &str) -> bool {
     const SECRET_KEYS: [&str; 14] = [
         "token",
@@ -556,17 +534,13 @@ pub fn has_query_secret(url: &str) -> bool {
     })
 }
 
-/// Does this URL carry a secret that must not PERSIST?
-/// The strict twin of [`has_query_secret`] (round 3,
-/// audit 02 F2). The loose predicate above was built to
-/// over-fire for ephemeral screening — a closed-tab
-/// entry or a command line costs nothing to drop — but
-/// wired into the persistent store it silently deleted
-/// benign bookmarks (`country_code`, `promo_code`,
-/// `?key=`, `?auth=`) on load and silently refused new
-/// stars. Persistence decisions use THIS predicate
-/// instead; the ephemeral callers keep the loose one
-/// unchanged.
+/// Does this URL carry a secret that must not PERSIST? The
+/// loose predicate above was built to over-fire for ephemeral
+/// screening — a closed-tab entry or a command line costs
+/// nothing to drop — but wired into the persistent store it
+/// silently deleted benign bookmarks (`country_code`,
+/// `promo_code`, `?key=`, `?auth=`) on load and silently
+/// refused new stars.
 ///
 /// Rules, applied to query parameters AND fragment
 /// parameters, with keys extracted exactly as
@@ -641,23 +615,11 @@ pub fn has_persisted_secret(url: &str) -> bool {
     false
 }
 
-/// Assemble a tab's new-Pico facts from its URL and the
-/// shell's raw observations.
-/// Through 0.41.0 the assembly lived inline in
-/// the shell, untested at behavior level — and it
-/// classified local-server tabs by exact prefix match
-/// only, missing the parsed alias-aware served check
-/// (`core::server::is_served_url`) the Teleport path
-/// uses: a tab on `http://localhost:<port>/r/<token>/…`
-/// (the alias spelling of Pico's own file server) was
-/// classified as plain web, offered Move to New Window,
-/// and its token URL put on the new process's command
-/// line while the original closed — a dead page and a
-/// leaked root token. The assembly is pure core now;
-/// the shell only gathers (`is_internal`, whether the
-/// tab holds a server root id, whether that root
-/// matches the URL exactly, this server's port, the
-/// capture/failed flags).
+/// Assemble a tab's new-Pico facts from its URL and the shell's
+/// raw observations. The assembly is pure core now; the shell
+/// only gathers (`is_internal`, whether the tab holds a server
+/// root id, whether that root matches the URL exactly, this
+/// server's port, the capture/failed flags).
 #[allow(clippy::too_many_arguments)]
 pub fn new_pico_facts_for(
     url: &str,
@@ -681,10 +643,6 @@ pub fn new_pico_facts_for(
     }
 }
 
-// ---------------------------------------------------------------------------
-// The closed-tab stack (pure) — revamp 02 G2/R1
-// ---------------------------------------------------------------------------
-
 /// How many closed tabs the stack remembers. Bounded like
 /// every other Pico record: a misclick undo needs the
 /// last few closes, not a second history.
@@ -703,19 +661,14 @@ pub struct ClosedTabEntry {
     pub index: usize,
 }
 
-/// May this tab's URL be recorded in the closed-tab
-/// stack? The screen is the new-Pico plan itself — the
-/// same credential discipline that keeps a URL off a
-/// command line keeps it out of the stack: local-server
-/// token URLs, userinfo URLs and query/fragment-secret
-/// URLs are `NotOffered` there and are never recorded
-/// here; internal pages (`OpenBare`) have no openable
-/// URL to record. Only plans that carry a plain web URL
-/// (`MoveAndClose`, `OpenWithUrl`) record. The stack is
-/// in-memory only and dies with the process, but the
-/// screen is not optional: an unscreened stack would
-/// recreate the exact leak class 0.41.1/0.41.3 closed
-/// for new-Pico.
+/// May this tab's URL be recorded in the closed-tab stack? The
+/// screen is the new-Pico plan itself — the same credential
+/// discipline that keeps a URL off a command line keeps it out
+/// of the stack: local-server token URLs, userinfo URLs and
+/// query/fragment-secret URLs are `NotOffered` there and are
+/// never recorded here; internal pages (`OpenBare`) have no
+/// openable URL to record. Only plans that carry a plain web
+/// URL (`MoveAndClose`, `OpenWithUrl`) record.
 pub fn closed_tab_recordable(plan: NewPicoPlan) -> bool {
     matches!(plan, NewPicoPlan::MoveAndClose | NewPicoPlan::OpenWithUrl)
 }
@@ -759,7 +712,7 @@ impl ClosedTabStack {
         self.entries.pop()
     }
 
-    /// Empty the stack (polish F15: Clear History clears the
+    /// Empty the stack (Clear History clears the
     /// session's revisitable closed-page list too).
     pub fn clear(&mut self) {
         self.entries.clear();
@@ -823,7 +776,7 @@ pub fn tab_menu_items(
         }
         NewPicoPlan::NotOffered => {}
     }
-    // Reopen Closed Tab (revamp 02 R1): offered whenever
+    // Reopen Closed Tab: offered whenever
     // the closed-tab stack is non-empty, under every plan
     // — it acts on the stack, not on this tab. It is the
     // menu twin of Ctrl+Shift+T.
@@ -844,11 +797,7 @@ mod tests {
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), TAB_COMMANDS.len(), "verb names unique");
-        assert_eq!(
-            TAB_COMMANDS.len(),
-            4,
-            "the tab vocabulary (0.41.0 + revamp reopen)"
-        );
+        assert_eq!(TAB_COMMANDS.len(), 4, "the tab vocabulary");
         for spec in TAB_COMMANDS {
             assert_eq!(spec_for(spec.name).map(|s| s.name), Some(spec.name));
             assert!(spec.allows(TabSurface::Chrome), "{} is chrome", spec.name);
@@ -857,7 +806,7 @@ mod tests {
 
     #[test]
     fn parse_matrix() {
-        // the drop verb names its neighbour
+        // The drop verb names its neighbour
         // (`before`), never a bare gap.
         assert_eq!(
             parse_tab_body(r#"{"kind":"tab","action":"move","tab":7,"before":9}"#),
@@ -881,9 +830,6 @@ mod tests {
                 before: None
             })
         );
-        // The old gap field is gone: `to` is an unknown
-        // field now (deny_unknown_fields), and a zero
-        // neighbour id is refused like a zero tab id.
         assert_eq!(
             parse_tab_body(r#"{"kind":"tab","action":"move","tab":7,"to":2}"#),
             Err(TabDeny::Malformed)
@@ -918,7 +864,7 @@ mod tests {
         );
         // Arg shape: each verb refuses the others' keys
         // and its own missing value. (`move` alone is NOT
-        // here: since 0.41.3 a missing `before` is the
+        // here: a missing `before` is the
         // valid end-of-strip drop, pinned above.)
         assert_eq!(
             parse_tab_body(r#"{"kind":"tab","action":"move","dir":1}"#),
@@ -1023,7 +969,7 @@ mod tests {
 
     #[test]
     fn final_from_neighbor_matches_remove_and_insert_before() {
-        // brute-force over every permutation
+        // Brute-force over every permutation
         // of four tabs, every dragged tab, every neighbour
         // (and the end): remove the dragged tab, insert it
         // immediately before the neighbour in the REMAINING
@@ -1085,9 +1031,9 @@ mod tests {
 
     #[test]
     fn query_secret_segment_matching() {
-        // composed keys block
-        // on any secret SEGMENT; innocent keys whose
-        // segments merely CONTAIN a secret word do not.
+        // Composed keys block on any secret SEGMENT;
+        // innocent keys whose segments merely CONTAIN a
+        // secret word do not.
         for u in [
             "https://example.com/cb?refresh_token=abc",
             "https://example.com/cb?id_token=abc",
@@ -1113,9 +1059,6 @@ mod tests {
 
     #[test]
     fn persisted_secret_benign_keys_pass() {
-        // Round 3 (audit 02 F2): keys the loose screen
-        // over-fires on, but which carry no secret — the
-        // persistent store must keep these.
         for u in [
             "https://example.com/?country_code=US",
             "https://example.com/?promo_code=SAVE10",
@@ -1134,9 +1077,6 @@ mod tests {
         ] {
             assert!(!has_persisted_secret(u), "{u} must NOT block persistence");
         }
-        // The loose screen is unchanged and still
-        // over-fires on some of these — its ephemeral
-        // callers rely on exactly that.
         assert!(has_query_secret("https://example.com/?country_code=US"));
         assert!(has_query_secret("https://example.com/?key=abc"));
         assert!(has_query_secret("https://example.com/?auth=abc"));

@@ -1,6 +1,3 @@
-//! 0.41.0 (Workstream B) — the routing fix, pinned at the
-//! core boundary the shell consults.
-//!
 //! Typed (or otherwise submitted) `pico://downloads` and
 //! `pico://history` must open the MANAGED pages through
 //! their openers — never a bare URL load into a normal
@@ -112,13 +109,6 @@ fn history_joins_the_allowlist_and_the_fold() {
 
 #[test]
 fn source_scan_nav_surface_gates_enforced() {
-    // The nav handlers are Windows-gated shell code
-    // (host-untestable), so their gate enforcement is
-    // pinned by source scan like the dl handlers' (the
-    // 0.40.1 precedent in media_tests): the chrome handler
-    // must consult the surface table for Chrome and
-    // require the envelope; the page handler must run
-    // BOTH conjunctive gates before parsing.
     let app = {
         let root = env!("CARGO_MANIFEST_DIR");
         let mut out = String::new();
@@ -142,8 +132,7 @@ fn source_scan_nav_surface_gates_enforced() {
         let start = app.find(name).unwrap_or_else(|| panic!("{name} exists"));
         let end = app[start..]
             .find("\n    fn ")
-            .map(|i| start + i)
-            .unwrap_or(app.len());
+            .map_or(app.len(), |i| start + i);
         app[start..end].to_string()
     };
     let chrome = span_of("fn on_chrome_nav_body");
@@ -189,10 +178,6 @@ fn pages_cannot_mint_a_history_tab() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// 0.41.1 — Front B: nav store hardening regressions
-// ---------------------------------------------------------------------------
-
 use pico_core::core::navstore::{
     canonical_nav_key, is_recordable_url, load_from_checked, merge_nav_stores, save_merged,
     save_to, Bookmark, HistoryEntry, NavLoadOutcome, NavStore,
@@ -201,8 +186,7 @@ use pico_core::core::navstore::{
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+        .map_or(0, |d| d.as_millis() as u64)
 }
 
 fn nav_tmp(tag: &str) -> std::path::PathBuf {
@@ -214,9 +198,6 @@ fn nav_tmp(tag: &str) -> std::path::PathBuf {
 
 #[test]
 fn folded_internal_spellings_are_never_recordable() {
-    // AUDIT 0.41.1 (Front B F4): case, port and
-    // trailing-dot variants of the folded internal hosts
-    // escaped the gate through 0.41.0.
     for u in [
         "https://pico.START/",
         "https://PICO.start/",
@@ -234,7 +215,6 @@ fn folded_internal_spellings_are_never_recordable() {
 
 #[test]
 fn canonical_key_unifies_spelling_variants() {
-    // AUDIT 0.41.1 (Front B F5).
     assert_eq!(
         canonical_nav_key("https://EXAMPLE.com:443/a#frag"),
         "https://example.com/a"
@@ -267,7 +247,6 @@ fn canonical_key_unifies_spelling_variants() {
 
 #[test]
 fn corrupt_nav_file_is_quarantined_before_any_save() {
-    // AUDIT 0.41.1 (Front B F2).
     let dir = nav_tmp("f2");
     let path = dir.join("nav.json");
     std::fs::write(&path, "{torn write").expect("plant corrupt");
@@ -289,7 +268,6 @@ fn corrupt_nav_file_is_quarantined_before_any_save() {
 
 #[test]
 fn one_malformed_entry_no_longer_poisons_the_file() {
-    // AUDIT 0.41.1 (Front B F3).
     let dir = nav_tmp("f3");
     let path = dir.join("nav.json");
     let text = r#"{
@@ -319,7 +297,6 @@ fn one_malformed_entry_no_longer_poisons_the_file() {
 
 #[test]
 fn a_complete_save_temp_is_recovered_and_stale_temps_reaped() {
-    // AUDIT 0.41.1 (Front B F10).
     let dir = nav_tmp("f10");
     let path = dir.join("nav.json");
     let mut s = NavStore::default();
@@ -354,7 +331,6 @@ fn a_complete_save_temp_is_recovered_and_stale_temps_reaped() {
 
 #[test]
 fn merge_unions_two_processes_without_double_counting() {
-    // AUDIT 0.41.1 (Front B F9).
     let mut ours = NavStore::default();
     ours.bookmarks.push(Bookmark {
         url: "https://example.com/ours".into(),
@@ -398,7 +374,6 @@ fn merge_unions_two_processes_without_double_counting() {
 
 #[test]
 fn save_merged_preserves_the_other_processs_records() {
-    // AUDIT 0.41.1 (Front B F9), end to end at the file.
     let dir = nav_tmp("f9");
     let path = dir.join("nav.json");
     let now = now_ms();
@@ -423,11 +398,7 @@ fn save_merged_preserves_the_other_processs_records() {
 
 #[test]
 fn sanitizer_sorts_bookmarks_by_added_at_and_clamps_the_future() {
-    // AUDIT 0.41.1 (Front B S1 + S2); revamp 03 (R5)
-    // supersedes the S1 pruning half: bookmarks are
-    // never auto-pruned, so an over-cap file loads
-    // whole — the cap now bites only as a refusal in
-    // `toggle_bookmark`. The sort half of S1 stands.
+    // The sort half of S1 stands.
     let now = 1_000_000_000_000u64;
     let mut s = NavStore::default();
     // Over the cap, added_at ASCENDING in file order.
@@ -451,7 +422,7 @@ fn sanitizer_sorts_bookmarks_by_added_at_and_clamps_the_future() {
     assert_eq!(
         s.bookmarks.len(),
         pico_core::core::navstore::MAX_BOOKMARKS + 5,
-        "revamp 03 (R5): the sanitizer never prunes bookmarks"
+        "the sanitizer never prunes bookmarks"
     );
     assert_eq!(
         s.bookmarks[0].added_at,
@@ -463,19 +434,6 @@ fn sanitizer_sorts_bookmarks_by_added_at_and_clamps_the_future() {
 
 #[test]
 fn failed_navigations_are_not_recorded_but_http_errors_are() {
-    // REWRITTEN 0.41.2: the 0.41.1 gate compared the
-    // committed URL against the tab's "last failed
-    // source" mark — see the witness test
-    // `superseded_navigation_cannot_poison_the_next_record`
-    // below for how that mark refused genuine visits.
-    // The gate is now the navigation's OWN verdict:
-    // (IsSuccess, HttpStatusCode) from its own
-    // NavigationCompleted args. A failure that still
-    // received an HTTP response (404/500) displayed a
-    // real page — WebView2 reports it IsSuccess=false —
-    // and records; a failure with no response (status
-    // 0) displayed the browser's error page and does
-    // not.
     use pico_core::core::navstore::verdict_records_visit;
     assert!(verdict_records_visit(true, 200));
     assert!(
@@ -494,23 +452,6 @@ fn failed_navigations_are_not_recorded_but_http_errors_are() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// 0.41.2 — the history witness: first (bookmark) visit
-// recorded, every later navigation refused. The record
-// flow is modeled exactly as the shell runs it: a
-// commit stashes the tab's pending candidate, the
-// navigation's own verdict decides it, and a new
-// navigation's start flushes a verdict-less candidate
-// as a record.
-// 0.41.3 — the harness runs against the id-keyed queue
-// (PendingVisit::note_candidate / note_verdict /
-// flush_all): each commit takes the next navigation
-// id, each verdict is addressed to the id of the
-// commit it answers, an evicted oldest candidate
-// records (lost-verdict doctrine), and a start drains
-// every queued candidate as a record.
-// ---------------------------------------------------------------------------
-
 use pico_core::core::navstore::{PendingVisit, VerdictOutcome};
 
 struct RecordFlow {
@@ -523,7 +464,7 @@ struct RecordFlow {
 
 impl RecordFlow {
     fn new() -> Self {
-        RecordFlow {
+        Self {
             store: NavStore::default(),
             pending: PendingVisit::new(),
             now: now_ms(),
@@ -603,17 +544,9 @@ fn user_sequence_bookmark_then_two_navigations_all_record() {
 
 #[test]
 fn superseded_navigation_cannot_poison_the_next_record() {
-    // The witnessed 0.41.1 failure, replayed: site B
-    // commits and is still loading when the user clicks
-    // onward to C (on a slow connection a page is
-    // clickable seconds before its load completes). B's
-    // completion reports failure (aborted by the
-    // navigate-away) — under 0.41.1 that verdict was
-    // stamped with C's URL (the handler read the LIVE
-    // Source) and C's record was refused by the mark.
-    // Here the verdict carries no URL and decides only
-    // B's own candidate; B had received its document
-    // (status 200), so B records — and C records too.
+    // Here the verdict carries no URL and decides only B's own
+    // candidate; B had received its document (status 200), so
+    // B records — and C records too.
     let mut flow = RecordFlow::new();
     flow.commit("https://www.youtube.com/");
     flow.verdict(true, 200);
@@ -634,7 +567,7 @@ fn superseded_navigation_cannot_poison_the_next_record() {
 
 #[test]
 fn failed_attempt_does_not_block_the_successful_retry() {
-    // The 0.41.1 gate's second proven failure: a failed
+    // The gate's second proven failure: a failed
     // attempt left the tab's mark equal to the URL, and
     // the user's successful retry of the SAME URL was
     // refused (the mark is consulted at the retry's
@@ -674,17 +607,11 @@ fn lost_verdict_degrades_to_recording_never_to_silence() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// 0.41.3 — deletion tombstones (Front A F3): a second
-// process's stale copy must not resurrect what another
-// process cleared or removed. Two-store simulations at
-// the file level: A and B start from the same saved
-// store; B deletes and saves; A — still holding the
-// pre-delete copy — records something new and saves
-// MERGED. The deletion must win for everything at or
-// before its timestamp; the genuinely new record must
-// survive. Timestamps are explicit and kept in the
-// past so the load-time clamp never rewrites them.
+// Two-store simulations at the file level: A and B start from the same saved
+// store; B deletes and saves; A — still holding the pre-delete copy — records
+// something new and saves MERGED. The deletion must win for everything at or
+// before its timestamp; the genuinely new record must survive. Timestamps are
+// explicit and kept in the past so the load-time clamp never rewrites them.
 // ---------------------------------------------------------------------------
 
 fn tomb_base() -> u64 {
@@ -806,7 +733,7 @@ fn revisit_after_clear_survives_the_next_merge() {
 
 #[test]
 fn old_format_nav_json_loads_without_tombstone_fields() {
-    // AUDIT 0.41.3 (F3): nav.json written before the
+    // nav.json written before the
     // tombstone fields existed has neither key — serde
     // defaults must load it with entries intact and an
     // empty deletion state.
@@ -830,9 +757,9 @@ fn old_format_nav_json_loads_without_tombstone_fields() {
 
 #[test]
 fn canonical_key_unifies_bare_host_and_slash() {
-    // AUDIT 0.41.3 (Front A F7): an empty path tail
-    // normalizes to "/", so the bare host and the
-    // slashed spelling are ONE entry, not two.
+    // An empty path tail normalizes to "/", so
+    // the bare host and the slashed spelling are
+    // ONE entry, not two.
     assert_eq!(
         canonical_nav_key("https://example.com"),
         canonical_nav_key("https://example.com/")
@@ -854,16 +781,13 @@ fn canonical_key_unifies_bare_host_and_slash() {
 }
 
 #[test]
-fn revamp_coalesced_deletion_never_resurrects_across_an_intervening_save() {
-    // Revamp 03 (R4): nav saves are coalesced in the
-    // shell, so a deletion can sit in process A's memory
-    // while process B's save lands first. When A's
-    // batched flush finally runs `save_merged`, the
+fn coalesced_deletion_never_resurrects_across_an_intervening_save() {
+    // When A's batched flush finally runs `save_merged`, the
     // deletion must still win — the tombstone rides A's
     // in-memory store into the merge, and B's intervening
-    // whole-store write (which still contains the entry)
-    // must not resurrect it.
-    let dir = nav_tmp("revamp-coalesce");
+    // whole-store write (which still contains the entry) must
+    // not resurrect it.
+    let dir = nav_tmp("coalesce");
     let path = dir.join("nav.json");
     let t = now_ms();
     // Both processes start from a store holding the entry.

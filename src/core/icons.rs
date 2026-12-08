@@ -1,7 +1,3 @@
-//! Favicon cache (0.41.2) — the real site icons behind the
-//! bookmarks / Recent tiles / history rows / suggestion
-//! rows that used to show only an initial-letter tile.
-//!
 //! One pipeline, one cache. The SHELL obtains each icon
 //! from WebView2 itself (`ICoreWebView2_15::GetFavicon`,
 //! PNG form): the browser already fetched the page's
@@ -151,9 +147,9 @@ const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz012
 pub fn base64_encode(data: &[u8]) -> String {
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
-        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
+        let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
         let n = (b0 << 16) | (b1 << 8) | b2;
         out.push(B64[(n >> 18) as usize & 63] as char);
         out.push(B64[(n >> 12) as usize & 63] as char);
@@ -227,8 +223,7 @@ fn mtime_ms(meta: &std::fs::Metadata) -> u64 {
     meta.modified()
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+        .map_or(0, |d| d.as_millis() as u64)
 }
 
 /// Store one icon's bytes for `host_key` under `dir`,
@@ -250,22 +245,21 @@ pub fn store_icon(dir: &Path, host_key: &str, bytes: &[u8]) -> std::io::Result<S
     let path = icon_path(dir, host_key);
     if let Ok(existing) = std::fs::read(&path) {
         if existing == bytes {
-            // the module doc
-            // always claimed "a re-store refreshes" the
-            // eviction mtime, but this arm returned
-            // before any write — a host whose icon never
-            // changed could be evicted as "oldest" while
-            // actively in use. The claim is now true,
-            // amortized: only a cached file whose mtime
-            // is older than 24 h is rewritten (the same
-            // bytes, through the same temp+fsync+rename
-            // discipline below); a fresher file returns
-            // with no write at all.
+            // The module doc always claimed "a re-store
+            // refreshes" the eviction mtime, but this
+            // arm returned before any write — a host
+            // whose icon never changed could be evicted
+            // as "oldest" while actively in use. The
+            // claim is now true, amortized: only a
+            // cached file whose mtime is older than 24 h
+            // is rewritten (the same bytes, through the
+            // same temp+fsync+rename discipline below);
+            // a fresher file returns with no write at
+            // all.
             const REFRESH_AFTER: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
             let stale = std::fs::metadata(&path)
                 .and_then(|m| m.modified())
-                .map(|t| t.elapsed().map(|age| age > REFRESH_AFTER).unwrap_or(false))
-                .unwrap_or(false);
+                .is_ok_and(|t| t.elapsed().is_ok_and(|age| age > REFRESH_AFTER));
             if stale {
                 write_icon_bytes(dir, host_key, bytes)?;
             }
@@ -290,8 +284,6 @@ fn write_icon_bytes(dir: &Path, host_key: &str, bytes: &[u8]) -> std::io::Result
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
-        // Revamp 09 (G1+G2): durable, retried replace —
-        // the shared helper (`core::persist`).
         crate::core::persist::durable_replace(&tmp, &path)
     })();
     if written.is_err() {
@@ -313,7 +305,7 @@ fn evict(dir: &Path) {
         if !name.ends_with(".png") {
             continue;
         }
-        let mtime = entry.metadata().map(|m| mtime_ms(&m)).unwrap_or(0);
+        let mtime = entry.metadata().map_or(0, |m| mtime_ms(&m));
         entries.push((name, mtime));
     }
     for victim in eviction_victims(&entries, MAX_ICONS) {
@@ -352,15 +344,15 @@ pub struct IconCache {
     uris: HashMap<String, Option<String>>,
 }
 
-/// Sweep crash-leftover store temps from the icon dir
-/// (REMASTER 04-F4): `write_icon_bytes` writes
-/// `<name>.<pid>.tmp` and removes it on a handled error,
-/// but a crash between create and rename leaves it
-/// forever — `evict` counts only `*.png`. The sweep
-/// follows the house shape (the nav/state stale-temp
-/// cleaners): only temps older than an hour are removed,
-/// so a live peer process's in-flight store is never
-/// touched. Best-effort throughout.
+/// Sweep crash-leftover store temps from the icon dir:
+/// `write_icon_bytes` writes `<name>.<pid>.tmp` and
+/// removes it on a handled error, but a crash between
+/// create and rename leaves it forever — `evict` counts
+/// only `*.png`. The sweep follows the house shape (the
+/// nav/state stale-temp cleaners): only temps older than
+/// an hour are removed, so a live peer process's
+/// in-flight store is never touched. Best-effort
+/// throughout.
 pub fn sweep_stale_icon_temps(dir: &Path) {
     const STALE_TEMP: std::time::Duration = std::time::Duration::from_secs(3600);
     let Ok(rd) = std::fs::read_dir(dir) else {
@@ -374,8 +366,7 @@ pub fn sweep_stale_icon_temps(dir: &Path) {
         let stale = entry
             .metadata()
             .and_then(|m| m.modified())
-            .map(|t| t.elapsed().map(|age| age > STALE_TEMP).unwrap_or(false))
-            .unwrap_or(false);
+            .is_ok_and(|t| t.elapsed().is_ok_and(|age| age > STALE_TEMP));
         if stale {
             let _ = std::fs::remove_file(entry.path());
         }
@@ -384,11 +375,11 @@ pub fn sweep_stale_icon_temps(dir: &Path) {
 
 impl IconCache {
     pub fn new(dir: PathBuf) -> Self {
-        // Opening the cache is the sweep point (REMASTER
-        // 04-F4): leftovers from crashed stores are reaped
-        // before anything reads or writes here.
+        // Opening the cache is the sweep point: leftovers
+        // from crashed stores are reaped before anything
+        // reads or writes here.
         sweep_stale_icon_temps(&dir);
-        IconCache {
+        Self {
             dir,
             uris: HashMap::new(),
         }
@@ -703,9 +694,9 @@ mod tests {
 
     #[test]
     fn already_cached_refreshes_only_a_stale_mtime() {
-        // a re-store of the
-        // same bytes refreshes the eviction mtime ONLY
-        // when the cached file is older than 24 h.
+        // A re-store of the same bytes refreshes the
+        // eviction mtime ONLY when the cached file is
+        // older than 24 h.
         let dir = temp_dir("refresh");
         let key = "https://example.com";
         let bytes = png(64);
@@ -725,9 +716,6 @@ mod tests {
             StoreVerdict::AlreadyCached
         );
         assert_eq!(mtime(&path), before, "a fresh cache file is not rewritten");
-        // Two days old: the same bytes are rewritten and
-        // the mtime is fresh again; the verdict is still
-        // AlreadyCached and the bytes are unchanged.
         age(&path, 2 * 24 * 3600);
         assert_eq!(
             store_icon(&dir, key, &bytes).unwrap(),
@@ -774,10 +762,10 @@ mod tests {
 
     #[test]
     fn remaster_stale_icon_temps_are_swept_fresh_ones_kept() {
-        // REMASTER 04-F4: a crashed store's leftover temp
-        // older than an hour is reaped when the cache
-        // opens; a fresh temp (a live peer's in-flight
-        // store) and real icons are untouched.
+        // A crashed store's leftover temp older than an
+        // hour is reaped when the cache opens; a fresh
+        // temp (a live peer's in-flight store) and real
+        // icons are untouched.
         let dir = temp_dir("tempsweep");
         let stale = dir.join("example.com.png.4242.tmp");
         std::fs::write(&stale, b"torn").unwrap();
@@ -818,10 +806,7 @@ mod tests {
         // Same host, other path/scheme-spelling: one icon.
         let uri = cache.data_uri_for_url("https://example.com/other");
         assert_eq!(uri, data_uri_for(&bytes));
-        assert_eq!(
-            cache.cached_uri_for_url("https://example.com/third"),
-            uri.clone()
-        );
+        assert_eq!(cache.cached_uri_for_url("https://example.com/third"), uri);
         assert_eq!(cache.uri_map().len(), 1);
         assert_eq!(cache.uri_map().get("https://example.com"), uri.as_ref());
         // A fresh cache over the same dir loads it back.

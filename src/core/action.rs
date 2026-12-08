@@ -1,44 +1,9 @@
-//! Start-page action dispatch — the SINGLE decision point for
-//! every start-page gesture (carried into v22
-//! unchanged in semantics).
-//!
 //! The start page offers four privileged gestures: open a recent
 //! file, open the file picker, open a detected local service, and
 //! open one of the author's social pages. The design rules:
 //!
-//! - **Two transports, one dispatch.** Clicks travel primarily as
-//!   `window.ipc` messages and fall back to legacy `pico://…`
-//!   anchor navigations when `window.ipc` is unavailable. Both
-//!   transports parse into the same [`RawAction`] and are decided
-//!   by the same [`dispatch`] — there is no second gate.
-//! - **The gate is explicit state.** The caller supplies a
-//!   [`Requester`] (is this webview the start tab? what page is
-//!   it showing right now?) and [`dispatch`] requires BOTH. A
-//!   start tab that has navigated away, and any other tab
-//!   regardless of what it shows, are denied — and the gate runs
-//!   BEFORE transport parsing, so a hostile page cannot probe
-//!   the parser through a denied request.
-//! - **Pure and total.** No I/O, no panics; every input produces
-//!   a typed [`Decision`], and the app layer logs each one —
-//!   silent action death is the historical bug being defended
-//!   against, so the decision IS the log line.
-//! - **Social destinations are enum-only** ([`SocialSite`]): no
-//!   URL for them ever crosses either transport.
-//!
-//! v22 adds [`is_action_url`] here (it lived as an ad-hoc helper
-//! in v21's app layer): the new-window router needs the same
-//! classification, and classifications belong with the dispatch.
-//!
-//! v24 adds the recents-management gestures through the SAME
-//! dispatch: `recent-remove` (per-row ×),
-//! `recents-clear`, and `recents-visibility` (hide/show the
-//! section). Same gate, same transports, same one-log-line law —
-//! new action kinds, no new gate.
-//!
-//! 0.30 adds `stats-reset` (the savings band's Reset control)
-//! the same way: zeroing the user's own statistics
-//! is a privileged gesture exactly like clearing recents, so
-//! it rides this dispatch and no other path exists.
+//! Same gate, same transports, same one-log-line law — new
+//! action kinds, no new gate.
 
 use std::path::PathBuf;
 
@@ -57,9 +22,6 @@ pub const MAX_SERVICE_URL_BYTES: usize = 2048;
 /// How an action request arrived.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActionSource {
-    /// An anchor navigation to a `pico://…` action URL (legacy
-    /// fallback transport), or a web URL clicked on the start
-    /// page (a service card whose IPC path was unavailable).
     Url(String),
     /// A `window.ipc` message body from the start page's script.
     Ipc(String),
@@ -71,11 +33,7 @@ pub enum ActionSource {
 pub struct Requester {
     /// True when the requesting webview is the start tab.
     pub is_start_tab: bool,
-    /// ROUND 3 (history background-open): true when the
-    /// requesting webview is one of Pico's own internal-page
-    /// tabs (the start tab or the history tab, by the app's
-    /// own tab flags — never from page-supplied data). Such
-    /// a requester may post `service` actions ONLY (see
+    /// Such a requester may post `service` actions ONLY (see
     /// [`dispatch`]); every other action kind still requires
     /// the full start-tab + start-page gate.
     pub is_internal_tab: bool,
@@ -92,13 +50,13 @@ enum RawAction {
     Recent(String),
     Social(String),
     Service(String),
-    /// v24: remove the recent at this (stringly) index.
+    /// Remove the recent at this (stringly) index.
     RecentRemove(String),
-    /// v24: empty the recents list.
+    /// Empty the recents list.
     RecentsClear,
-    /// v24: set the Recents section's persisted visibility.
+    /// Set the Recents section's persisted visibility.
     RecentsVisibility(bool),
-    /// 0.30: zero the savings book (band's Reset control).
+    /// Zero the savings book (band's Reset control).
     StatsReset,
 }
 
@@ -120,13 +78,13 @@ impl DenyReason {
     /// Stable log spelling.
     pub fn as_str(self) -> &'static str {
         match self {
-            DenyReason::NotStartTab => "not-start-tab",
-            DenyReason::NotOnStartPage => "not-on-start-page",
-            DenyReason::Malformed => "malformed",
-            DenyReason::UnknownAction => "unknown-action",
-            DenyReason::RecentOutOfRange => "recent-out-of-range",
-            DenyReason::BadServiceUrl => "bad-service-url",
-            DenyReason::UnknownSocialSite => "unknown-social-site",
+            Self::NotStartTab => "not-start-tab",
+            Self::NotOnStartPage => "not-on-start-page",
+            Self::Malformed => "malformed",
+            Self::UnknownAction => "unknown-action",
+            Self::RecentOutOfRange => "recent-out-of-range",
+            Self::BadServiceUrl => "bad-service-url",
+            Self::UnknownSocialSite => "unknown-social-site",
         }
     }
 }
@@ -139,14 +97,14 @@ pub enum Decision {
     OpenPicker,
     OpenService(String),
     OpenSocial(SocialSite),
-    /// v24: remove the recent at this index (range-checked
+    /// Remove the recent at this index (range-checked
     /// against the same list snapshot the page rendered from).
     RemoveRecent(usize),
-    /// v24: empty the recents list.
+    /// Empty the recents list.
     ClearRecents,
-    /// v24: persist the Recents section's visibility.
+    /// Persist the Recents section's visibility.
     SetRecentsHidden(bool),
-    /// 0.30: zero the savings book (lifetime, session, ledger).
+    /// Zero the savings book (lifetime, session, ledger).
     ResetStats,
     Deny(DenyReason),
 }
@@ -242,11 +200,9 @@ pub fn looks_like_action(body: &str) -> bool {
     v.get("kind").and_then(|k| k.as_str()) == Some("action")
 }
 
-/// Polish F1 (UX): how a start-page open should land —
-/// derived from the click's modifiers, forwarded by
-/// `postAction` as the IPC body's `open` field. The legacy
-/// URL transport carries no modifiers, so it is always
-/// [`OpenMode::SameTab`] (the anchor's own navigation).
+/// How a start-page open should land — derived from the click's
+/// modifiers, forwarded by `postAction` as the IPC body's
+/// `open` field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpenMode {
     /// Plain click on a start-page element that today
@@ -257,12 +213,10 @@ pub enum OpenMode {
     /// Ctrl+click / middle-click: open a NEW tab and do NOT
     /// activate it.
     Background,
-    /// No open disposition requested (management gestures,
-    /// legacy URL transport).
     SameTab,
 }
 
-/// The open disposition for one action source (polish F1).
+/// The open disposition for one action source.
 /// Pure string discipline like the rest of this module: an
 /// `open` field outside the vocabulary is ignored here and
 /// refused in `parse_ipc`.
@@ -287,8 +241,8 @@ pub fn open_mode(source: &ActionSource) -> OpenMode {
 struct IpcAction {
     kind: String,
     action: String,
-    /// Polish F1: the click's open disposition
-    /// ("foreground" | "background"), when the page sent one.
+    /// The click's open disposition ("foreground" |
+    /// "background"), when the page sent one.
     #[serde(default)]
     open: Option<String>,
     #[serde(default)]
@@ -320,7 +274,7 @@ fn parse_ipc(body: &str) -> Result<RawAction, DenyReason> {
     if body.len() > MAX_ACTION_BODY_BYTES {
         return Err(DenyReason::Malformed);
     }
-    // Family strictness parity (research 10 §3.3): duplicate
+    // Family strictness parity: duplicate
     // top-level keys are rejected before serde can collapse
     // them last-wins, exactly as `parse_command` does, and
     // `IpcAction` denies unknown fields like its sibling
@@ -332,8 +286,8 @@ fn parse_ipc(body: &str) -> Result<RawAction, DenyReason> {
     if raw.kind != "action" {
         return Err(DenyReason::Malformed);
     }
-    // Polish F1: an `open` disposition outside the vocabulary
-    // is malformed, never silently a foreground open.
+    // An `open` disposition outside the vocabulary is
+    // malformed, never silently a foreground open.
     if let Some(open) = raw.open.as_deref() {
         if !matches!(open, "foreground" | "background") {
             return Err(DenyReason::Malformed);
@@ -424,21 +378,13 @@ pub fn dispatch(source: &ActionSource, requester: &Requester, recents: &[String]
     // The gate comes first and is conjunctive: start tab AND
     // start page. Transport parsing of a denied request never
     // runs, so a hostile page cannot probe the parser through
-    // this path.
-    //
-    // ROUND 3 (history background-open): ONE widening. The
-    // history page posts the same `service` action (with
-    // open:"background" for Ctrl/middle-click) as the start
-    // page, so a requester tab showing one of Pico's own
-    // internal pages (start or history — the `pico://` page
-    // set this dispatcher recognises, by the app's own tab
-    // flags) may post `service` actions, under exactly the
-    // same URL screening the start path applies below. The
-    // widening is service-only: parsing runs for an internal
-    // requester (Pico's own trusted pages, never web
-    // content), and any non-service action from a non-start
-    // requester is denied exactly as before. Web-content
-    // requesters stay denied before parsing, unchanged.
+    // this path. The history page posts the same `service`
+    // action (with open:"background" for Ctrl/middle-click) as
+    // the start page, so a requester tab showing one of Pico's
+    // own internal pages (start or history — the `pico://`
+    // page set this dispatcher recognises, by the app's own
+    // tab flags) may post `service` actions, under exactly the
+    // same URL screening the start path applies below.
     let current = normalize_pico_url(&requester.current_url);
     let current_base = current.split(['?', '#']).next().unwrap_or_default();
     let current_base = current_base.trim_end_matches('/');
@@ -507,11 +453,11 @@ pub fn dispatch(source: &ActionSource, requester: &Requester, recents: &[String]
             None => Decision::Deny(DenyReason::UnknownSocialSite),
         },
         RawAction::Service(url) => {
-            // a credentialed
-            // URL is refused too. There is no legitimate
-            // credentialed service URL — `detect` builds
-            // service URLs from localhost origins only —
-            // and `web_origin` ACCEPTS userinfo spellings
+            // A credentialed URL is refused too. There is
+            // no legitimate credentialed service URL —
+            // `detect` builds service URLs from localhost
+            // origins only — and `web_origin` ACCEPTS
+            // userinfo spellings
             // (`https://google.com:443@evil.example/`
             // parses with origin evil.example), so behind
             // the start-page gate a page could otherwise

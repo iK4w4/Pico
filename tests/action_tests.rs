@@ -1,14 +1,4 @@
-//! Seam tests for the v17 start-page action rebuild (AUDIT V17-1).
-//!
-//! Two seams that no v16 test exercised end-to-end:
-//! 1. `core::action::dispatch` — the single decision function for
-//!    start-page actions, tested over the full
-//!    requester × action matrix for BOTH transports (IPC JSON and
-//!    legacy action URLs).
-//! 2. `core::fileopen::resolve_open_target` — the shared file-open
-//!    core, tested against real files on disk. The file case is
-//!    the regression pin for AUDIT V17-2 (v13–v16 joined the file
-//!    name onto the file itself and failed every file open).
+//! Seam tests for the start-page action rebuild.
 
 use std::path::PathBuf;
 
@@ -107,9 +97,9 @@ fn recent_valid_index_opens_the_path_via_both_transports() {
 
 #[test]
 fn ipc_parser_rejects_unknown_fields_and_duplicate_keys() {
-    // Worker F (research 10 §3.3): parse_ipc is at family
-    // strictness — an extra field or a repeated top-level key
-    // is Malformed, never silently tolerated / last-wins.
+    // parse_ipc is at family strictness — an extra field or a
+    // repeated top-level key is Malformed, never silently
+    // tolerated / last-wins.
     let r = recents();
     for body in [
         r#"{"kind":"action","action":"pick-file","extra":1}"#,
@@ -231,12 +221,6 @@ fn service_opens_via_both_transports() {
 
 #[test]
 fn service_opens_from_the_history_tab_but_nothing_else_does() {
-    // ROUND 3 (history background-open): the History page posts
-    // the same service action as the start page (Ctrl/middle-
-    // click opens a background tab). An internal tab showing
-    // the history page is admitted for Service ONLY — every
-    // other action kind still needs the start tab on the start
-    // page — and a web-content requester is denied as before.
     let r = recents();
     let history_tab = Requester {
         is_start_tab: false,
@@ -275,7 +259,7 @@ fn service_opens_from_the_history_tab_but_nothing_else_does() {
 
 #[test]
 fn credentialed_service_urls_deny_on_both_transports() {
-    // AUDIT 0.41.3 (E-S-B): the Service verb behind the
+    // The Service verb behind the
     // start gate accepted credentialed URLs — including
     // the authority-confusion spelling whose real host
     // is the part AFTER the `@`. Both deny on BOTH
@@ -404,8 +388,7 @@ fn recent_out_of_range_and_malformed_indexes() {
         assert!(
             matches!(
                 d,
-                Decision::Deny(DenyReason::Malformed)
-                    | Decision::Deny(DenyReason::RecentOutOfRange)
+                Decision::Deny(DenyReason::Malformed | DenyReason::RecentOutOfRange)
             ),
             "{bad} -> {d:?}"
         );
@@ -529,8 +512,6 @@ fn kind_labels_cover_both_transports() {
         "recent"
     );
     assert_eq!(kind_label(&ipc("junk")), "unknown");
-    // v24 kinds label distinctly — "recent" must not swallow
-    // "recent-remove" on either transport.
     assert_eq!(kind_label(&url("pico://recent-remove/0")), "recent-remove");
     assert_eq!(kind_label(&url("pico://recents-clear")), "recents-clear");
     assert_eq!(
@@ -556,7 +537,7 @@ fn kind_labels_cover_both_transports() {
 }
 
 // ---------------------------------------------------------------------
-// v24 recents management (AUDIT V24-2): remove / clear / hide,
+// Remove / clear / hide,
 // through the SAME gate as every other gesture.
 // ---------------------------------------------------------------------
 
@@ -638,8 +619,6 @@ fn recents_clear_and_visibility_decide_via_both_transports() {
 #[test]
 fn recents_management_is_gated_and_range_checked() {
     let r = recents();
-    // The gate denies the new kinds from everywhere the old
-    // kinds are denied — non-start tab, and start tab away.
     for req in [&other_at_website(), &other_at_start(), &start_at_website()] {
         assert_eq!(
             dispatch(
@@ -723,11 +702,11 @@ fn recents_management_is_gated_and_range_checked() {
 }
 
 // ---------------------------------------------------------------------
-// resolve_open_target — the shared file-open core (AUDIT V17-2).
+// resolve_open_target — the shared file-open core.
 // ---------------------------------------------------------------------
 
 fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("pico-v20-open-{name}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("pico-open-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create scratch dir");
     dir
@@ -735,8 +714,6 @@ fn scratch(name: &str) -> PathBuf {
 
 #[test]
 fn resolve_file_points_at_the_file_itself() {
-    // THE v17 regression pin: with v13–v16's `canonical.join(&rel)`
-    // check this resolution failed for every regular file.
     let dir = scratch("file");
     let file = dir.join("My Page.html");
     std::fs::write(&file, "<title>x</title>").expect("write file");
@@ -803,8 +780,6 @@ fn resolve_unc_is_refused_before_any_filesystem_touch() {
     }
 }
 
-// ---- AUDIT V26 (D5): conversion closes the privileged gate ----
-
 /// The app assembles `Requester` from the tab's LIVE fields
 /// (`is_start`, `url`) at dispatch time. `convert_start_tab`
 /// flips both in the same instant it loads the target, so the
@@ -814,7 +789,7 @@ fn resolve_unc_is_refused_before_any_filesystem_touch() {
 /// This is the core-level pin for the conversion's security
 /// follow-through; the app-level wiring is compile-checked.
 #[test]
-fn v26_converted_start_tab_loses_the_gate() {
+fn converted_start_tab_loses_the_gate() {
     let r = recents();
     let before = Requester {
         is_start_tab: true,

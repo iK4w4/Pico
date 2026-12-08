@@ -31,8 +31,7 @@ Get `Pico.exe` from the [Releases](https://github.com/iK4w4/Pico/releases)
 page and run it. It needs the Microsoft Edge WebView2 Runtime, which
 ships with Windows 11 and recent Windows 10.
 
-- Size: 2,129,408 bytes
-- SHA-256: 2d7c571fd41daf4a3455a1bb257945f9203058db63a57fdca539ce3f191616b4
+Each release lists the exe's size and SHA-256 in its notes.
 
 ## Screenshots
 
@@ -71,12 +70,10 @@ in `%LOCALAPPDATA%\Pico`: settings, bookmarks and history, the log,
 download state, the cached filter lists and the WebView2 profile.
 Downloaded files land in your Windows Downloads folder.
 
-The first run of 0.41.0 or later moves an old `data\` folder from
-beside the exe into the new home by itself: the copy is verified
-before the old folder is removed, and if anything cannot be verified
-the old folder is left exactly where it was and Pico runs from the
-copies. Files an older Pico put in a `Downloads` folder beside the
-exe stay where they are — Pico still finds them for its records.
+On first run, an old `data\` folder from beside the exe is moved
+into the new home by itself: the copy is verified before the old
+folder is removed, and if anything cannot be verified the old
+folder is left exactly where it was and Pico runs from the copies.
 
 ## Troubleshooting
 
@@ -97,9 +94,7 @@ download.
 Cookies are scoped per download task and never logged, file names
 are made safe, the local server sits behind a host wall, and Pico's
 internal pages cannot be opened or driven by web content.
-[SECURITY.md](SECURITY.md) describes the design in full, including
-the audit passes and the 0.41.0 move of all data into
-`%LOCALAPPDATA%\Pico`.
+[SECURITY.md](SECURITY.md) describes the design in full.
 
 ## Build from source
 
@@ -108,16 +103,36 @@ LLVM). Then:
 
 ```
 cargo xwin build --release --locked --target x86_64-pc-windows-msvc
-python scripts/check_no_manifest.py target/x86_64-pc-windows-msvc/release/Pico.exe
+cargo run --no-default-features --example pe_gate -- --expect-icon target/x86_64-pc-windows-msvc/release/Pico.exe
 ```
 
-The gate script proves the shipped binary carries **no embedded
-manifest** (zero RT_MANIFEST entries), only the icon resource, and
-no CRT imports — Pico's hard laws, checked on the final artifact.
-The test battery is `scripts/battery.sh` (Rust suites plus a DOM
-suite that drives the real pages in jsdom). Filter lists are
-downloaded, never bundled; their licenses stay with them
-([SOURCES.md](SOURCES.md)).
+On Windows with Visual Studio Build Tools, a plain
+`cargo build --release --target x86_64-pc-windows-msvc` works too.
+From Linux or macOS without `cargo-xwin`, fetch the SDK with
+[`xwin`](https://github.com/Jake-Shadle/xwin) and link with the
+`rust-lld` that ships with Rust:
+
+```
+xwin --accept-license --arch x86_64 splat --output ~/xwin-sdk
+export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link   # rust-lld, symlinked as lld-link
+export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS="-Lnative=$HOME/xwin-sdk/crt/lib/x86_64 -Lnative=$HOME/xwin-sdk/sdk/lib/um/x86_64 -Lnative=$HOME/xwin-sdk/sdk/lib/ucrt/x86_64"
+cargo build --release --locked --target x86_64-pc-windows-msvc
+```
+
+The `pe_gate` check proves the shipped binary carries **no embedded
+manifest** (zero RT_MANIFEST entries), a static CRT and the GUI
+subsystem, and that the icon resource is present.
+
+Everything that does not need a window lives in the `pico_core`
+library and is tested on any host:
+
+```
+cargo test --no-default-features
+cargo clippy --no-default-features --all-targets
+```
+
+Filter lists are downloaded, never bundled; their licenses stay
+with them ([SOURCES.md](SOURCES.md)).
 
 ## Credits
 

@@ -1,8 +1,3 @@
-//! Repeatable benchmark harness for BUILD_NOTES (Linux host numbers;
-//! the Windows binary shares this exact core code).
-//!
-//! Run: `cargo run --release --locked --no-default-features --example bench`
-//!
 //! Measures:
 //! 1. static-server small-file requests — sequential on keep-alive
 //!    connections (latency) and 8-way parallel (throughput);
@@ -19,7 +14,7 @@ use std::time::{Duration, Instant};
 fn get_once(port: u16, path: &str, range: Option<&str>) -> (u16, usize) {
     let mut s = TcpStream::connect(("127.0.0.1", port)).expect("connect");
     s.set_read_timeout(Some(Duration::from_secs(30))).ok();
-    let range_line = range.map(|r| format!("Range: {r}\r\n")).unwrap_or_default();
+    let range_line = range.map_or_default(|r| format!("Range: {r}\r\n"));
     s.write_all(
         format!(
             "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{range_line}Connection: close\r\n\r\n"
@@ -64,7 +59,7 @@ fn bench_conn(s: &mut TcpStream, port: u16, path: &str, n: usize) {
 }
 
 fn main() {
-    let base = std::env::temp_dir().join(format!("pico-v17-bench-{}", std::process::id()));
+    let base = std::env::temp_dir().join(format!("pico-bench-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).expect("mkdir");
     std::fs::write(base.join("app.js"), "console.log('pico bench');\n").expect("small file");
@@ -212,7 +207,7 @@ fn main() {
     bench_shield();
 }
 
-/// Shield decision latency (AUDIT V21): compile the synthetic
+/// Shield decision latency: compile the synthetic
 /// corpus (tests/fixtures — the public build carries no real
 /// lists to compile) once, then time 10k mixed decisions (ad
 /// URLs, benign URLs, first/third party, several resource
@@ -234,7 +229,7 @@ fn bench_shield() {
     .iter()
     .map(|n| std::fs::read_to_string(base.join(n)).expect("synthetic fixture list"))
     .collect();
-    let refs: Vec<&str> = lists.iter().map(|s| s.as_str()).collect();
+    let refs: Vec<&str> = lists.iter().map(std::string::String::as_str).collect();
     let t = Instant::now();
     let engine = ShieldEngine::compile(&refs);
     println!("shield compile: {:?}", t.elapsed());

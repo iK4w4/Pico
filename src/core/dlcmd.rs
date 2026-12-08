@@ -1,14 +1,5 @@
-//! Downloads command table (0.34) — the SINGLE vocabulary
+//! Downloads command table — the SINGLE vocabulary
 //! for every downloads command on every surface.
-//!
-//! Before 0.34 the downloads verbs lived in three places
-//! that had drifted apart: the chrome's snake_case commands
-//! (`core::ipc::Command::DownloadPause`, `download_pause`,
-//! …), the downloads page's kebab verbs (`core::dlaction`,
-//! `{"kind":"dl","action":"pause",…}`), and ad-hoc arms in
-//! `app.rs`. Five patch rounds against that split failed in
-//! the field, so 0.34 rebuilds the coordination layer from
-//! zero around one table: [`DL_COMMANDS`].
 //!
 //! The canonical wire body on EVERY surface is a JSON
 //! object `{"kind":"dl","action":"<verb>", ...args}` with
@@ -47,12 +38,6 @@
 //!   as `core::ipc::Command`s), and its envelope's boot/req
 //!   dedupe drops replays and stale boots.
 //!
-//! Both transports additionally enforce the per-verb surface
-//! table below: after parsing, the app checks
-//! [`DlCommandSpec::allows`] for the transport's surface and
-//! denies a verb that surface never emits (through 0.35.1 the table was documentation only and both
-//! transports accepted every verb).
-//!
 //! One verb is client-only: `copy-link` copies the task's
 //! URL to the clipboard inside the page and is NEVER
 //! dispatched to Rust. It sits in the table so the
@@ -66,8 +51,6 @@ use serde::Deserialize;
 use crate::core::addr::normalize_pico_url;
 use crate::core::download::{is_downloadable_url, MAX_CONNECTIONS, MIN_CONNECTIONS};
 
-/// The downloads page's canonical URL (moved here from
-/// `core::dlaction`, which 0.34 folds into this module).
 pub const DOWNLOADS_URL: &str = "pico://downloads";
 
 /// Hard cap on a downloads-command body. The largest
@@ -141,34 +124,15 @@ impl DlCommandSpec {
 
 use DlSurface::{Chrome, Page, Start};
 
-/// THE command table (0.34). The verb set is the union of
-/// the 0.33 chrome snake names and the downloads page's
+/// THE command table. The verb set is the union of
+/// the chrome snake names and the downloads page's
 /// dlaction verbs, canonicalized to the page's kebab
 /// verbs:
-///
-/// - chrome `downloads` / `downloads_close` /
-///   `downloads_page` → `open-panel` / `close-panel` /
-///   `open-page`;
-/// - chrome `download_pause` / `download_resume` /
-///   `download_cancel` / `download_add` /
-///   `download_set_conn` / `download_set_default_conn` /
-///   `download_open_folder` → `pause` / `resume` /
-///   `cancel` / `add-url` / `set-connections` /
-///   `set-default-connections` / `open-folder` (no id);
-/// - page verbs keep their kebab names (`pause`, `resume`,
-///   `restart`, `refresh`, `remove`, `delete-file`,
-///   `open-file`, `open-folder` with id, `add-url`,
-///   `set-max-concurrent`, `set-speed-limit`,
-///   `clear-completed`, `clear-all`);
-/// - `copy-link` is the page's clipboard-local row action;
-/// - `dismiss-notice` is the popover toast's click
-///   semantics (0.33: the toast click retires the notice
-///   and routes onward) as a first-class verb.
 ///
 /// `cancel` and `remove` are DISTINCT verbs with distinct
 /// histories — the chrome's cancel button (which reads
 /// "Remove from list" on a finished row) and the page's
-/// `remove` — even though the 0.33 manager serves both
+/// `remove` — even though the manager serves both
 /// through one method; see the mapping note on
 /// `core::dlcoord::DlBackend::remove`.
 pub const DL_COMMANDS: &[DlCommandSpec] = &[
@@ -223,7 +187,7 @@ pub const DL_COMMANDS: &[DlCommandSpec] = &[
     DlCommandSpec {
         name: "remove",
         args: DlArgSchema::Id,
-        // the popover's × on a finished row is
+        // The popover's × on a finished row is
         // "Remove from list" and emits `remove` too — the
         // table now matches the shipped renderers.
         surfaces: &[Chrome, Page],
@@ -308,11 +272,9 @@ pub fn spec_for(name: &str) -> Option<&'static DlCommandSpec> {
     DL_COMMANDS.iter().find(|s| s.name == name)
 }
 
-/// Why a downloads command was denied. Each variant is one
-/// log word; the set is closed so a denial is always
-/// classifiable from pico.log. The first four variants are
-/// dlaction's, unchanged; `ClientOnly` is new in 0.34 (the
-/// unified table names a verb dlaction never saw).
+/// Why a downloads command was denied. Each variant is one log
+/// word; the set is closed so a denial is always classifiable
+/// from pico.log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DlDeny {
     NotDownloadsTab,
@@ -326,11 +288,11 @@ impl DlDeny {
     /// Stable log spelling.
     pub fn label(self) -> &'static str {
         match self {
-            DlDeny::NotDownloadsTab => "not-downloads-tab",
-            DlDeny::NotOnDownloadsPage => "not-on-downloads-page",
-            DlDeny::Malformed => "malformed",
-            DlDeny::UnknownAction => "unknown-action",
-            DlDeny::ClientOnly => "client-only",
+            Self::NotDownloadsTab => "not-downloads-tab",
+            Self::NotOnDownloadsPage => "not-on-downloads-page",
+            Self::Malformed => "malformed",
+            Self::UnknownAction => "unknown-action",
+            Self::ClientOnly => "client-only",
         }
     }
 
@@ -384,26 +346,26 @@ impl DlCommand {
     /// this command came from) — the app's log spelling.
     pub fn name(&self) -> &'static str {
         match self {
-            DlCommand::OpenPanel => "open-panel",
-            DlCommand::ClosePanel => "close-panel",
-            DlCommand::OpenPage => "open-page",
-            DlCommand::Pause(_) => "pause",
-            DlCommand::Resume(_) => "resume",
-            DlCommand::Cancel(_) => "cancel",
-            DlCommand::Restart(_) => "restart",
-            DlCommand::Refresh(..) => "refresh",
-            DlCommand::Remove(_) => "remove",
-            DlCommand::DeleteFile(_) => "delete-file",
-            DlCommand::OpenFile(_) => "open-file",
-            DlCommand::OpenFolder(_) => "open-folder",
-            DlCommand::AddUrl(_) => "add-url",
-            DlCommand::SetConnections(..) => "set-connections",
-            DlCommand::SetDefaultConnections(_) => "set-default-connections",
-            DlCommand::SetMaxConcurrent(_) => "set-max-concurrent",
-            DlCommand::SetSpeedLimitKbps(_) => "set-speed-limit",
-            DlCommand::DismissNotice => "dismiss-notice",
-            DlCommand::ClearCompleted => "clear-completed",
-            DlCommand::ClearAll => "clear-all",
+            Self::OpenPanel => "open-panel",
+            Self::ClosePanel => "close-panel",
+            Self::OpenPage => "open-page",
+            Self::Pause(_) => "pause",
+            Self::Resume(_) => "resume",
+            Self::Cancel(_) => "cancel",
+            Self::Restart(_) => "restart",
+            Self::Refresh(..) => "refresh",
+            Self::Remove(_) => "remove",
+            Self::DeleteFile(_) => "delete-file",
+            Self::OpenFile(_) => "open-file",
+            Self::OpenFolder(_) => "open-folder",
+            Self::AddUrl(_) => "add-url",
+            Self::SetConnections(..) => "set-connections",
+            Self::SetDefaultConnections(_) => "set-default-connections",
+            Self::SetMaxConcurrent(_) => "set-max-concurrent",
+            Self::SetSpeedLimitKbps(_) => "set-speed-limit",
+            Self::DismissNotice => "dismiss-notice",
+            Self::ClearCompleted => "clear-completed",
+            Self::ClearAll => "clear-all",
         }
     }
 }
@@ -686,7 +648,7 @@ mod tests {
 
     #[test]
     fn widened_verbs_allow_chrome_and_page() {
-        // 0.35: the popover (chrome surface) emits both
+        // The popover (chrome surface) emits both
         // verbs too — clear-completed from its footer and
         // open-file from its rows (the shared dlrows
         // renderer). Both rows carry [Chrome, Page].
@@ -861,7 +823,7 @@ mod tests {
         assert_eq!(
             parse_dl_body(r#"{"kind":"dl","action":"set-connections","id":7,"connections":8}"#),
             Err(DlDeny::Malformed),
-            "the wire name is conn (0.34 integration settlement): \
+            "the wire name is conn \
              the old connections spelling is an unknown field"
         );
         assert_eq!(
@@ -905,7 +867,7 @@ mod tests {
 
     #[test]
     fn unknown_action_wrong_kind_unknown_fields_and_client_only() {
-        // Ported from dlaction, plus the 0.34 client-only row.
+        // Ported from dlaction, plus the client-only row.
         assert_eq!(
             parse_dl_body(r#"{"kind":"dl","action":"explode","id":1}"#),
             Err(DlDeny::UnknownAction)

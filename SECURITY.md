@@ -1,31 +1,8 @@
 # Pico — Security Model
 
-This document describes the **public build** of Pico 0.42.0 —
-the one built from this source tree. The `Pico.exe` attached
-to this repository's releases is built from this tree.
-
-The author also keeps a private variant that bundles its
-filter lists instead of downloading them. That variant is
-**not** distributed; nothing in this document describes it.
-This document describes only what the public build does
-today, including the download manager added in 0.32 and the
-audit pass that shipped in 0.40.1.
-
-0.40.2 came out of an external review of the 0.40.1
-source. It fixes a Windows file-handle bug that
-could fail the one-time data migration, closes
-mixed-separator UNC and device-path spellings that
-slipped past the local-path gates, and corrects
-local-server error responses that advertised a
-body they never sent for non-GET requests.
-
-0.41.0 moves all of Pico's data out of the folder
-beside the exe and into `%LOCALAPPDATA%\Pico` (see
-"Your data"), makes the Windows Downloads folder
-the default place downloaded files land, and adds
-bookmarks and a browsing history, stored locally
-in the same home. Tabs can be reordered by
-dragging and handed to a new Pico window.
+This document describes the **public build** of Pico — the one
+built from this source tree. The `Pico.exe` attached to this
+repository's releases is built from this tree.
 
 Pico is a young, one-person project for **local
 development**. For banking, email and anything else
@@ -33,11 +10,13 @@ sensitive, use a mainstream browser.
 
 ## Verifying the release download
 
-The `Pico.exe` attached to the 0.42.0 release is 2,129,408
-bytes with SHA-256
-`2d7c571fd41daf4a3455a1bb257945f9203058db63a57fdca539ce3f191616b4`.
-If your copy's hash differs, it is not the file published
-from this tree.
+Each release lists the size and SHA-256 of its `Pico.exe` in its
+release notes. If your copy's hash differs, it is not the file
+published from this tree. On Windows:
+
+```
+certutil -hashfile Pico.exe SHA256
+```
 
 ## Network behavior
 
@@ -57,7 +36,7 @@ from this tree.
 
 ## Downloads
 
-Since 0.32 Pico runs its own download engine instead of
+Pico runs its own download engine instead of
 the browser's. This is the largest attack surface in the
 program, so the routing is deliberately narrow:
 
@@ -232,7 +211,7 @@ Shield blocked.
   records and the WebView2 browser profile (in the
   `WebView2` subfolder). Nothing is written beside
   the exe.
-- **First run of 0.41.0 migrates the old layout.** A
+- **An older layout is migrated on first run.** A
   legacy `data\` folder beside the exe (and the older
   `%APPDATA%\Pico` fallback home, if one exists) is
   copied into the new home, the legacy log included;
@@ -290,7 +269,7 @@ product token removed. Several sign-in flows — notably
 Google's — reject or degrade the Edge token; this is
 a compatibility choice, disclosed here rather than
 hidden. Pico's own requests (the filter-list download
-and the download engine) identify as `Pico/0.42.0`.
+and the download engine) identify as `Pico/<version>`.
 
 ## Phone Teleport
 
@@ -305,22 +284,10 @@ Teleport on networks you trust.
 
 ## Dependency audit
 
-Checked **2026-11-28** for this release, on top of a
-six-front audit of Pico's own code (IPC gates, the
-download engine, the WinHTTP transport, the local
-server, the Shield, the shell and the parsers — the
-last also fuzz-probed with 574 malformed inputs, zero
-panics). The shipped dependency graph
-(`x86_64-pc-windows-msvc`) is **95 crates**; every one
-was checked against the **RustSec advisory database**.
-
-Result: `cargo audit` reports **0 known vulnerabilities** in the shipped
-graph. One "unmaintained" notice — `instant` 0.1.13,
-a transitive dependency of `notify` (the file
-watcher) — is accepted and tracked upstream; it is
-not a vulnerability. The browser engine (WebView2)
-is Microsoft's and updates through Edge / Windows
-Update.
+CI runs `cargo audit` against the RustSec advisory database on
+every push, alongside `cargo fmt --check`, `cargo clippy` and the
+full test suite. The browser engine (WebView2) is Microsoft's and
+updates through Edge / Windows Update.
 
 ## Reporting a problem
 

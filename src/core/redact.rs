@@ -14,7 +14,7 @@
 //! This is a pure display transformation — it never feeds
 //! navigation.
 //!
-//! a stated trade-off: the PATH is kept
+//! A stated trade-off: the PATH is kept
 //! whole, and Pico's own server URLs carry the per-process
 //! root token in the path (`/r/<token>/…`). An earlier draft
 //! of this module's rationale implied the token was protected
@@ -32,32 +32,12 @@ pub const MAX_LOG_VALUE_CHARS: usize = 300;
 /// contents, no fragment contents. Non-URL input passes through
 /// the same hiding + control-stripping + length cap (callers
 /// also use this for URIs from download events and error
-/// strings).
-/// Strip `user[:pass]@` from every URL embedded in a larger
-/// string (a raw IPC body, an error message). The schemed
-/// branch of [`redact_url`] handles a bare URL;
-/// (P2-6) is about the text AROUND one: for a JSON body the
-/// string before `://` is the JSON prefix, so the bare-URL
-/// branch never fires and the userinfo used to survive into
-/// the log. The authority scan stops at the first delimiter
-/// that cannot appear in an authority (path/query starts,
-/// quotes, whitespace, angle brackets).
+/// strings). Strip `user[:pass]@` from every URL embedded in a
+/// larger string (a raw IPC body, an error message). The
+/// authority scan stops at the first delimiter that cannot
+/// appear in an authority (path/query starts, quotes,
+/// whitespace, angle brackets).
 fn strip_embedded_userinfo(text: &str) -> String {
-    // the scan now
-    // recognizes TWO authority shapes:
-    // - the schemed `://` authority (the original rule),
-    // - a schemeless `//` authority, when the `//`
-    //   BEGINS one: at the string start, or immediately
-    //   after whitespace, `"`, `'`, `<`, `(` or `=` (the
-    //   shapes a URL takes inside prose, JSON, markup or
-    //   an attribute). Through 0.41.2 `//user:pass@host`
-    //   kept its password — no scheme, no strip.
-    // A `//` preceded by `:` is the schemed case (the
-    // same occurrence, handled once — `:` is not in the
-    // delimiter set, so it can never be re-processed as
-    // a schemeless start), and a `//` preceded by any
-    // other character (a letter in `a//b`, a path
-    // separator) begins no authority and is left alone.
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     loop {
@@ -121,7 +101,7 @@ pub fn redact_url(url: &str) -> String {
             // body): still hide anything behind ? or # — callers
             // pass arbitrary page-shaped text here, and a query's
             // contents are never needed to debug it. Embedded
-            // URLs lose their userinfo first (P2-6): it can sit
+            // URLs lose their userinfo first: it can sit
             // BEFORE any '?' and would otherwise survive the
             // cut verbatim.
             let stripped = strip_embedded_userinfo(url);
@@ -172,28 +152,6 @@ pub fn redact_url(url: &str) -> String {
     cap_and_clean(&out)
 }
 
-/// Invisible format characters that are NOT `char::is_control`
-/// but still forge log structure in a viewer: U+2028/U+2029
-/// (line/paragraph separators — a title containing one renders
-/// as two log lines), the bidi controls U+202A–U+202E (visual
-/// spoofing of what a line says), zero-width marks
-/// U+200B–U+200F, word joiner / invisible operators
-/// U+2060–U+2064, and the BOM U+FEFF. —
-/// shared by this module and the app logger's sanitize.
-/// the set now also covers the bidi
-/// ISOLATES U+2066–U+2069 (the modern replacement for the
-/// covered embeddings, equally able to reorder what a log
-/// line appears to say), the Arabic letter mark U+061C, the
-/// soft hyphen U+00AD, U+180E, the deprecated format controls
-/// U+206A–U+206F, and the interlinear annotation anchors
-/// U+FFF9–U+FFFB.
-/// the set now also covers
-/// U+2065 (an unassigned-but-format slot in the invisible
-/// operators block, rendered as nothing by viewers) and
-/// the Unicode Tags range — the language tag U+E0001 and
-/// the tag characters U+E0020–U+E007F, which are invisible
-/// in rendering yet survive copy/paste, so a host or log
-/// line carrying one looks identical to one without it.
 pub fn is_invisible_format(c: char) -> bool {
     matches!(c,
         '\u{00AD}' | '\u{061C}' | '\u{180E}' | '\u{2028}' | '\u{2029}'
@@ -228,9 +186,6 @@ mod tests_v28 {
 
     #[test]
     fn invisible_format_characters_are_stripped() {
-        // A5-L6: U+2028 forges a line break in viewers, U+202E
-        // spoofs direction, zero-width marks hide content —
-        // none are is_control(), all must be cleaned.
         let dirty = "title\u{2028}forged\u{202E}evil\u{200B}x\u{FEFF}";
         let clean = cap_and_clean(dirty);
         assert!(!clean.contains('\u{2028}'));
@@ -239,7 +194,7 @@ mod tests_v28 {
         assert!(!clean.contains('\u{FEFF}'));
         assert!(is_invisible_format('\u{2029}'));
         assert!(is_invisible_format('\u{2060}'));
-        // A5-4 (v29): the bidi isolates and the Arabic letter
+        // The bidi isolates and the Arabic letter
         // mark — the modern spoofing set.
         assert!(is_invisible_format('\u{2066}'));
         assert!(is_invisible_format('\u{2069}'));

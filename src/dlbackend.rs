@@ -1,4 +1,4 @@
-//! The downloads coordinator's backend adapter (0.34):
+//! The downloads coordinator's backend adapter:
 //! [`ManagerBackend`] implements the core's
 //! `pico_core::core::dlcoord::DlBackend` trait by forwarding
 //! to the bin's [`DownloadManager`]. This is the ONLY seam
@@ -6,7 +6,7 @@
 //! coordinator decides, this adapter executes against the
 //! manager's `&self` handle API.
 //!
-//! `remove` is the one non-1:1 verb: the 0.33 manager has
+//! `remove` is the one non-1:1 verb: the manager has
 //! no pure remove-record method, so it forwards to
 //! `DownloadManager::cancel`, whose semantics are exactly
 //! the downloads page's intent for `remove` — a Complete
@@ -36,23 +36,20 @@ impl ManagerBackend {
     /// were loaded from disk and the resolved downloads
     /// folder — the two facts every downloads question
     /// starts from.
-    pub fn new(manager: DownloadManager) -> ManagerBackend {
+    pub fn new(manager: DownloadManager) -> Self {
         let count = manager.views().len();
         let dir = manager.downloads_dir();
         crate::log::info(&format!(
             "downloads: {count} task(s) loaded; folder {}",
             dir.display()
         ));
-        // F-A1 (0.41.0 WS-D): say when the legacy fallback
-        // folder is armed, so a field log shows which
-        // folder a pre-0.41 task file was resolved from.
         if let Some(legacy) = manager.legacy_downloads_dir() {
             crate::log::info(&format!(
                 "downloads: legacy fallback folder {}",
                 legacy.display()
             ));
         }
-        ManagerBackend(manager)
+        Self(manager)
     }
 }
 

@@ -1,13 +1,4 @@
-//! AppData data home + theme persistence (0.41.0).
-//!
-//! 0.41.0 moves ALL runtime data to `%LOCALAPPDATA%\Pico\`
-//! (the v27 beside-exe design is reversed by the user's
-//! order): the resolver chain (known folder → LOCALAPPDATA
-//! → APPDATA-derived Local → home) and the migration
-//! planner are pure with their facts injected; the copier
-//! and the full legacy migration (copy → verify → remove)
-//! are exercised against fixture trees in temp dirs —
-//! including the profile that carries the user's logins.
+//! AppData data home + theme persistence.
 
 use pico_core::core::state::{
     load_from_checked, plan_migration, resolve_data_dir, save_to, LoadOutcome, MigrationPlan,
@@ -17,14 +8,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 fn tmp(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("pico-v41-test-{}-{tag}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("pico-test-{}-{tag}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("temp dir");
     dir
 }
 
 // ---------------------------------------------------------------------------
-// Resolver — the AppData chain (0.41.0)
+// Resolver — the AppData chain
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -114,12 +105,10 @@ fn downloads_dir_from_prefers_the_known_folder() {
 fn planner_copies_only_into_a_fresh_home() {
     let dest = Path::new("C:/Users/x/AppData/Local/Pico");
     let source = Path::new("E:/Pico/data");
-    // Fresh home + legacy state → copy.
     assert!(matches!(
         plan_migration(dest, source, false, false, true, false, false),
         MigrationPlan::Copy { .. }
     ));
-    // Fresh home + legacy profile only → copy.
     assert!(matches!(
         plan_migration(dest, source, false, false, false, true, false),
         MigrationPlan::Copy { .. }
@@ -129,7 +118,6 @@ fn planner_copies_only_into_a_fresh_home() {
         plan_migration(dest, source, true, true, true, true, false),
         MigrationPlan::None
     );
-    // Nothing in the legacy tree → nothing to do.
     assert_eq!(
         plan_migration(dest, source, false, false, false, false, false),
         MigrationPlan::None
@@ -154,9 +142,6 @@ fn seed_appdata(root: &Path) -> PathBuf {
     fs::write(appdata.join("state.json"), br#"{"theme":"dark"}"#).expect("seed state");
     fs::write(profile.join("Cookies"), b"login-cookies").expect("seed cookies");
     fs::write(profile.join("History"), b"history").expect("seed history");
-    // 0.41.0: the downloads task state rides the same tree
-    // (the whole legacy home migrates, not just the profile),
-    // and the legacy log is carried separately.
     let tasks = appdata.join("downloads");
     fs::create_dir_all(&tasks).expect("seed tasks");
     fs::write(tasks.join("7.json"), br#"{"id":7}"#).expect("seed task");
@@ -177,7 +162,6 @@ fn migration_copies_state_and_profile_and_keeps_the_original() {
     assert!(report.state_copied);
     assert_eq!(report.profile_files, 3, "{report:?}");
     assert_eq!(report.skipped, 0);
-    // The downloads task state carried over too.
     assert_eq!(
         fs::read(portable.join("downloads").join("7.json")).expect("task copied"),
         br#"{"id":7}"#
@@ -236,14 +220,14 @@ fn migration_tolerates_missing_pieces_and_is_idempotent() {
 }
 
 #[test]
-fn v29_migration_with_a_failed_profile_file_withholds_the_state_marker() {
-    // A5-1: a profile file that cannot copy (here: its
+fn migration_with_a_failed_profile_file_withholds_the_state_marker() {
+    // A profile file that cannot copy (here: its
     // destination is squatted by a directory) must NOT let
     // state.json land — state is the planner's completion
     // marker, and landing it would stand the planner down
     // forever over a half-copied profile. With the obstacle
     // removed, the re-performed migration completes.
-    let root = tmp("v29-mig-fail");
+    let root = tmp("mig-fail");
     let appdata = seed_appdata(&root);
     let portable = root.join("exe").join("data");
     let squat = portable
@@ -293,13 +277,12 @@ fn v29_migration_with_a_failed_profile_file_withholds_the_state_marker() {
 
 #[test]
 fn migration_details_name_the_failed_profile_file() {
-    // AUDIT 0.34.1 (field addition): the 0.34 field log
-    // could only say "1 failed, 1 skipped" — the report now
-    // itemizes the failure with its source-root-relative
-    // path and the captured error, and the counters stay
-    // consistent with the details. The failure shape is
-    // the v29 one: a directory squats the Cookies
-    // destination.
+    // The field log could only say "1 failed, 1 skipped" —
+    // the report now itemizes the failure with its
+    // source-root-relative path and the captured error, and
+    // the counters stay consistent with the details. The
+    // failure shape is the one: a directory squats the
+    // Cookies destination.
     let root = tmp("mig-details");
     let appdata = seed_appdata(&root);
     let portable = root.join("exe").join("data");
@@ -311,7 +294,7 @@ fn migration_details_name_the_failed_profile_file() {
     fs::create_dir_all(&squat).expect("squat the Cookies destination");
     let plan = MigrationPlan::Copy {
         from: appdata,
-        to: portable.clone(),
+        to: portable,
     };
     let report = pico_core::core::state::perform_migration(&plan);
     assert_eq!(report.failed, 1, "{report:?}");
@@ -346,7 +329,7 @@ fn migration_details_record_a_symlink_as_a_pure_skip() {
     let portable = root.join("exe").join("data");
     let plan = MigrationPlan::Copy {
         from: appdata,
-        to: portable.clone(),
+        to: portable,
     };
     let report = pico_core::core::state::perform_migration(&plan);
     assert_eq!(report.failed, 0, "{report:?}");
@@ -362,13 +345,9 @@ fn migration_details_record_a_symlink_as_a_pure_skip() {
 
 #[test]
 fn migration_replaces_a_readonly_state_destination() {
-    // AUDIT 0.34.1 (retry poisoning, state half): a
-    // state.json a partial earlier run left read-only at
-    // the destination must not make copy_atomic's rename
-    // fail forever — the fresh state lands. (On the Linux
-    // host a rename ignores the file mode, so this pins
-    // the outcome; the Windows read-only semantics are
-    // reasoned, per BUILD_NOTES.)
+    // A state.json a partial earlier run left read-only at the
+    // destination must not make copy_atomic's rename fail
+    // forever — the fresh state lands.
     let root = tmp("mig-readonly-state");
     let appdata = seed_appdata(&root);
     let portable = root.join("exe").join("data");
@@ -399,14 +378,7 @@ fn migration_replaces_a_readonly_state_destination() {
 
 #[test]
 fn migration_of_a_readonly_source_state_is_not_born_readonly() {
-    // AUDIT 0.40.2: `fs::copy` copies the source's
-    // permissions, so a read-only appdata state.json used
-    // to produce a read-only portable state.json — which
-    // then made every later `save_to` rename fail on
-    // Windows. The copy must arrive writable. (The
-    // permissions half is observable on any host; the
-    // Windows rename consequence is reasoned, as in the
-    // 0.34.1 test above.)
+    // The copy must arrive writable.
     let root = tmp("mig-readonly-source");
     let appdata = seed_appdata(&root);
     let src = appdata.join("state.json");
@@ -440,7 +412,7 @@ fn migration_of_a_readonly_source_state_is_not_born_readonly() {
 
 #[test]
 fn migration_profile_files_are_not_born_readonly() {
-    // AUDIT 0.40.2: the copy_tree half of the same pattern —
+    // The copy_tree half of the same pattern —
     // a read-only profile file in appdata must not arrive
     // read-only in the portable profile WebView2 writes to.
     let root = tmp("mig-readonly-profile");
@@ -481,7 +453,7 @@ fn migration_profile_files_are_not_born_readonly() {
 
 #[test]
 fn a_failed_state_copy_leaves_no_temp_behind() {
-    // AUDIT 0.40.2: copy_atomic's temp is named exactly
+    // copy_atomic's temp is named exactly
     // like a save_to temp, and the loader promotes a
     // complete temp as the newest intent — so a failed
     // migration copy that leaked its temp would silently
@@ -510,12 +482,12 @@ fn a_failed_state_copy_leaves_no_temp_behind() {
 }
 
 #[test]
-fn v29_load_never_deletes_a_fresh_foreign_temp_but_reaps_an_old_one() {
-    // A5-2: temp names are per-process and there is no
+fn load_never_deletes_a_fresh_foreign_temp_but_reaps_an_old_one() {
+    // Temp names are per-process and there is no
     // single-instance guard — a second instance's in-flight
     // save temp must survive another instance's load-time
     // cleanup. A genuinely stale (old) temp is still reaped.
-    let root = tmp("v29-temp-guard");
+    let root = tmp("temp-guard");
     let path = root.join("state.json");
     fs::write(&path, br#"{"version":3,"theme":"light","recents":[]}"#).expect("seed main");
     let fresh = root.join("state.json.424242.tmp");
@@ -540,12 +512,8 @@ fn v29_load_never_deletes_a_fresh_foreign_temp_but_reaps_an_old_one() {
 }
 
 #[test]
-fn v29_corrupt_main_recovers_from_the_newest_complete_temp() {
-    // A5-5: a corrupt main file falls back to temp recovery
-    // (v28 cleaned the temps before parsing, destroying the
-    // recovery source), and among several complete temps the
-    // NEWEST wins — not read_dir order.
-    let root = tmp("v29-corrupt-recover");
+fn corrupt_main_recovers_from_the_newest_complete_temp() {
+    let root = tmp("corrupt-recover");
     let path = root.join("state.json");
     fs::write(&path, b"{corrupt").expect("seed corrupt main");
     let older = root.join("state.json.111.tmp");
@@ -577,10 +545,7 @@ fn fresh_state_defaults_to_the_forest_palette() {
 }
 
 #[test]
-fn pre_v27_state_loads_with_the_empty_sentinel() {
-    // A v26 state file has no theme_id field at all: serde's
-    // default fills the empty sentinel, which the app resolves
-    // to Forest on first v27 run (AUDIT V27-A2).
+fn older_state_loads_with_the_empty_sentinel() {
     let root = tmp("sentinel");
     let path = root.join("state.json");
     fs::write(&path, br#"{"theme":"dark","shield_on":true}"#).expect("seed v26 state");
@@ -612,11 +577,7 @@ fn theme_id_roundtrips_and_unknown_ids_sanitize_to_forest() {
 }
 
 #[test]
-fn v31_rose_palette_roundtrips_through_disk() {
-    // AUDIT 0.31 (A3-F8): a 0.31 palette id must survive a
-    // full save → load round-trip, not just sanitize — if
-    // "rose" were not a known palette, load's sanitize pass
-    // would reset it to the Forest default.
+fn rose_palette_roundtrips_through_disk() {
     let root = tmp("rose-roundtrip");
     let path = root.join("state.json");
     let s = PersistState {
@@ -636,17 +597,11 @@ fn v31_rose_palette_roundtrips_through_disk() {
     let _ = fs::remove_dir_all(&root);
 }
 
-// ---------------------------------------------------------------------------
-// AUDIT V28 — A5-H1/M1/M2 + A3-LOW-3 hardening
-// ---------------------------------------------------------------------------
-
 #[test]
-fn v28_planner_never_clobbers_a_portable_profile() {
+fn planner_never_clobbers_a_portable_profile() {
     let dest = Path::new("C:/Users/x/AppData/Local/Pico");
     let appdata = Path::new("C:/A");
     // Portable has a PROFILE but no state; appdata has both.
-    // Through v27 this planned a full Copy and overwrote the
-    // live portable profile with the stale appdata one.
     assert!(matches!(
         plan_migration(dest, appdata, false, true, true, true, false),
         MigrationPlan::CopyStateOnly { .. }
@@ -660,7 +615,7 @@ fn v28_planner_never_clobbers_a_portable_profile() {
 }
 
 #[test]
-fn v28_state_only_migration_keeps_the_portable_profile() {
+fn state_only_migration_keeps_the_portable_profile() {
     let root = tmp("state-only");
     let appdata = seed_appdata(&root);
     let portable = root.join("exe").join("data");
@@ -685,9 +640,7 @@ fn v28_state_only_migration_keeps_the_portable_profile() {
 }
 
 #[test]
-fn v28_window_rect_i32_min_is_invalid() {
-    // A5-M2: i32::MIN.abs() wraps in release arithmetic; the
-    // i64 check rejects it in every build profile.
+fn window_rect_i32_min_is_invalid() {
     let r = pico_core::core::state::WindowRect {
         x: i32::MIN,
         y: 0,
@@ -700,7 +653,7 @@ fn v28_window_rect_i32_min_is_invalid() {
 }
 
 #[test]
-fn v28_state_file_without_theme_field_loads() {
+fn state_file_without_theme_field_loads() {
     // A3-LOW-3: `theme` was the one field without a serde
     // default; a file missing it was "corrupt". Now it loads
     // with the light default.
@@ -715,7 +668,7 @@ fn v28_state_file_without_theme_field_loads() {
 }
 
 #[test]
-fn v28_interrupted_save_recovers_from_a_complete_temp() {
+fn interrupted_save_recovers_from_a_complete_temp() {
     // A save that died between temp-write and rename leaves a
     // complete temp and no main file: the loader recovers the
     // temp's state instead of reporting Missing.
@@ -741,9 +694,7 @@ fn v28_interrupted_save_recovers_from_a_complete_temp() {
 }
 
 #[test]
-fn v28_unknown_palette_id_rewrite_is_flagged() {
-    // A3-M3: the sanitize rewrite is observable via the flag
-    // (the app logs it at startup).
+fn unknown_palette_id_rewrite_is_flagged() {
     let mut s = PersistState {
         theme_id: "not-a-palette".into(),
         ..Default::default()
@@ -759,10 +710,6 @@ fn v28_unknown_palette_id_rewrite_is_flagged() {
     assert!(!s.theme_id_replaced);
 }
 
-// ---------------------------------------------------------------------------
-// 0.41.0 — the full legacy migration (copy → verify → remove)
-// ---------------------------------------------------------------------------
-
 use pico_core::core::state::{
     migrate_beside_exe_webview, migrate_legacy_home, verify_migration_copy,
 };
@@ -770,8 +717,6 @@ use pico_core::core::state::{
 #[test]
 fn legacy_migration_copies_verifies_and_removes_the_exe_data_tree() {
     let root = tmp("legacy-full");
-    // seed_appdata builds <root>/appdata/Pico; use it AS the
-    // legacy tree by pointing the migration at it directly.
     let legacy = seed_appdata(&root);
     let home = root.join("local").join("Pico");
     let outcome = migrate_legacy_home(&legacy, &home, true);
@@ -796,8 +741,6 @@ fn legacy_migration_copies_verifies_and_removes_the_exe_data_tree() {
         b"login-cookies"
     );
     assert!(home.join("downloads").join("7.json").is_file());
-    // The legacy log became the new home's log verbatim
-    // (the logger had not opened it yet at migration time).
     assert_eq!(
         fs::read(home.join("pico.log")).expect("log carried"),
         b"[1] old session\n"
@@ -823,18 +766,6 @@ fn legacy_migration_keeps_the_source_when_removal_is_not_asked() {
 
 #[test]
 fn legacy_migration_failure_keeps_the_legacy_tree_untouched() {
-    // Squat the destination profile root with a FILE: the
-    // full copy's profile tree cannot be created, the copy
-    // fails, state is withheld, verification cannot pass,
-    // and the legacy tree must survive byte-for-byte while
-    // Pico runs from whatever copies did land.
-    // (AUDIT 0.41.1: the pre-0.41.1 fixture squatted a file
-    // INSIDE the profile — but that made the destination
-    // "have a profile", so the planner chose the
-    // state-only copy and nothing failed; the old test
-    // passed only because the old full-tree verify
-    // incidentally caught the obstruction. See
-    // legacy_state_only_copy_verifies_its_own_scope.)
     let root = tmp("legacy-fail");
     let legacy = seed_appdata(&root);
     let home = root.join("local").join("Pico");
@@ -868,16 +799,6 @@ fn legacy_migration_failure_keeps_the_legacy_tree_untouched() {
 
 #[test]
 fn legacy_fill_completes_a_live_home_without_touching_its_state() {
-    // AUDIT 0.41.1 (Front A F2/F4) — contract change,
-    // enumerated: through 0.41.0 ANY live dest state stood
-    // the migration down completely, which stranded the
-    // legacy profile (and task state) whenever the state
-    // arrived first (split sources, state-only copies).
-    // The refined law: a live dest state is never rewound
-    // and a live dest profile is never overwritten — but
-    // what the home LACKS is still filled from the legacy
-    // tree, and a tree-only fill never removes the source
-    // (its state was never carried).
     let root = tmp("legacy-live");
     let legacy = seed_appdata(&root);
     let home = root.join("local").join("Pico");
@@ -910,12 +831,7 @@ fn legacy_fill_completes_a_live_home_without_touching_its_state() {
 
 #[test]
 fn legacy_fill_never_rewinds_a_newer_live_file() {
-    // AUDIT 0.41.3 (Front A F1b): the Live-no-pending
-    // FILL arm is missing-only now. The home has live
-    // state and a NEWER downloads task file, but no
-    // profile: the profile fills in, and the newer task
-    // file stays byte-identical (through 0.41.2 the
-    // fill copied over it with the legacy bytes).
+    // The Live-no-pending FILL arm is missing-only now.
     let root = tmp("legacy-fill-missing-only");
     let legacy = seed_appdata(&root);
     let home = root.join("local").join("Pico");
@@ -951,7 +867,7 @@ fn legacy_fill_never_rewinds_a_newer_live_file() {
 #[cfg(unix)]
 #[test]
 fn verify_follows_a_top_level_symlink_to_a_directory() {
-    // AUDIT 0.41.3 (A-S2): the performer follows a
+    // The performer follows a
     // top-level symlink-to-dir (fs::metadata) but the
     // verify walk skipped symlinked entries outright,
     // so files copied through the junction were never
@@ -996,11 +912,6 @@ fn verify_follows_a_top_level_symlink_to_a_directory() {
 
 #[test]
 fn relative_legacy_source_stands_down() {
-    // AUDIT 0.41.3 (A-S1): a CWD-relative legacy source
-    // must never migrate — its verified removal would
-    // delete a relative folder. "src" exists relative
-    // to the test working directory (the package root),
-    // so the stand-down is the guard, not a missing dir.
     let root = tmp("legacy-relative");
     let home = root.join("local").join("Pico");
     fs::create_dir_all(&home).expect("home dir");
@@ -1012,9 +923,6 @@ fn relative_legacy_source_stands_down() {
 
 #[test]
 fn legacy_migration_stands_down_fully_when_home_has_state_and_profile() {
-    // The other half of the refined law: a home with live
-    // state AND a live profile (and the task folder) has
-    // nothing to fill — total stand-down, as before.
     let root = tmp("legacy-live-full");
     let legacy = seed_appdata(&root);
     let home = root.join("local").join("Pico");
@@ -1035,9 +943,6 @@ fn legacy_migration_stands_down_fully_when_home_has_state_and_profile() {
 
 #[test]
 fn legacy_log_carry_on_a_retry_preserves_both_logs() {
-    // The new home already has a pico.log (an earlier
-    // partial run): the legacy log must land as
-    // pico-legacy.log, not merged into the live log.
     let root = tmp("legacy-log-retry");
     let legacy = seed_appdata(&root);
     let home = root.join("local").join("Pico");
@@ -1090,10 +995,6 @@ fn verify_detects_a_tampered_copy() {
     assert!(!verify_migration_copy(&legacy, &home2));
     let _ = fs::remove_dir_all(&root);
 }
-
-// ---------------------------------------------------------------------------
-// 0.41.0 — beside-exe WebView2 profile migration
-// ---------------------------------------------------------------------------
 
 #[test]
 fn beside_exe_webview_profile_migrates_into_the_new_home() {
@@ -1163,10 +1064,6 @@ fn beside_exe_webview_bare_ebwebview_shape_and_no_clobber() {
     let _ = fs::remove_dir_all(&root);
 }
 
-// ---------------------------------------------------------------------------
-// 0.41.0 — the WebView2 folder is explicit on EVERY WebView
-// ---------------------------------------------------------------------------
-
 #[test]
 fn every_webview_is_built_on_the_one_explicit_context() {
     // Source-scan pin (the media_tests pattern): the shell
@@ -1212,21 +1109,10 @@ fn every_webview_is_built_on_the_one_explicit_context() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// 0.41.1 — Front A migration hardening regressions
-// ---------------------------------------------------------------------------
-
 #[test]
 fn failed_migration_retries_after_the_interim_session_saves_state() {
-    // AUDIT 0.41.1 (Front A F1): a failed first copy
-    // leaves the pending marker and withholds state; the
-    // interim session then saves its OWN state (the F-A1
-    // legacy-downloads save makes this deterministic).
-    // Through 0.41.0 that dest state stood the migration
-    // down and retired the marker — the retry never
-    // happened and the profile stayed partial forever.
-    // Now the pending marker wins: the tree completes,
-    // the interim state is kept, the marker retires.
+    // Now the pending marker wins: the tree completes, the
+    // interim state is kept, the marker retires.
     let root = tmp("legacy-f1");
     let legacy = seed_appdata(&root);
     let home = root.join("local").join("Pico");
@@ -1244,10 +1130,6 @@ fn failed_migration_retries_after_the_interim_session_saves_state() {
     // The interim session runs on defaults and saves.
     fs::remove_file(home.join("WebView2")).expect("unsquat");
     fs::write(home.join("state.json"), br#"{"theme":"light"}"#).expect("interim save");
-    // AUDIT 0.41.3 (Front A F1): the interim session
-    // also has its OWN live WebView2 profile by now —
-    // cookies it earned and a marker file the legacy
-    // tree knows nothing about.
     let interim_profile = home.join("WebView2").join("EBWebView").join("Default");
     fs::create_dir_all(&interim_profile).expect("interim profile");
     fs::write(interim_profile.join("Cookies"), b"interim-cookies").expect("interim cookies");
@@ -1262,12 +1144,8 @@ fn failed_migration_retries_after_the_interim_session_saves_state() {
         br#"{"theme":"light"}"#,
         "the interim session's state is never rewound"
     );
-    // CHANGED EXPECTATION (0.41.3): this asserted the
-    // legacy "login-cookies" through 0.41.2 — the
-    // pending+Live arm passed skip_profile: false, so
-    // the retry REWOUND the interim session's live
-    // profile with the legacy bytes. That was the bug,
-    // not a contract: the interim profile wins now.
+    // That was the bug, not a contract: the interim profile
+    // wins now.
     assert_eq!(
         fs::read(interim_profile.join("Cookies")).expect("interim cookies kept"),
         b"interim-cookies",
@@ -1281,8 +1159,6 @@ fn failed_migration_retries_after_the_interim_session_saves_state() {
         !interim_profile.join("History").exists(),
         "a skipped profile subtree is skipped whole — no legacy files land in it"
     );
-    // The rest of the tree still completes: the legacy
-    // downloads task file arrives.
     assert_eq!(
         fs::read(home.join("downloads").join("7.json")).expect("task file completed"),
         br#"{"id":7}"#
@@ -1296,10 +1172,6 @@ fn failed_migration_retries_after_the_interim_session_saves_state() {
 
 #[test]
 fn corrupt_dest_state_is_rescued_by_the_legacy_state() {
-    // AUDIT 0.41.1 (Front A F12): existence of a dest
-    // state.json used to be the whole stand-down test —
-    // a truncated file blocked rescue by an intact
-    // legacy state forever.
     let root = tmp("legacy-f12");
     let legacy = seed_appdata(&root);
     let home = root.join("local").join("Pico");
@@ -1318,14 +1190,11 @@ fn corrupt_dest_state_is_rescued_by_the_legacy_state() {
 
 #[test]
 fn legacy_state_only_copy_verifies_its_own_scope() {
-    // AUDIT 0.41.1 (Front A F2): the destination has a
-    // LIVE profile (state lost) — the plan is state-only.
-    // Through 0.41.0 the full-tree verify then demanded
-    // the source's profile bytes at the destination and
-    // could never pass. The state-only plan now verifies
+    // The destination has a LIVE profile (state lost) — the
+    // plan is state-only. The state-only plan now verifies
     // exactly what it copied; the live profile is never
-    // clobbered, and the source is kept (its profile was
-    // not carried anywhere).
+    // clobbered, and the source is kept (its profile was not
+    // carried anywhere).
     let root = tmp("legacy-f2");
     let legacy = seed_appdata(&root);
     let home = root.join("local").join("Pico");
@@ -1354,10 +1223,6 @@ fn legacy_state_only_copy_verifies_its_own_scope() {
 
 #[test]
 fn deep_tree_beyond_the_copy_cap_still_verifies() {
-    // AUDIT 0.41.1 (Front A F2): the copy skips subtrees
-    // deeper than its cap as a pure skip; the old verify
-    // walk had no cap and demanded those files at the
-    // destination — verification could never pass.
     let root = tmp("legacy-deep");
     let legacy = seed_appdata(&root);
     let mut deep = legacy.join("WebView2");
@@ -1376,10 +1241,6 @@ fn deep_tree_beyond_the_copy_cap_still_verifies() {
 
 #[test]
 fn removal_is_withheld_when_the_log_cannot_be_carried() {
-    // AUDIT 0.41.1 (Front A F7): the log carry used to be
-    // outside the verification gate — a failed carry was
-    // silent and the source (holding the only copy of
-    // the log) was deleted anyway.
     let root = tmp("legacy-f7");
     let legacy = seed_appdata(&root);
     let home = root.join("local").join("Pico");
@@ -1402,8 +1263,8 @@ fn removal_is_withheld_when_the_log_cannot_be_carried() {
 
 #[test]
 fn verify_detects_a_same_size_tampered_copy() {
-    // AUDIT 0.41.1 (Front A F8): small files are
-    // byte-compared, not just length-compared.
+    // Small files are byte-compared, not just
+    // length-compared.
     let root = tmp("verify-tamper-size");
     let src = root.join("src");
     let dst = root.join("dst");
@@ -1422,12 +1283,8 @@ fn verify_detects_a_same_size_tampered_copy() {
 
 #[test]
 fn beside_exe_webview_partial_copy_retries() {
-    // AUDIT 0.41.1 (Front A F3): a first attempt that
-    // created the EBWebView directory but copied nothing
-    // (its files were locked) used to block every retry —
-    // the directory's existence was the only guard. The
-    // pending marker now marks the partial tree as ours
-    // to resume.
+    // The pending marker now marks the partial tree as ours to
+    // resume.
     let root = tmp("wv-f3");
     let exe = root.join("exe");
     let profile = exe
@@ -1490,10 +1347,6 @@ fn beside_exe_webview_never_clobbers_a_live_profile() {
 
 #[test]
 fn beside_exe_webview_falls_back_to_the_bare_spelling() {
-    // AUDIT 0.41.1 (Front A F3): when the first candidate
-    // exists but holds no files, the bare `EBWebView`
-    // candidate still gets its chance (the old dir-exists
-    // guard blocked it in the same run).
     let root = tmp("wv-fallback");
     let exe = root.join("exe");
     fs::create_dir_all(exe.join("Pico.exe.WebView2")).expect("empty first candidate");
@@ -1519,7 +1372,6 @@ fn beside_exe_webview_falls_back_to_the_bare_spelling() {
 
 #[test]
 fn resolver_roaming_swap_is_case_insensitive() {
-    // AUDIT 0.41.1 (Front A F11).
     let c = resolve_data_dir(
         None,
         None,
@@ -1531,7 +1383,7 @@ fn resolver_roaming_swap_is_case_insensitive() {
 
 #[test]
 fn resolver_rejects_relative_and_blank_candidates() {
-    // AUDIT 0.41.1 (Front A F11): a relative LOCALAPPDATA
+    // A relative LOCALAPPDATA
     // would make the home working-directory-dependent;
     // it falls through to the APPDATA-derived candidate.
     let c = resolve_data_dir(
@@ -1571,10 +1423,6 @@ fn verbatim_form_only_rewrites_long_windows_paths() {
     assert_eq!(verbatim_form(&format!("/home/{}", "c/".repeat(130))), None);
     assert_eq!(verbatim_form(&"x".repeat(300)), None);
 }
-
-// ---------------------------------------------------------------------------
-// 0.41.0 — downloads state two-process guard (lock file)
-// ---------------------------------------------------------------------------
 
 #[test]
 fn save_task_releases_its_lock() {
@@ -1655,15 +1503,6 @@ fn save_task_breaks_a_stale_lock() {
 
 #[test]
 fn save_task_breaks_a_fresh_but_unmoved_lock_after_the_wait() {
-    // AUDIT 0.41.1 (Front D D-5): a crash leftover that
-    // is still YOUNG (under the 30 s stale horizon) used
-    // to tax every save the full 2 s wait and then save
-    // unlocked anyway, for up to 30 s of saves. A lock
-    // whose mtime never moves across the whole wait is
-    // broken once: this save claims it, saves under it,
-    // and releases it — the planted lock file is GONE
-    // afterwards (under the old fail-open the plant
-    // survived every save untouched).
     use pico_core::core::download::{save_task, TaskState, TaskStatus};
     let root = tmp("lock-unmoved");
     let dir = root.join("downloads");

@@ -22,7 +22,7 @@
 //!
 //! Security posture (see SECURITY.md for the full register):
 //! - Every request must carry a `Host` header naming this
-//!   loopback server (127.0.0.1 / localhost / [::1], with our
+//!   loopback server (127.0.0.1 / localhost / `[::1]`, with our
 //!   port when a port is present). A DNS-rebinding site resolves
 //!   its own name to 127.0.0.1 but cannot forge the Host header
 //!   from a browser, so rebinding dies here with 403.
@@ -36,12 +36,12 @@
 //!   filesystem is touched, and the canonical target must
 //!   remain inside the canonical root.
 //!
-//! v22 protocol fix: HEAD responses never carry
-//! a body — the 416 responder and the events-branch error
-//! responses now thread `send_body` through like every other
-//! responder. (The malformed-head error responses keep their
-//! body: a request whose head cannot be parsed has no knowable
-//! method, and a conforming HEAD client never reaches them.)
+//! HEAD responses never carry a body — the 416 responder and
+//! the events-branch error responses now thread `send_body`
+//! through like every other responder. (The malformed-head
+//! error responses keep their body: a request whose head
+//! cannot be parsed has no knowable method, and a conforming
+//! HEAD client never reaches them.)
 
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hash, Hasher};
@@ -61,7 +61,7 @@ pub const EVENTS_PREFIX: &str = "/__pico/events/";
 
 /// URL prefix of the live-reload client script. The full path
 /// is `/__pico/reload.js/<root-token>`. The client is served as
-/// a same-origin *file* (Area 06 F3): the previous inline
+/// a same-origin *file*: the previous inline
 /// `<script>` injection was silently blocked by any served page
 /// carrying its own `script-src 'self'` CSP, which killed live
 /// reload for exactly the pages most likely to have one. A
@@ -88,7 +88,7 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The tag injected into served HTML for root `root_id`: a
 /// `src` reference to the reload client served by this server
-/// (see [`RELOAD_SCRIPT_PREFIX`] — Area 06 F3).
+/// (see [`RELOAD_SCRIPT_PREFIX`]).
 pub fn reload_script(root_id: u64) -> String {
     format!("<script src=\"{RELOAD_SCRIPT_PREFIX}{root_id}\"></script>")
 }
@@ -108,13 +108,13 @@ pub fn reload_client_js(root_id: u64) -> String {
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 fn rw_read<T>(m: &RwLock<T>) -> RwLockReadGuard<'_, T> {
-    m.read().unwrap_or_else(|e| e.into_inner())
+    m.read().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 fn rw_write<T>(m: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
-    m.write().unwrap_or_else(|e| e.into_inner())
+    m.write().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Find the last occurrence of `needle` in `haystack`, comparing
@@ -135,13 +135,8 @@ fn rfind_ascii_ci(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 /// Inject the live-reload script for `root_id` into an HTML
 /// document: immediately before the last `</body>`
 /// (case-insensitive) when present, appended at the end
-/// otherwise. Idempotent — a document that already references
-/// the events endpoint is returned unchanged.
+/// otherwise.
 pub fn inject_reload_script(html: &[u8], root_id: u64) -> Vec<u8> {
-    // Idempotence: a document already carrying our client —
-    // the current `src` form, or an events-endpoint reference
-    // from a page saved with the pre-F3 inline injection — is
-    // returned unchanged.
     if rfind_ascii_ci(html, RELOAD_SCRIPT_PREFIX.as_bytes()).is_some()
         || rfind_ascii_ci(html, EVENTS_PREFIX.as_bytes()).is_some()
     {
@@ -210,8 +205,8 @@ pub struct ReloadHub {
 }
 
 impl ReloadHub {
-    pub fn new() -> Arc<ReloadHub> {
-        Arc::new(ReloadHub {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
             state: Mutex::new(HubState {
                 subs: HashMap::new(),
                 dropped: std::collections::HashSet::new(),
@@ -220,19 +215,12 @@ impl ReloadHub {
         })
     }
 
-    /// Subscribe to one root's events, unless that root's
-    /// subscriber cap is already reached — or the root is
-    /// already gone. through v28 a subscribe
-    /// racing `drop_root` landed AFTER the drop had swept the
-    /// map, resurrecting an entry nobody would ever remove:
-    /// the subscription hung forever, holding one of the
-    /// root's 8 slots and a connection-gate permit. The
-    /// tombstone makes the drop stick.
+    /// The tombstone makes the drop stick.
     pub fn try_subscribe(self: &Arc<Self>, root_id: u64) -> Option<ReloadSubscription> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = std::sync::mpsc::channel();
         {
-            // the dropped check and the
+            // The dropped check and the
             // insertion happen under the SAME lock acquisition
             // that `drop_root` takes — no window between them.
             let mut state = lock(&self.state);
@@ -265,7 +253,7 @@ impl ReloadHub {
 
     /// Drop every subscriber of a root (the root went away; their
     /// SSE handlers see the channel disconnect and close) and
-    /// tombstone it against late subscribes (A5-6) — atomically,
+    /// tombstone it against late subscribes — atomically,
     /// under the one lock: a subscribe
     /// racing the drop either lands before it (and is swept)
     /// or after it (and sees the tombstone) — never between.
@@ -288,8 +276,7 @@ impl ReloadHub {
         lock(&self.state)
             .subs
             .get(&root_id)
-            .map(|m| m.len())
-            .unwrap_or(0)
+            .map_or(0, std::collections::HashMap::len)
     }
 }
 
@@ -325,7 +312,7 @@ pub fn mime_for(path: &Path) -> &'static str {
         "webm" => "video/webm",
         "mov" => "video/quicktime",
         "mp3" => "audio/mpeg",
-        // Area 06 F8: formats the frozen table missed. Under
+        // Formats the frozen table missed. Under
         // `nosniff` a wrong type is a refusal, not a cosmetic
         // issue — an unmapped `.vtt` means captions silently
         // never appear, and unmapped HLS/DASH manifests fail
@@ -366,7 +353,7 @@ struct ConnectionPermit {
 
 impl ConnectionGate {
     fn new(max: usize) -> Arc<Self> {
-        Arc::new(ConnectionGate {
+        Arc::new(Self {
             count: Mutex::new(0),
             max,
         })
@@ -422,8 +409,7 @@ fn random_root_token() -> u64 {
     std::process::id().hash(&mut hasher);
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0)
+        .map_or(0, |d| d.as_nanos())
         .hash(&mut hasher);
     COUNTER
         .fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::SeqCst)
@@ -444,7 +430,7 @@ fn random_root_token() -> u64 {
 impl FileServer {
     /// Bind 127.0.0.1:0 (OS picks a free port) and start
     /// accepting.
-    pub fn start() -> std::io::Result<FileServer> {
+    pub fn start() -> std::io::Result<Self> {
         let listener = TcpListener::bind(("127.0.0.1", 0))?;
         let port = listener.local_addr()?.port();
         let roots: Arc<RwLock<HashMap<u64, RootEntry>>> = Arc::new(RwLock::new(HashMap::new()));
@@ -454,11 +440,11 @@ impl FileServer {
         let thread_hub = Arc::clone(&hub);
         let thread_gate = Arc::clone(&gate);
         thread::spawn(move || {
-            // Perf (Lane D, F9): the listener is BLOCKING, so
-            // `accept` itself is the idle state — the thread
-            // wakes only when a connection arrives (there is
-            // no polling loop and no shutdown/stop flag for
-            // this process-lifetime server, so a self-connect
+            // The listener is BLOCKING, so `accept` itself is
+            // the idle state — the thread wakes only when a
+            // connection arrives (there is no polling loop
+            // and no shutdown/stop flag for this
+            // process-lifetime server, so a self-connect
             // wakeup has nothing to hook into). The sleep
             // below runs only on accept ERRORS: consecutive
             // errors back off from 10 ms up to 100 ms instead
@@ -489,7 +475,7 @@ impl FileServer {
                 }
             }
         });
-        Ok(FileServer {
+        Ok(Self {
             port,
             roots,
             hub,
@@ -581,8 +567,8 @@ impl FileServer {
     /// gate are shared `Arc`s, so handles are interchangeable.
     /// For background threads that need root lookups after the
     /// app took ownership.
-    pub fn clone_handle(&self) -> FileServer {
-        FileServer {
+    pub fn clone_handle(&self) -> Self {
+        Self {
             port: self.port,
             roots: self.roots.clone(),
             hub: self.hub.clone(),
@@ -641,15 +627,9 @@ impl FileServer {
 }
 
 /// Is `url` a URL served by a Pico static server on `port`?
-/// PARSED, not string-matched: through
-/// 0.30 the app compared against its own canonical
-/// `http://127.0.0.1:<port>` prefix, so the same server
-/// reached as `localhost`, with userinfo, or with a
-/// trailing-dot host was not recognized as Pico-served (and
-/// Teleport would happily rewrite/send it). True iff the
-/// scheme is http, the authority's host — userinfo stripped,
-/// one trailing dot allowed — is 127.0.0.1, localhost or
-/// [::1], the port equals `port` (an absent port means the
+/// True iff the scheme is http, the authority's host — userinfo
+/// stripped, one trailing dot allowed — is 127.0.0.1, localhost
+/// or `[::1]`, the port equals `port` (an absent port means the
 /// http default, 80), and the path begins with `/r/`.
 pub fn is_served_url(url: &str, port: u16) -> bool {
     let Some((scheme, rest)) = url.split_once("://") else {
@@ -788,12 +768,12 @@ pub struct ParsedRequest {
     /// Raw `Range` header value, if any (parsed later, when the
     /// target file's length is known).
     pub range: Option<String>,
-    /// Raw `If-None-Match` value, if any (Area 06 F2: cache
+    /// Raw `If-None-Match` value, if any (cache
     /// validators — evaluated against the target file's ETag).
     pub if_none_match: Option<String>,
-    /// Raw `If-Modified-Since` value, if any (Area 06 F2).
+    /// Raw `If-Modified-Since` value, if any.
     pub if_modified_since: Option<String>,
-    /// Raw `If-Range` value, if any (Area 06 F2: a range resume
+    /// Raw `If-Range` value, if any (a range resume
     /// applies only while the validator still matches).
     pub if_range: Option<String>,
 }
@@ -1024,7 +1004,7 @@ pub fn parse_range(value: &str, len: u64) -> RangeOutcome {
         // suffix longer than any file — so clamp to whole.
         let n: u64 = b.parse().unwrap_or(u64::MAX);
         if n == 0 {
-            // Area 06 F9 (RFC 9110 §14): a zero suffix length is
+            // RFC 9110 §14: a zero suffix length is
             // an *invalid* range-set — ignore the header and
             // serve the full body. 416 is reserved for valid
             // range-sets that do not overlap the representation.
@@ -1053,7 +1033,7 @@ pub fn parse_range(value: &str, len: u64) -> RangeOutcome {
         Err(_) => return RangeOutcome::Ignore,
     };
     if end < start {
-        // Area 06 F9 (RFC 9110 §14): last-byte-pos before
+        // RFC 9110 §14: last-byte-pos before
         // first-byte-pos is an invalid range-set — ignore the
         // header (serve 200), never 416.
         return RangeOutcome::Ignore;
@@ -1065,16 +1045,12 @@ pub fn parse_range(value: &str, len: u64) -> RangeOutcome {
 }
 
 // ---------------------------------------------------------------------------
-// Cache validators (Area 06 F2 — RFC 9110 §13)
+// Cache validators (RFC 9110 §13)
 // ---------------------------------------------------------------------------
 
 /// The cache validators for one served representation: an ETag
 /// and the file's modification time (whole seconds, the
-/// granularity HTTP dates carry). File responses are
-/// `Cache-Control: no-cache` — the client may store them but
-/// must revalidate — so a live reload of an unchanged page
-/// answers 304 instead of re-sending every asset, and only an
-/// actually-edited file is re-downloaded.
+/// granularity HTTP dates carry).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileValidators {
     pub etag: String,
@@ -1082,9 +1058,7 @@ pub struct FileValidators {
 }
 
 /// Weak ETag for a file from its metadata: length + mtime in
-/// nanoseconds. Weak because two reads of the same path are
-/// not guaranteed byte-identical across a concurrent edit; the
-/// pair changes on any edit that moves either value.
+/// nanoseconds.
 pub fn validators_for_metadata(meta: &std::fs::Metadata) -> FileValidators {
     let (secs, nanos) = match meta.modified() {
         Ok(t) => match t.duration_since(std::time::UNIX_EPOCH) {
@@ -1093,7 +1067,7 @@ pub fn validators_for_metadata(meta: &std::fs::Metadata) -> FileValidators {
         },
         Err(_) => (None, 0),
     };
-    let nanos_total = secs.unwrap_or(0) as u128 * 1_000_000_000 + nanos as u128;
+    let nanos_total = u128::from(secs.unwrap_or(0)) * 1_000_000_000 + u128::from(nanos);
     FileValidators {
         etag: format!("W/\"{}-{}\"", meta.len(), nanos_total),
         last_modified_secs: secs,
@@ -1152,10 +1126,29 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let yoe = (y - era * 400) as u64;
-    let mp = if m > 2 { m - 3 } else { m + 9 } as u64;
-    let doy = (153 * mp + 2) / 5 + (d as u64 - 1);
+    let mp = u64::from(if m > 2 { m - 3 } else { m + 9 });
+    let doy = (153 * mp + 2) / 5 + (u64::from(d) - 1);
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146_097 + doe as i64 - 719_468
+}
+
+/// Days in `month` (1-based) of the proleptic Gregorian `year`.
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        4 | 6 | 9 | 11 => 30,
+        2 if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 => 29,
+        2 => 28,
+        _ => 31,
+    }
+}
+
+/// A field of exactly `width` ASCII digits (no sign, no
+/// spaces), as the fixed-width parts of an IMF-fixdate are.
+fn fixed_digits(field: &str, width: usize) -> Option<u32> {
+    if field.len() != width || !field.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    field.parse().ok()
 }
 
 /// Parse an IMF-fixdate back to epoch seconds. Anything else
@@ -1167,15 +1160,22 @@ pub fn parse_http_date(text: &str) -> Option<u64> {
     let text = text.trim();
     let (_, rest) = text.split_once(", ")?;
     let mut parts = rest.split(' ');
-    let day: u32 = parts.next()?.parse().ok()?;
+    let day = fixed_digits(parts.next()?, 2)?;
     let month_name = parts.next()?;
     let month = MONTHS.iter().position(|m| *m == month_name)? as u32 + 1;
-    let year: i64 = parts.next()?.parse().ok()?;
+    let year = i64::from(fixed_digits(parts.next()?, 4)?);
     let mut hms = parts.next()?.split(':');
-    let hh: u64 = hms.next()?.parse().ok()?;
-    let mm: u64 = hms.next()?.parse().ok()?;
-    let ss: u64 = hms.next()?.parse().ok()?;
-    if parts.next()? != "GMT" || !(1..=31).contains(&day) || hh > 23 || mm > 59 || ss > 60 {
+    let hh = u64::from(fixed_digits(hms.next()?, 2)?);
+    let mm = u64::from(fixed_digits(hms.next()?, 2)?);
+    let ss = u64::from(fixed_digits(hms.next()?, 2)?);
+    if hms.next().is_some()
+        || parts.next()? != "GMT"
+        || parts.next().is_some()
+        || !(1..=days_in_month(year, month)).contains(&day)
+        || hh > 23
+        || mm > 59
+        || ss > 60
+    {
         return None;
     }
     let days = days_from_civil(year, month, day);
@@ -1387,14 +1387,7 @@ fn handle_conn(
         };
         served += 1;
         let close_after = !req.keep_alive || served >= MAX_REQUESTS_PER_CONNECTION;
-        // the body is suppressed for HEAD only.
-        // This used to be `method == "GET"`, which made the
-        // error arms ABOVE the method gate (events, the
-        // reserved prefix) advertise a Content-Length they
-        // never sent for POST/PUT/DELETE — a truncated
-        // response. Every consumer below the method gate only
-        // ever sees GET or HEAD, so their behaviour is
-        // unchanged.
+        // The body is suppressed for HEAD only.
         let send_body = req.method != "HEAD";
 
         if dispatch_request(&mut writer, &req, &roots, &hub, close_after, send_body) {
@@ -1421,10 +1414,6 @@ fn dispatch_request(
 ) -> bool {
     let path = req.target.split(['?', '#']).next().unwrap_or("/");
 
-    // Live-reload event stream for one root (GET only, held
-    // open; the connection ends with the stream). v22: the
-    // error arms honor send_body, so a HEAD request here gets
-    // headers only.
     if let Some(id_str) = path.strip_prefix(EVENTS_PREFIX) {
         match id_str.parse::<u64>() {
             Ok(root_id) if req.method == "GET" && rw_read(roots).contains_key(&root_id) => {
@@ -1465,8 +1454,8 @@ fn dispatch_request(
         }
         return true;
     }
-    // The live-reload client as a served file (Area 06
-    // F3), token-scoped exactly like the events endpoint.
+    // The live-reload client as a served file,
+    // token-scoped exactly like the events endpoint.
     if let Some(id_str) = path.strip_prefix(RELOAD_SCRIPT_PREFIX) {
         match id_str.parse::<u64>() {
             Ok(root_id)
@@ -1517,7 +1506,7 @@ fn dispatch_request(
         return true;
     }
     if path == "/__pico/events" || path.starts_with("/__pico/") {
-        // The v12 global endpoint is gone (M1); anything else
+        // The global endpoint is gone (M1); anything else
         // under the reserved prefix is a 404, never a lookup.
         let _ = respond_bytes(
             writer,
@@ -1544,15 +1533,15 @@ fn dispatch_request(
     match resolve_file(path, roots) {
         Ok((file, root_id)) => {
             let meta = std::fs::metadata(&file).ok();
-            let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-            // Area 06 F2: cache validators for this file.
+            let len = meta.as_ref().map_or(0, std::fs::Metadata::len);
+            // Cache validators for this file.
             let validators = meta.as_ref().map(validators_for_metadata);
             // Range applies to streamed bodies. HTML small
             // enough for injection is never range-served: a
             // partial HTML body must not ship without its
             // reload-script logic being whole-document.
             let injectable = is_html(&file) && len <= MAX_INJECT_HTML_BYTES;
-            // Area 06 F2 (If-Range, RFC 9110 §13.1.5): a
+            // If-Range (RFC 9110 §13.1.5): a
             // range resume applies only while the validator
             // still matches; a changed file is re-sent whole
             // rather than spliced from two versions.
@@ -1593,19 +1582,13 @@ fn dispatch_request(
             } else {
                 match want_range.map(|r| parse_range(r, len)) {
                     Some(RangeOutcome::Unsatisfiable) => {
-                        // send_body threaded through —
-                        // a HEAD 416 no longer carries a body.
-                        // a failed write here
-                        // closes the connection like every other
-                        // response site — never loop keep-alive on
-                        // a desynced stream.
                         if respond_range_unsatisfiable(writer, len, close_after, send_body).is_err()
                         {
                             return true;
                         }
                     }
                     Some(RangeOutcome::Slice(start, end)) => {
-                        // a mid-stream error
+                        // A mid-stream error
                         // (above all: the file shrank under the
                         // promised Content-Length) closes the
                         // connection — never loop keep-alive on
@@ -1649,7 +1632,7 @@ fn dispatch_request(
             }
         }
         Err(status) => {
-            // same rule as the 416 arm
+            // Same rule as the 416 arm
             // above — a failed write closes the connection
             // instead of looping keep-alive on a desynced
             // stream.
@@ -1678,7 +1661,7 @@ fn status_message(status: u16) -> &'static [u8] {
         405 => b"405 Method Not Allowed",
         416 => b"416 Range Not Satisfiable",
         431 => b"431 Request Header Fields Too Large",
-        // Polish F16: the busy/locked body — plain and retryable.
+        // The busy/locked body — plain and retryable.
         503 => BUSY_BODY,
         _ => b"404 Not Found",
     }
@@ -1730,13 +1713,6 @@ fn serve_events(writer: &mut TcpStream, hub: &Arc<ReloadHub>, root_id: u64) {
 // Path resolution
 // ---------------------------------------------------------------------------
 
-const WINDOWS_DEVICE_NAMES: &[&str] = &[
-    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
-    // the console device aliases are reserved too.
-    "CONIN$", "CONOUT$",
-];
-
 /// Normalize a once-percent-decoded relative path into safe
 /// segments, as a pure string operation (host-testable, runs
 /// before any filesystem access). Refuses: NULs and other
@@ -1758,8 +1734,8 @@ pub fn normalize_relative_path(decoded: &str) -> Result<Vec<String>, u16> {
                 if s.contains(':') || s.ends_with(['.', ' ']) {
                     return Err(400);
                 }
-                let stem = s.split('.').next().unwrap_or(s).to_ascii_uppercase();
-                if WINDOWS_DEVICE_NAMES.contains(&stem.as_str()) {
+                let stem = s.split('.').next().unwrap_or(s);
+                if crate::core::download::is_windows_device_name(stem) {
                     return Err(400);
                 }
                 out.push(s.to_string());
@@ -1769,7 +1745,7 @@ pub fn normalize_relative_path(decoded: &str) -> Result<Vec<String>, u16> {
     Ok(out)
 }
 
-/// Sensitive-file deny list (Area 06 F1), adapted from Vite's
+/// Sensitive-file deny list, adapted from Vite's
 /// default `server.fs.deny` as extended in current versions:
 /// basenames `.env`, `.env.*`, `.npmrc`, `.yarnrc.yml`;
 /// extensions `crt/pem/key/p12/pfx/cer/der`; and any `.git`
@@ -1806,18 +1782,18 @@ pub fn is_sensitive_path(segments: &[String]) -> bool {
 /// root, plus the root token it belongs to (for reload-script
 /// injection). Err(status) is 400 for undecodable/unsafe paths,
 /// 404 for everything else (missing files, traversal attempts,
-/// directories without index, unregistered roots).
-/// Polish F16: is this io failure a BUSY/LOCKED condition on
-/// a path that exists, rather than a missing file? Windows
-/// sharing violations (raw OS 32/33) and the cross-platform
-/// kinds that mean "there, but not openable right now" map to
-/// a retryable 503; NotFound stays 404.
+/// directories without index, unregistered roots). is this io
+/// failure a BUSY/LOCKED condition on a path that exists,
+/// rather than a missing file? Windows sharing violations (raw
+/// OS 32/33) and the cross-platform kinds that mean "there, but
+/// not openable right now" map to a retryable 503; NotFound
+/// stays 404.
 pub fn open_error_status(e: &std::io::Error, path_exists: bool) -> u16 {
     if e.kind() == std::io::ErrorKind::NotFound && !path_exists {
         return 404;
     }
     #[cfg(windows)]
-    if matches!(e.raw_os_error(), Some(32) | Some(33)) {
+    if matches!(e.raw_os_error(), Some(32 | 33)) {
         return 503;
     }
     if path_exists {
@@ -1829,7 +1805,7 @@ pub fn open_error_status(e: &std::io::Error, path_exists: bool) -> u16 {
     }
 }
 
-/// The plain retryable body for a busy/locked file (F16).
+/// The plain retryable body for a busy/locked file.
 pub const BUSY_BODY: &[u8] = b"503 Service Unavailable - file is busy; retry shortly";
 
 fn resolve_file(
@@ -1848,7 +1824,7 @@ fn resolve_file(
         .ok_or(404u16)?;
     let rel_decoded = percent_decode(rel_raw).ok_or(400u16)?;
     let segments = normalize_relative_path(&rel_decoded)?;
-    // Area 06 F1: sensitive files are refused as if absent,
+    // Sensitive files are refused as if absent,
     // before the filesystem is touched (see is_sensitive_path).
     if is_sensitive_path(&segments) {
         return Err(404);
@@ -1858,8 +1834,8 @@ fn resolve_file(
         target.push(seg);
     }
     let canon = target.canonicalize().map_err(|e| {
-        // Polish F16: canonicalize failing on a path that
-        // EXISTS (locked/busy) is a retryable 503, not a 404.
+        // Canonicalize failing on a path that EXISTS
+        // (locked/busy) is a retryable 503, not a 404.
         open_error_status(&e, target.exists())
     })?;
     if !canon.starts_with(&root) {
@@ -1943,7 +1919,7 @@ fn respond_range_unsatisfiable(
         connection_token(close_after)
     );
     stream.write_all(head.as_bytes())?;
-    // headers advertise the body a GET would have
+    // Headers advertise the body a GET would have
     // received; a HEAD response must not carry the bytes.
     if send_body {
         stream.write_all(body)?;
@@ -1951,7 +1927,7 @@ fn respond_range_unsatisfiable(
     stream.flush()
 }
 
-/// A 304 response (Area 06 F2): validators only, never a
+/// A 304 response: validators only, never a
 /// body. Carries the representation's ETag / Last-Modified so
 /// the client's cache entry is refreshed in place.
 fn respond_not_modified(
@@ -1976,8 +1952,8 @@ fn respond_not_modified(
     stream.flush()
 }
 
-/// A 200 response for an in-memory body with cache validators
-/// (Area 06 F2): `no-cache` + ETag + Last-Modified, so the
+/// A 200 response for an in-memory body with cache validators:
+/// `no-cache` + ETag + Last-Modified, so the
 /// next load revalidates instead of re-downloading.
 fn respond_bytes_validated(
     stream: &mut TcpStream,
@@ -2010,7 +1986,7 @@ fn respond_bytes_validated(
 
 /// Serve a resolved file: injected-in-memory for small HTML,
 /// streamed (with optional single-range window) for everything
-/// else. `validators`/`if_*` carry Area 06 F2's conditional
+/// else. `validators`/`if_*` carry conditional
 /// state: streamed bodies were already evaluated by the
 /// caller; the injected-HTML branch evaluates here, over the
 /// exact injected bytes.
@@ -2052,8 +2028,8 @@ fn respond_file(
                 );
             }
             Err(e) => {
-                // Polish F16: a read failure on the resolved
-                // (existing) file is busy/locked, not missing.
+                // A read failure on the resolved (existing)
+                // file is busy/locked, not missing.
                 let status = open_error_status(&e, file_path.exists());
                 return respond_bytes(
                     stream,
@@ -2070,22 +2046,18 @@ fn respond_file(
             }
         }
     }
-    // an open failure here (the file lost a
-    // canonicalize→open race, an AV lock, a vanished temp) must
-    // still produce a RESPONSE. Through v27 the error
-    // propagated and both call sites discarded it — zero bytes
-    // on a keep-alive connection, which the client reads as a
-    // hang or as the NEXT response's bytes. A plain 404 is the
-    // honest answer: as far as this request can tell, the file
-    // is not there.
+    // An open failure here (the file lost a canonicalize→open
+    // race, an AV lock, a vanished temp) must still produce a
+    // RESPONSE. A plain 404 is the honest answer: as far as
+    // this request can tell, the file is not there.
     let mut file = match std::fs::File::open(file_path) {
         Ok(f) => f,
         Err(e) => {
-            // Polish F16: the file resolved (it exists); an
-            // open failure here is a lock/busy condition on
-            // Windows (sharing violation) — answer a plain
-            // retryable 503, not "404 Not Found". A file that
-            // truly vanished in the race stays 404.
+            // The file resolved (it exists); an open failure
+            // here is a lock/busy condition on Windows
+            // (sharing violation) — answer a plain retryable
+            // 503, not "404 Not Found". A file that truly
+            // vanished in the race stays 404.
             let status = open_error_status(&e, file_path.exists());
             return respond_bytes(
                 stream,
@@ -2101,7 +2073,7 @@ fn respond_file(
             );
         }
     };
-    // the length that governs the head is
+    // The length that governs the head is
     // the OPENED handle's, not the caller's pre-open metadata
     // — a file that shrinks between the two (the live-edit
     // workload exactly) otherwise gets a head promising bytes
@@ -2112,9 +2084,9 @@ fn respond_file(
     // exists now. Both are honest answers; a short body on a
     // reusable connection is not (see the read loop).
     let handle_meta = file.metadata().ok();
-    let len = handle_meta.as_ref().map(|m| m.len()).unwrap_or(len);
+    let len = handle_meta.as_ref().map_or(len, std::fs::Metadata::len);
     // Validators from the OPENED handle, like the length
-    // above (Area 06 F2): they describe the bytes actually
+    // above: they describe the bytes actually
     // being streamed, not a pre-open snapshot.
     let validators = handle_meta
         .as_ref()
@@ -2173,10 +2145,10 @@ fn respond_file(
 }
 
 // ---------------------------------------------------------------------------
-// Watcher relevance + batching (Area 06 F6/F7)
+// Watcher relevance + batching
 // ---------------------------------------------------------------------------
 
-/// Quiet period for watcher batching (Area 06 F6): a batch
+/// Quiet period for watcher batching: a batch
 /// closes only after this long with no new event — a sliding
 /// window, not the fixed 120 ms delay it replaces, so a write
 /// still in progress keeps the batch open and the reload
@@ -2191,8 +2163,8 @@ pub const WATCH_BATCH_CAP: Duration = Duration::from_secs(1);
 /// Should a change under this relative path trigger a reload?
 /// Directories that never affect the rendered page are ignored
 /// (dependency trees and VCS internals are the watcher-flood
-/// sources), and so are editor save artifacts (Area 06 F7 —
-/// the set chokidar filters by default: Vim swap files,
+/// sources), and so are editor save artifacts (the
+/// set chokidar filters by default: Vim swap files,
 /// `~` backups, Sublime temp files, generic `.tmp` files and
 /// `#…#` autosaves), which otherwise each cost a full reload.
 pub fn is_relevant_change(rel: &Path) -> bool {
@@ -2224,7 +2196,7 @@ fn is_editor_temp_name(name: &str) -> bool {
 /// Collect one watcher batch starting from `first`: keep
 /// receiving until the channel has been quiet for
 /// [`WATCH_QUIET_PERIOD`], with the whole batch capped at
-/// [`WATCH_BATCH_CAP`] from the first event (Area 06 F6).
+/// [`WATCH_BATCH_CAP`] from the first event.
 /// A disconnected channel closes the batch immediately.
 pub fn collect_watch_batch(
     rx: &std::sync::mpsc::Receiver<(u64, Vec<PathBuf>)>,
