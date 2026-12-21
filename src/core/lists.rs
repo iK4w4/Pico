@@ -381,7 +381,7 @@ const MAX_EXPIRES: Duration = Duration::from_secs(30 * 86_400);
 
 /// The TTL a list asks for in its own header
 /// (`! Expires: 4 days`), parsed from the first lines and
-/// clamped to [`MIN_EXPIRES`]..=[`MAX_EXPIRES`].
+/// clamped to `MIN_EXPIRES`..=`MAX_EXPIRES`.
 /// The shipped lists declare 4/5/7 days.
 /// An absent or unparseable header falls back to
 /// `DEFAULT_EXPIRES` at the call site.

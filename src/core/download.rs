@@ -417,7 +417,7 @@ impl TaskState {
 
 /// The segment-map honesty check for a known total: sorted,
 /// gapless from 0 to `total`, every `done` within its
-/// segment, and no more than [`MAX_SEGMENTS`] entries.
+/// segment, and no more than `MAX_SEGMENTS` entries.
 fn segment_map_is_honest(segments: &[Segment], total: u64) -> bool {
     segments.len() <= MAX_SEGMENTS && segment_map_shape_is_honest(segments, total)
 }
@@ -470,7 +470,7 @@ pub fn coalesce_segments(segments: &[Segment]) -> Vec<Segment> {
 }
 
 /// [`coalesce_segments`] plus the count cap: when honest
-/// merging alone still leaves more than [`MAX_SEGMENTS`]
+/// merging alone still leaves more than `MAX_SEGMENTS`
 /// entries (alternating partial segments), adjacent pairs
 /// merge with the safe `done` — the first segment's progress
 /// alone when it is unfinished, under-claiming the second

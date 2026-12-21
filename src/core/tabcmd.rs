@@ -857,7 +857,7 @@ fn normalized_key_is_secret(segments: &[String], ephemeral: bool) -> bool {
 /// [`has_persisted_secret`] lets those pass. Keys are
 /// extracted and normalized exactly as the persisted
 /// predicate extracts and normalizes them (see
-/// [`url_param_keys`] and [`normalized_key_segments`]):
+/// `url_param_keys` and `normalized_key_segments`):
 /// percent-decoded, camelCase-split, `;` counts as a
 /// separator, and fragment-route queries are screened.
 pub fn has_query_secret(url: &str) -> bool {
@@ -871,7 +871,7 @@ pub fn has_query_secret(url: &str) -> bool {
 /// store, over-firing silently deletes benign bookmarks
 /// on load and silently refuses new stars, so it trips
 /// only on true credential shapes — the shared core in
-/// [`normalized_key_is_secret`] without the ephemeral
+/// `normalized_key_is_secret` without the ephemeral
 /// segment list. `country_code`, `promo_code`, bare
 /// `key=`, bare `auth=`, `auth_type`, `author`, and
 /// `session_duration` pass; `access_token` in any
