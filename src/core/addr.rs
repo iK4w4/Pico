@@ -418,6 +418,46 @@ pub fn same_origin(a: &str, b: &str) -> bool {
     }
 }
 
+/// The canonical origin string for a URL: `scheme://host` with
+/// the host lowercased and the scheme's default port DROPPED
+/// (`https://example.com:443/x` and `https://example.com/x`
+/// are one origin), a non-default port kept, and an IPv6 host
+/// bracketed. `None` for anything that is not a well-formed
+/// http(s) URL — the same gate [`web_origin`] applies.
+///
+/// This is the ONE spelling every per-site map keys on: zoom,
+/// Shield/Lite exemptions, permission answers and the site
+/// panel. The shell's older `origin_of` kept the authority
+/// verbatim, so `https://example.com:443/` and
+/// `https://example.com/` produced two different keys and a
+/// per-site setting silently failed to apply on the other
+/// spelling. Building the key from `web_origin` — which
+/// already parses the port and applies the default — makes
+/// the two spellings one key by construction.
+pub fn origin_key(url: &str) -> Option<String> {
+    let (scheme, host, port) = web_origin(url)?;
+    // A trailing dot is the same host (`example.com.` == `example.com`).
+    // Strip them all, and refuse a host that is nothing but
+    // dots: `https://./` must not mint the non-origin key
+    // `https://`, which the next load would drop anyway.
+    let host = host.trim_end_matches('.');
+    if host.is_empty() {
+        return None;
+    }
+    let default_port = if scheme == "http" { 80 } else { 443 };
+    let mut key = if host.contains(':') {
+        // IPv6: bracket the literal.
+        format!("{scheme}://[{host}]")
+    } else {
+        format!("{scheme}://{host}")
+    };
+    if port != default_port {
+        key.push(':');
+        key.push_str(&port.to_string());
+    }
+    Some(key)
+}
+
 /// What the shell should do with a content webview's new-window
 /// request (`window.open`, `target=_blank`, middle-click on some
 /// flows). Decided by [`route_new_window`]; the shell only
@@ -995,5 +1035,61 @@ mod tests {
             parse_input("https://example.com/"),
             Some(Target::Url("https://example.com/".to_string()))
         );
+    }
+
+    #[test]
+    fn origin_key_drops_default_ports_and_normalizes_the_host() {
+        // One origin, one key: the default port drops, the host
+        // lowercases, a trailing dot is the same host. The shell
+        // used to key per-site settings on the verbatim
+        // authority, so `https://example.com:443/` and
+        // `https://example.com/` were two keys.
+        assert_eq!(
+            origin_key("https://example.com/"),
+            Some("https://example.com".to_string())
+        );
+        assert_eq!(
+            origin_key("https://example.com:443/x"),
+            Some("https://example.com".to_string())
+        );
+        assert_eq!(
+            origin_key("https://EXAMPLE.com:443/x"),
+            Some("https://example.com".to_string())
+        );
+        assert_eq!(
+            origin_key("http://example.com:80/x"),
+            Some("http://example.com".to_string())
+        );
+        assert_eq!(
+            origin_key("https://example.com./x"),
+            Some("https://example.com".to_string())
+        );
+        // A non-default port is part of the origin and stays.
+        assert_eq!(
+            origin_key("https://example.com:8443/x"),
+            Some("https://example.com:8443".to_string())
+        );
+        assert_eq!(
+            origin_key("http://localhost:5173/app"),
+            Some("http://localhost:5173".to_string())
+        );
+        // IPv6 brackets the literal.
+        assert_eq!(
+            origin_key("http://[::1]:8080/x"),
+            Some("http://[::1]:8080".to_string())
+        );
+        // Non-web and malformed URLs have no origin key.
+        assert_eq!(origin_key("pico://start"), None);
+        assert_eq!(origin_key("file:///C:/x.html"), None);
+        assert_eq!(origin_key("https://"), None);
+        // A host of nothing but dots must not mint the
+        // non-origin key `https://`.
+        assert_eq!(origin_key("https://./"), None);
+        assert_eq!(origin_key("https://../"), None);
+        assert_eq!(
+            origin_key("https://example.com../x"),
+            Some("https://example.com".to_string())
+        );
+        assert_eq!(origin_key("https://exa\u{E0041}mple.com/"), None);
     }
 }

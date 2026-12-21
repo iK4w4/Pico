@@ -108,8 +108,10 @@ pub const CTX_IDS: &[&str] = &[
     "forward",
     "reload",
     "open_link",
+    "open_link_background",
     "copy_link",
     "download_link",
+    "bookmark_link",
     "open_image",
     "copy_image",
     "download_image",
@@ -117,6 +119,17 @@ pub const CTX_IDS: &[&str] = &[
     "cut",
     "paste",
     "select_all",
+    "search_selection",
+    "media_play_pause",
+    "media_mute",
+    "media_loop",
+    "media_pip",
+    "save_media",
+    "copy_page_url",
+    "view_source",
+    "print_page",
+    "screenshot_page",
+    "reader_mode",
     "inspect",
 ];
 
@@ -130,8 +143,10 @@ fn label_shortcut(id: &str) -> (&'static str, Option<&'static str>) {
         "forward" => ("Forward", Some("Alt+Right")),
         "reload" => ("Reload", Some("Ctrl+R")),
         "open_link" => ("Open Link in New Tab", None),
+        "open_link_background" => ("Open Link in Background Tab", None),
         "copy_link" => ("Copy Link", None),
         "download_link" => ("Download Link", None),
+        "bookmark_link" => ("Bookmark Link", None),
         "open_image" => ("Open Image in New Tab", None),
         "copy_image" => ("Copy Image Address", None),
         "download_image" => ("Download Image", None),
@@ -139,6 +154,17 @@ fn label_shortcut(id: &str) -> (&'static str, Option<&'static str>) {
         "cut" => ("Cut", None),
         "paste" => ("Paste", None),
         "select_all" => ("Select All", None),
+        "search_selection" => ("Search Selection", None),
+        "media_play_pause" => ("Play / Pause", None),
+        "media_mute" => ("Mute / Unmute", None),
+        "media_loop" => ("Loop", None),
+        "media_pip" => ("Picture in Picture", None),
+        "save_media" => ("Save Media As", None),
+        "copy_page_url" => ("Copy Page Address", None),
+        "view_source" => ("View Page Source", Some("Ctrl+U")),
+        "print_page" => ("Print", Some("Ctrl+P")),
+        "screenshot_page" => ("Screenshot Page", Some("Ctrl+Shift+S")),
+        "reader_mode" => ("Reader Mode", Some("Ctrl+Shift+R")),
         "inspect" => ("Inspect", None),
         _ => ("", None),
     }
@@ -192,12 +218,27 @@ pub fn menu_items(target: &CtxTarget, can_back: bool, can_forward: bool) -> Vec<
         item("forward", can_forward),
         item("reload", true),
     ]);
-    if !matches!(target.kind, CtxKind::Audio | CtxKind::Video) {
+    if matches!(target.kind, CtxKind::Audio | CtxKind::Video) {
+        let mut media = vec![
+            item("media_play_pause", true),
+            item("media_mute", true),
+            item("media_loop", true),
+        ];
+        if target.kind == CtxKind::Video {
+            media.push(item("media_pip", true));
+        }
+        if present(&target.source_url) {
+            media.push(item("save_media", true));
+        }
+        groups.push(media);
+    } else {
         if present(&target.link_url) {
             groups.push(vec![
                 item("open_link", true),
+                item("open_link_background", true),
                 item("copy_link", true),
                 item("download_link", true),
+                item("bookmark_link", true),
             ]);
         }
         if target.kind == CtxKind::Image && present(&target.source_url) {
@@ -215,9 +256,16 @@ pub fn menu_items(target: &CtxTarget, can_back: bool, can_forward: bool) -> Vec<
                 item("select_all", true),
             ]);
         } else if target.has_selection {
-            groups.push(vec![item("copy", true)]);
+            groups.push(vec![item("copy", true), item("search_selection", true)]);
         }
     }
+    groups.push(vec![
+        item("copy_page_url", true),
+        item("view_source", true),
+        item("print_page", true),
+        item("screenshot_page", true),
+        item("reader_mode", true),
+    ]);
     let mut out = Vec::new();
     for (i, group) in groups.into_iter().enumerate() {
         if i > 0 {
@@ -353,7 +401,22 @@ mod tests {
         // No history behind, history ahead: back disabled,
         // forward enabled, reload and inspect always enabled.
         let items = menu_items(&base(), false, true);
-        assert_eq!(ids(&items), ["back", "forward", "reload", "", "inspect"]);
+        assert_eq!(
+            ids(&items),
+            [
+                "back",
+                "forward",
+                "reload",
+                "",
+                "copy_page_url",
+                "view_source",
+                "print_page",
+                "screenshot_page",
+                "reader_mode",
+                "",
+                "inspect"
+            ]
+        );
         assert!(!find(&items, "back").enabled);
         assert!(find(&items, "forward").enabled);
         assert!(find(&items, "reload").enabled);
@@ -386,8 +449,16 @@ mod tests {
                 "reload",
                 "",
                 "open_link",
+                "open_link_background",
                 "copy_link",
                 "download_link",
+                "bookmark_link",
+                "",
+                "copy_page_url",
+                "view_source",
+                "print_page",
+                "screenshot_page",
+                "reader_mode",
                 "",
                 "inspect"
             ]
@@ -421,6 +492,12 @@ mod tests {
                 "copy_image",
                 "download_image",
                 "",
+                "copy_page_url",
+                "view_source",
+                "print_page",
+                "screenshot_page",
+                "reader_mode",
+                "",
                 "inspect"
             ]
         );
@@ -437,12 +514,42 @@ mod tests {
         let mut t = base();
         t.kind = CtxKind::Image;
         let items = menu_items(&t, true, false);
-        assert_eq!(ids(&items), ["back", "forward", "reload", "", "inspect"]);
+        assert_eq!(
+            ids(&items),
+            [
+                "back",
+                "forward",
+                "reload",
+                "",
+                "copy_page_url",
+                "view_source",
+                "print_page",
+                "screenshot_page",
+                "reader_mode",
+                "",
+                "inspect"
+            ]
+        );
         // A source URL on a non-Image kind gets no group either.
         let mut t = base();
         t.source_url = Some("https://example.com/cat.png".to_string());
         let items = menu_items(&t, true, false);
-        assert_eq!(ids(&items), ["back", "forward", "reload", "", "inspect"]);
+        assert_eq!(
+            ids(&items),
+            [
+                "back",
+                "forward",
+                "reload",
+                "",
+                "copy_page_url",
+                "view_source",
+                "print_page",
+                "screenshot_page",
+                "reader_mode",
+                "",
+                "inspect"
+            ]
+        );
     }
 
     #[test]
@@ -460,12 +567,20 @@ mod tests {
                 "reload",
                 "",
                 "open_link",
+                "open_link_background",
                 "copy_link",
                 "download_link",
+                "bookmark_link",
                 "",
                 "open_image",
                 "copy_image",
                 "download_image",
+                "",
+                "copy_page_url",
+                "view_source",
+                "print_page",
+                "screenshot_page",
+                "reader_mode",
                 "",
                 "inspect"
             ]
@@ -480,7 +595,22 @@ mod tests {
         let items = menu_items(&t, true, true);
         assert_eq!(
             ids(&items),
-            ["back", "forward", "reload", "", "copy", "", "inspect"]
+            [
+                "back",
+                "forward",
+                "reload",
+                "",
+                "copy",
+                "search_selection",
+                "",
+                "copy_page_url",
+                "view_source",
+                "print_page",
+                "screenshot_page",
+                "reader_mode",
+                "",
+                "inspect"
+            ]
         );
         let copy = find(&items, "copy");
         assert_eq!(copy.label, "Copy");
@@ -509,6 +639,12 @@ mod tests {
                 "copy",
                 "paste",
                 "select_all",
+                "",
+                "copy_page_url",
+                "view_source",
+                "print_page",
+                "screenshot_page",
+                "reader_mode",
                 "",
                 "inspect"
             ]
@@ -548,7 +684,7 @@ mod tests {
     }
 
     #[test]
-    fn audio_and_video_are_nav_and_inspect_only() {
+    fn audio_and_video_get_media_controls() {
         for kind in [CtxKind::Audio, CtxKind::Video] {
             let mut t = base();
             t.kind = kind;
@@ -558,11 +694,10 @@ mod tests {
             t.is_editable = true;
             t.has_clipboard_text = true;
             let items = menu_items(&t, true, true);
-            assert_eq!(
-                ids(&items),
-                ["back", "forward", "reload", "", "inspect"],
-                "{kind:?} gets nav + inspect only"
-            );
+            let got = ids(&items);
+            assert!(got.contains(&"media_play_pause"), "{kind:?} media rows");
+            assert!(got.contains(&"save_media"), "{kind:?} save row");
+            assert!(!got.contains(&"open_link"), "{kind:?} no link group");
         }
     }
 
@@ -572,9 +707,8 @@ mod tests {
             let mut t = base();
             t.link_url = Some(link.to_string());
             let items = menu_items(&t, true, true);
-            assert_eq!(
-                ids(&items),
-                ["back", "forward", "reload", "", "inspect"],
+            assert!(
+                !ids(&items).contains(&"open_link"),
                 "link {link:?} is absent"
             );
         }
@@ -583,7 +717,22 @@ mod tests {
         t.kind = CtxKind::Image;
         t.source_url = Some("  ".to_string());
         let items = menu_items(&t, true, true);
-        assert_eq!(ids(&items), ["back", "forward", "reload", "", "inspect"]);
+        assert_eq!(
+            ids(&items),
+            [
+                "back",
+                "forward",
+                "reload",
+                "",
+                "copy_page_url",
+                "view_source",
+                "print_page",
+                "screenshot_page",
+                "reader_mode",
+                "",
+                "inspect"
+            ]
+        );
     }
 
     #[test]
@@ -608,8 +757,10 @@ mod tests {
                 "reload",
                 "",
                 "open_link",
+                "open_link_background",
                 "copy_link",
                 "download_link",
+                "bookmark_link",
                 "",
                 "open_image",
                 "copy_image",
@@ -620,6 +771,12 @@ mod tests {
                 "paste",
                 "select_all",
                 "",
+                "copy_page_url",
+                "view_source",
+                "print_page",
+                "screenshot_page",
+                "reader_mode",
+                "",
                 "inspect"
             ]
         );
@@ -629,7 +786,7 @@ mod tests {
                 continue;
             }
             assert!(CTX_IDS.contains(&it.id), "id {} is whitelisted", it.id);
-            for banned in ["Save as", "Print", "More tools", "Send tab"] {
+            for banned in ["Save as", "More tools", "Send tab"] {
                 assert!(
                     !it.label.contains(banned),
                     "label {:?} must not carry stock phrase {banned:?}",

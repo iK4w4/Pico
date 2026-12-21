@@ -859,7 +859,7 @@ fn lite_chosen_parses_only_the_exact_report() {
 
 use pico_core::core::addr::{submit_route, SubmitRoute};
 
-/// The dispatch-layer distinction the brief pins: an address-bar
+/// The dispatch-layer distinction: an address-bar
 /// submission on a start tab converts it in place (URL and file
 /// targets alike); on a content tab a URL loads in place and a
 /// file keeps its open-in-new-tab route. Start-PAGE launcher

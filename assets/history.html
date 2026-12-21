@@ -28,7 +28,36 @@ body { min-height: 100vh; }
   padding: 0 14px; color: var(--text); font: inherit; font-size: 13px;
   min-width: 160px; user-select: text;
 }
+#hist-search { transition: box-shadow 140ms ease; }
 #hist-search:focus-visible { box-shadow: var(--neu-inset), var(--neu-focus); }
+/* Clear-range select: a raised control in the toolbar row,
+   same 34px height and material as the button beside it;
+   the native arrow is replaced by the app's stroke chevron. */
+.hist-range-wrap { position: relative; display: inline-flex; }
+.hist-range-wrap svg {
+  position: absolute; right: 10px; top: 50%; transform: translateY(-50%);
+  width: 14px; height: 14px; color: var(--faint);
+  transition: color 120ms ease;
+}
+.hist-range-wrap:hover svg { color: var(--accent); }
+#hist-range {
+  appearance: none; -webkit-appearance: none;
+  height: 34px; padding: 0 30px 0 12px; border: none;
+  border-radius: var(--r-md); background: var(--surface);
+  color: var(--muted); box-shadow: var(--neu-raised-sm);
+  font: inherit; font-size: 12.5px; font-weight: 600; cursor: pointer;
+  transition: color 120ms ease, box-shadow 120ms ease;
+}
+#hist-range:hover { color: var(--accent); }
+#hist-range:active { box-shadow: var(--neu-pressed); }
+#hist-range:focus-visible { box-shadow: var(--neu-raised-sm), var(--neu-focus-ring); }
+#hist-range option { background: var(--surface); color: var(--text); }
+@media (max-width: 560px) {
+  #hist-search { flex-basis: 100%; }
+  .hist-range-wrap { flex: 1; }
+  #hist-range { width: 100%; }
+  #hist-clear { flex: 1; }
+}
 .hist-btn {
   display: inline-flex; align-items: center; justify-content: center;
   min-height: 34px; padding: 6px 14px; border-radius: var(--r-md);
@@ -39,13 +68,28 @@ body { min-height: 100vh; }
 }
 .hist-btn:hover { color: var(--accent); }
 .hist-btn:active { box-shadow: var(--neu-pressed); }
+.hist-btn:focus-visible { box-shadow: var(--neu-raised-sm), var(--neu-focus-ring); }
 .hist-btn.armed { color: var(--warn); box-shadow: var(--neu-pressed); }
+.hist-btn.armed:focus-visible { box-shadow: var(--neu-pressed), var(--neu-focus-ring); }
 
 #hist-list { display: flex; flex-direction: column; gap: 12px; }
+/* Date groups speak the start page's sec-head language:
+   small uppercase label, hairline running to the edge.
+   The extra top margin (on top of the 12px row gap) is
+   what separates one day from the previous. */
+.hist-group {
+  display: flex; align-items: center; gap: 12px;
+  margin: 16px 2px 0;
+  font-size: 12px; font-weight: 700; letter-spacing: 0.16em;
+  text-transform: uppercase; color: var(--faint);
+}
+.hist-group::after { content: ""; flex: 1; height: 1px; background: var(--inset-line); }
+#hist-list .hist-group:first-child { margin-top: 4px; }
+.hist-note { margin-top: 12px; color: var(--muted); font-size: 12px; }
 .hist-row {
   border-radius: var(--r-xl); padding: 16px 18px;
   background: var(--surface); box-shadow: var(--neu-raised);
-  /* Research 08 G2/R3: off-screen rows skip layout/paint;
+  /* Off-screen rows skip layout/paint;
      rendered rows are pixel-identical. The intrinsic size
      is remembered per row after its first render (`auto`),
      so the scrollbar does not jump. */
@@ -75,8 +119,11 @@ body { min-height: 100vh; }
   display: inline-flex; align-items: center; justify-content: center;
   font-size: 15px; line-height: 1; color: var(--faint);
   background: var(--surface); box-shadow: var(--neu-raised-sm);
+  transition: color 120ms ease, box-shadow 120ms ease;
 }
 .hist-x:hover { color: var(--danger); }
+.hist-x:active { box-shadow: var(--neu-pressed); }
+.hist-x:focus-visible { box-shadow: var(--neu-raised-sm), var(--neu-focus-ring); }
 /* Row open gesture: the title/URL block is one button; the
    row carries the start page's Recent-row hover/pressed
    language (lift on hover, pressed shadow while active). */
@@ -99,6 +146,7 @@ body { min-height: 100vh; }
   font-size: 13px; line-height: 1.55;
   box-shadow: var(--neu-inset);
 }
+.empty b { color: var(--muted); }
 .footer { margin-top: 36px; text-align: center; font-size: 11.5px; color: var(--faint); line-height: 1.7; }
 </style>
 </head>
@@ -113,12 +161,30 @@ body { min-height: 100vh; }
   <div class="hist-toolbar">
     <input class="well" id="hist-search" type="text" spellcheck="false" autocomplete="off"
            placeholder="Search title or address" aria-label="Search history">
+    <span class="hist-range-wrap">
+      <select id="hist-range" aria-label="Clear range">
+        <option value="">Clear range…</option>
+        <option value="hour">Last hour</option>
+        <option value="day">Last day</option>
+        <option value="week">Last week</option>
+        <option value="month">Last month</option>
+      </select>
+      <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+    </span>
+    <button class="hist-btn" id="hist-range-clear" type="button" hidden>Clear range</button>
     <button class="hist-btn" id="hist-clear" type="button">Clear history</button>
   </div>
 
   <div id="hist-list"></div>
-  <div class="empty" id="hist-empty" hidden>No history yet — pages you visit will appear here.</div>
-  <div class="empty" id="hist-nomatch" hidden>Nothing matches.</div>
+  <div class="hist-note" id="hist-note" hidden></div>
+  <div class="empty" id="hist-empty" hidden>
+    <b>No history yet.</b><br>
+    Pages you visit will appear here.
+  </div>
+  <div class="empty" id="hist-nomatch" hidden>
+    <b>Nothing matches.</b><br>
+    No page title or address matches your search.
+  </div>
 
   <div class="footer">Pico __PICO_VERSION__ · by @iK4w4</div>
 </div>
@@ -150,6 +216,52 @@ var nomatchEl = document.getElementById("hist-nomatch");
 var countLineEl = document.getElementById("hist-count-line");
 var searchEl = document.getElementById("hist-search");
 var clearEl = document.getElementById("hist-clear");
+
+function dateGroup(ms) {
+  var n = Number(ms);
+  if (!isFinite(n) || n <= 0) return "Earlier";
+  var d = new Date(n);
+  var now = new Date();
+  var startOf = function (x) { return new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime(); };
+  var diffDays = Math.round((startOf(now) - startOf(d)) / 86400000);
+  if (diffDays <= 0) return "Today";
+  if (diffDays === 1) return "Yesterday";
+  if (diffDays < 7) return "This week";
+  if (diffDays < 30) return "This month";
+  return "Earlier";
+}
+/* Clear range: picking a range only ARMS the confirm
+   button beside it (the two-step pattern the Clear
+   history button uses); the range fires on the second,
+   deliberate click, never on the select change alone. */
+var rangeClearEl = document.getElementById("hist-range-clear");
+var pendingRange = null;
+var rangeTimer = null;
+function disarmRange() {
+  pendingRange = null;
+  if (rangeTimer !== null) { clearTimeout(rangeTimer); rangeTimer = null; }
+  rangeClearEl.hidden = true;
+  rangeClearEl.classList.remove("armed");
+  rangeClearEl.textContent = "Clear range";
+}
+document.getElementById("hist-range").addEventListener("change", function (ev) {
+  var range = ev.target.value;
+  ev.target.value = "";
+  if (!range) { disarmRange(); return; }
+  var labels = { hour: "last hour", day: "last day", week: "last week", month: "last month" };
+  pendingRange = range;
+  rangeClearEl.hidden = false;
+  rangeClearEl.classList.add("armed");
+  rangeClearEl.textContent = "Click again to clear " + (labels[range] || "that range");
+  if (rangeTimer !== null) clearTimeout(rangeTimer);
+  rangeTimer = setTimeout(disarmRange, 3000);
+});
+rangeClearEl.addEventListener("click", function () {
+  if (!pendingRange) return;
+  var range = pendingRange;
+  disarmRange();
+  postNav({ action: "history-clear-range", query: range });
+});
 
 function formatWhen(ms) {
   var n = Number(ms);
@@ -196,7 +308,17 @@ function renderNow() {
   clearEl.hidden = allEntries.length === 0;
 
   listEl.textContent = "";
-  viewEntries.forEach(function (e) {
+  var shown = viewEntries.slice(0, 300);
+  var lastGroup = "";
+  shown.forEach(function (e) {
+    var group = dateGroup(e.lastVisited);
+    if (group !== lastGroup) {
+      lastGroup = group;
+      var head = document.createElement("div");
+      head.className = "hist-group";
+      head.textContent = group;
+      listEl.appendChild(head);
+    }
     var row = document.createElement("div");
     row.className = "hist-row";
 
@@ -249,6 +371,14 @@ function renderNow() {
     listEl.appendChild(row);
   });
 
+  var noteEl = document.getElementById("hist-note");
+  if (noteEl) {
+    noteEl.hidden = viewEntries.length <= shown.length;
+    noteEl.textContent = viewEntries.length > shown.length
+      ? "Showing the first " + fmtInt(shown.length) + " of " +
+        fmtInt(viewEntries.length) + " — search to narrow it down."
+      : "";
+  }
   emptyEl.hidden = allEntries.length !== 0;
   nomatchEl.hidden = !(allEntries.length > 0 && viewEntries.length === 0);
 }
@@ -304,6 +434,7 @@ window.__picoSetHistory = function (payload) {
   allEntries = payload.entries;
   viewEntries = localFilter(allEntries, searchEl.value.trim());
   disarmClear();
+  disarmRange();
   render();
 };
 

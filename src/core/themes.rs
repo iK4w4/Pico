@@ -267,10 +267,8 @@ const fn pal(
     }
 }
 
-/// The sixteen palettes, in the order the user supplied them
-/// (the nine first, then the seven). Hexes are the TEXT values
-/// read from his images — they govern over any pixel sampling
-/// of the screenshots.
+/// The sixteen palettes. The hexes are the design's text
+/// values; they govern over any pixel sampling.
 pub const PALETTES: &[Palette] = &[
     pal(
         "forest",

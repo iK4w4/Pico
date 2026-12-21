@@ -11,7 +11,7 @@
 //! SEGMENTS. A task's byte range is cut into [`Segment`]s
 //! (end EXCLUSIVE). A segment's `done` counts bytes actually
 //! written at `start + done` — progress only ever advances
-//! after bytes land (see the brief's pause/persist law), so a
+//! after bytes land (the pause/persist law), so a
 //! persisted segment map can under-claim but never splice
 //! bytes that are not on disk.
 //!
@@ -24,8 +24,7 @@
 //! validate a partial file against, so
 //! [`resume_decision`] restarts it.
 //!
-//! CONNECTION COUNT (the implemented semantics, verbatim
-//! from the brief): a task's connection count may be changed
+//! CONNECTION COUNT (the implemented semantics): a task's connection count may be changed
 //! at any time. For a queued task it is the plan used at
 //! start. For a running or paused task it re-splits only the
 //! not-yet-started byte ranges ([`Planner::replan_pending`]);
@@ -86,9 +85,12 @@ pub const AUTO_RETRY_BACKOFF_MS: [u64; 3] = [5_000, 15_000, 45_000];
 /// Largest task file `load_tasks` will even read (1 MiB) —
 /// the real thing is a few hundred bytes of JSON.
 const MAX_TASK_FILE_BYTES: u64 = 1024 * 1024;
-/// A persisted task with more segments than this is corrupt,
-/// not ambitious (32 connections, split by stealing, never
-/// honestly reach it).
+/// A persisted task carries at most this many segments.
+/// Stealing splits segments for the whole life of a large
+/// download, so the writer coalesces adjacent segments
+/// before persisting and the loader coalesces an over-cap
+/// map that is otherwise honest, instead of discarding the
+/// progress either way.
 const MAX_SEGMENTS: usize = 4096;
 /// Persisted cookies per task (a page's jar slice, host
 /// scoped — dozens is generous).
@@ -111,8 +113,7 @@ const SPEED_MIN_DT_MS: u64 = 250;
 
 /// Where a task is in its life. Serialized snake_case; an
 /// unknown string in a task file fails the parse, and
-/// [`load_tasks`] skips that file (see the sanitizer rules
-/// in the brief).
+/// [`load_tasks`] skips that file (see the sanitizer rules).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskStatus {
@@ -125,7 +126,7 @@ pub enum TaskStatus {
 
 impl TaskStatus {
     /// The short word the panel shows ("done", not
-    /// "complete" — the label vocabulary is the brief's).
+    /// "complete").
     pub fn label(self) -> &'static str {
         match self {
             Self::Queued => "queued",
@@ -328,6 +329,16 @@ impl TaskState {
         self.file_name = sanitize_file_name(&self.file_name);
         match self.total {
             Some(total) => {
+                if self.segments.len() > MAX_SEGMENTS
+                    && segment_map_shape_is_honest(&self.segments, total)
+                {
+                    // Over the cap but otherwise honest: a
+                    // long download with many steal cycles
+                    // accumulates finished segments. Coalesce
+                    // them and keep the progress instead of
+                    // discarding the whole map for its length.
+                    self.segments = coalesce_segments_capped(&self.segments);
+                }
                 if !segment_map_is_honest(&self.segments, total) {
                     self.segments = plan_segments_capped(total, self.connections);
                 }
@@ -408,7 +419,15 @@ impl TaskState {
 /// gapless from 0 to `total`, every `done` within its
 /// segment, and no more than [`MAX_SEGMENTS`] entries.
 fn segment_map_is_honest(segments: &[Segment], total: u64) -> bool {
-    if segments.is_empty() || segments.len() > MAX_SEGMENTS {
+    segments.len() <= MAX_SEGMENTS && segment_map_shape_is_honest(segments, total)
+}
+
+/// The honesty check without the count cap: sorted, gapless
+/// from 0 to `total`, every `done` within its segment. The
+/// loader uses it to tell an over-cap map worth coalescing
+/// from a corrupt map worth discarding.
+fn segment_map_shape_is_honest(segments: &[Segment], total: u64) -> bool {
+    if segments.is_empty() {
         return false;
     }
     let mut cursor = 0u64;
@@ -419,6 +438,82 @@ fn segment_map_is_honest(segments: &[Segment], total: u64) -> bool {
         cursor = s.end;
     }
     cursor == total
+}
+
+/// Merge adjacent segments wherever the merged `done` still
+/// claims exactly the bytes the pair claims and the merge
+/// costs the resume plan nothing: the first segment is
+/// finished (its bytes run contiguously into the second
+/// segment's progress), or neither has progress yet (the
+/// merged zero range re-splits at resume exactly like the
+/// pair did). A partial segment never absorbs the zero
+/// range after it — that range is pending work the resume
+/// plan splits across connections. Finished runs collapse
+/// to one segment, so a map the writer persists never grows
+/// past the loader's cap just because stealing split it
+/// many times. The downloaded total is preserved exactly.
+pub fn coalesce_segments(segments: &[Segment]) -> Vec<Segment> {
+    let mut out: Vec<Segment> = Vec::with_capacity(segments.len());
+    for s in segments {
+        match out.last_mut() {
+            Some(prev)
+                if prev.end == s.start
+                    && (prev.is_finished() || (prev.done == 0 && s.done == 0)) =>
+            {
+                prev.end = s.end;
+                prev.done = prev.done.saturating_add(s.done);
+            }
+            _ => out.push(*s),
+        }
+    }
+    out
+}
+
+/// [`coalesce_segments`] plus the count cap: when honest
+/// merging alone still leaves more than [`MAX_SEGMENTS`]
+/// entries (alternating partial segments), adjacent pairs
+/// merge with the safe `done` — the first segment's progress
+/// alone when it is unfinished, under-claiming the second
+/// segment's bytes so they are simply re-fetched, never
+/// spliced. The result always fits the loader's cap, so the
+/// writer never produces a map the loader rejects.
+pub fn coalesce_segments_capped(segments: &[Segment]) -> Vec<Segment> {
+    let mut out = coalesce_segments(segments);
+    while out.len() > MAX_SEGMENTS {
+        let before = out.len();
+        let mut merged: Vec<Segment> = Vec::with_capacity(out.len().div_ceil(2));
+        let mut iter = out.into_iter();
+        while let Some(first) = iter.next() {
+            match iter.next() {
+                Some(second) if first.end == second.start => {
+                    let done = if first.is_finished() {
+                        first.done.saturating_add(second.done)
+                    } else {
+                        first.done
+                    };
+                    merged.push(Segment {
+                        start: first.start,
+                        end: second.end,
+                        done,
+                    });
+                }
+                Some(second) => {
+                    merged.push(first);
+                    merged.push(second);
+                }
+                None => merged.push(first),
+            }
+        }
+        if merged.len() >= before {
+            // Non-adjacent segments cannot merge; the map is
+            // not gapless, and the loader's honesty check is
+            // the judge from here. (A gapless map always
+            // halves, so this arm is unreachable for one.)
+            return merged;
+        }
+        out = merged;
+    }
+    out
 }
 
 /// One persisted cookie, cleaned: control characters are
@@ -805,7 +900,7 @@ impl Planner {
     }
 
     /// Re-split only the not-yet-started ranges for a new
-    /// connection count (the brief's connection rule).
+    /// connection count.
     /// Segments with `done == 0` that are unassigned and
     /// unfinished are removed; their ranges are merged and
     /// re-split into `k` fresh segments, where
@@ -944,9 +1039,13 @@ impl Planner {
     }
 
     /// Write the planner's segment map back into a task (the
-    /// persist point for pause / progress saves).
+    /// persist point for pause / progress saves). The map is
+    /// coalesced on the way out — finished adjacent segments
+    /// merge — so a long download's persisted map stays
+    /// within the loader's segment cap. The planner's own
+    /// list is untouched; workers keep their assignments.
     pub fn sync_into(&self, t: &mut TaskState) {
-        t.segments = self.segments.clone();
+        t.segments = coalesce_segments_capped(&self.segments);
     }
 
     pub fn segments(&self) -> &[Segment] {
@@ -957,6 +1056,16 @@ impl Planner {
 // ---------------------------------------------------------------------------
 // File names
 // ---------------------------------------------------------------------------
+
+/// The comparison key for a file name: the Unicode
+/// lowercase fold. The downloads folder's filesystem treats
+/// `File.bin` and `file.bin` as one name, so every collision
+/// check — task names, foreign reservations, load-time
+/// dedupe, name-claim hashing — compares keys, never raw
+/// spellings. The display name itself is never folded.
+pub fn name_key(name: &str) -> String {
+    name.chars().flat_map(char::to_lowercase).collect()
+}
 
 /// The extension split shared by the sanitizer and the
 /// deduper: the last `.` suffix, when it is at most 10 chars
@@ -1053,14 +1162,17 @@ fn within_name_cap(s: &str) -> bool {
 /// zero-width marks / BOM / soft hyphen serve no legitimate
 /// purpose in a downloaded file's name. `char::is_control`
 /// covers only category Cc, so these are named explicitly.
+///
+/// This delegates to the ONE shared set (`core::redact`),
+/// which is what the log, the URL screen and the state
+/// sanitizer use. The local copy that used to live here was
+/// narrower: it missed the Unicode Tags range
+/// (U+E0001 and U+E0020..U+E007F, the "invisible text" spoof set) and
+/// the U+2028/U+2029 line/paragraph separators, so a hostile
+/// Content-Disposition could still land a name carrying
+/// invisible tag characters on disk. One set, one rule.
 fn is_format_char(c: char) -> bool {
-    matches!(c,
-        '\u{00ad}'
-        | '\u{200b}'..='\u{200f}'
-        | '\u{202a}'..='\u{202e}'
-        | '\u{2060}'..='\u{2064}'
-        | '\u{2066}'..='\u{206f}'
-        | '\u{feff}')
+    crate::core::redact::is_invisible_format(c)
 }
 
 pub fn sanitize_file_name(raw: &str) -> String {
@@ -1093,7 +1205,10 @@ pub fn sanitize_file_name(raw: &str) -> String {
         Some(dot) => &trimmed[..dot],
         None => &trimmed[..],
     };
-    let prefixed = if is_windows_device_name(stem) {
+    // A leading-dot name (`.env`) is prefixed like a device
+    // name: it is never traversal, but it has no business
+    // landing in the downloads folder dressed as a dotfile.
+    let prefixed = if is_windows_device_name(stem) || trimmed.starts_with('.') {
         format!("_{trimmed}")
     } else {
         trimmed
@@ -1109,10 +1224,28 @@ pub fn sanitize_file_name(raw: &str) -> String {
             let keep_units = MAX_FILE_NAME_CHARS
                 .saturating_sub(1)
                 .saturating_sub(ext.encode_utf16().count());
+            // Truncation never leaves the stem ending in a
+            // dot or space: Windows normalization strips
+            // those, so the created name would differ from
+            // the recorded one.
             let stem_part = truncate_to(stem, keep_chars, keep_units);
+            let stem_part = stem_part.trim_end_matches(['.', ' ']);
+            let stem_part = if stem_part.is_empty() {
+                "download"
+            } else {
+                stem_part
+            };
             format!("{stem_part}.{ext}")
         }
-        _ => truncate_to(&prefixed, MAX_FILE_NAME_CHARS, MAX_FILE_NAME_CHARS),
+        _ => {
+            let truncated = truncate_to(&prefixed, MAX_FILE_NAME_CHARS, MAX_FILE_NAME_CHARS);
+            let truncated = truncated.trim_end_matches(['.', ' ']);
+            if truncated.is_empty() {
+                "download".to_string()
+            } else {
+                truncated.to_string()
+            }
+        }
     }
 }
 
@@ -1245,7 +1378,7 @@ pub fn file_name_from_disposition(header: &str) -> Option<String> {
         let value = value.trim();
         if key == "filename*" {
             // Charset'lang'percent-encoded — the charset is
-            // taken on trust (the brief's probes are UTF-8).
+            // taken on trust (probes are UTF-8).
             let decoded = match (value.find('\''), value.rfind('\'')) {
                 (Some(first), Some(last)) if last > first => {
                     percent_decode_once(&value[last + 1..])
@@ -1292,6 +1425,15 @@ pub fn dedupe_file_name(name: &str, exists: impl Fn(&str) -> bool) -> String {
             MAX_FILE_NAME_CHARS.saturating_sub(tail.chars().count()),
             MAX_FILE_NAME_CHARS.saturating_sub(tail.encode_utf16().count()),
         );
+        // The same truncation rule as the sanitizer: the
+        // stem never ends in a dot or space before the
+        // dedupe suffix.
+        let stem_part = stem_part.trim_end_matches(['.', ' ']);
+        let stem_part = if stem_part.is_empty() {
+            "download"
+        } else {
+            stem_part
+        };
         let candidate = format!("{stem_part}{tail}");
         if !exists(&candidate) {
             return candidate;
@@ -1994,6 +2136,28 @@ pub fn refresh_decision(saved: &TaskState, probe: &ProbeFacts) -> RefreshDecisio
     RefreshDecision::RebindResume
 }
 
+/// True when a refresh rebind carries a validator the old
+/// file never proved: the probe states a strong etag or a
+/// Last-Modified that the saved record does not already
+/// hold identically. Such a validator says nothing about
+/// the bytes already on disk — the new URL may serve a
+/// different same-size file — so the manager clears the
+/// saved validators on rebind and the next resume runs its
+/// spot-check instead of waiving it on the new validator's
+/// say-so. A weak etag is no validator at all, on either
+/// side.
+pub fn refresh_validators_unverified(saved: &TaskState, probe: &ProbeFacts) -> bool {
+    let etag_new = match probe.etag.as_deref().and_then(strong_etag) {
+        Some(new) => saved.etag.as_deref().and_then(strong_etag) != Some(new),
+        None => false,
+    };
+    let modified_new = match &probe.last_modified {
+        Some(new) => saved.last_modified.as_ref() != Some(new),
+        None => false,
+    };
+    etag_new || modified_new
+}
+
 // ---------------------------------------------------------------------------
 // Speed limiting
 // ---------------------------------------------------------------------------
@@ -2432,10 +2596,17 @@ pub fn load_tasks(dir: &Path) -> Vec<TaskState> {
             if !seen_ids.insert(task.id) {
                 continue;
             }
-            if task.status != TaskStatus::Complete && claimed_names.contains(&task.file_name) {
-                task.file_name = dedupe_file_name(&task.file_name, |c| claimed_names.contains(c));
+            // Name claims compare folded keys: `File.bin`
+            // and `file.bin` are one name on the downloads
+            // filesystem and must never load as two tasks
+            // sharing a `.part`.
+            if task.status != TaskStatus::Complete
+                && claimed_names.contains(&name_key(&task.file_name))
+            {
+                task.file_name =
+                    dedupe_file_name(&task.file_name, |c| claimed_names.contains(&name_key(c)));
             }
-            claimed_names.insert(task.file_name.clone());
+            claimed_names.insert(name_key(&task.file_name));
             out.push(task);
         } else {
             quarantine_task_file(&path);
@@ -2456,7 +2627,7 @@ pub fn load_tasks(dir: &Path) -> Vec<TaskState> {
 /// occasionally renaming a torn write into place.
 /// Two-process guard for task-state saves.
 ///
-/// CHOICE (documented per the brief): a lock FILE
+/// CHOICE: a lock FILE
 /// with a stale timeout, not read-merge-write. Pico has no
 /// single-instance mutex, and two running Picos share the
 /// one AppData state dir; each task file is already saved
@@ -2657,6 +2828,21 @@ impl Drop for SaveLock {
 
 pub fn save_task(dir: &Path, t: &TaskState) -> std::io::Result<()> {
     static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
+    // The writer never produces a segment map the loader
+    // rejects: a known-total map is coalesced (finished
+    // adjacent segments merge) and capped on the way to
+    // disk, whatever path built the snapshot.
+    let coalesced;
+    let t = if t.total.is_some() && t.segments.len() > 1 {
+        coalesced = {
+            let mut owned = t.clone();
+            owned.segments = coalesce_segments_capped(&owned.segments);
+            owned
+        };
+        &coalesced
+    } else {
+        t
+    };
     std::fs::create_dir_all(dir)?;
     // Serialize the write+rename across processes
     // (see SaveLock). Held for the whole save, released by
@@ -2817,5 +3003,217 @@ mod remaster_load_tests {
         assert!(!stale.exists(), "the stale crash leftover is swept");
         assert!(fresh.exists(), "a fresh temp may be a live peer's save");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod integrity_tests {
+    use super::*;
+
+    fn seg(start: u64, end: u64, done: u64) -> Segment {
+        Segment { start, end, done }
+    }
+
+    fn bare_task(segments: Vec<Segment>, total: Option<u64>) -> TaskState {
+        TaskState {
+            version: TASK_FILE_VERSION,
+            id: 1,
+            url: "https://example.com/file.bin".to_string(),
+            file_name: "file.bin".to_string(),
+            total,
+            etag: None,
+            last_modified: None,
+            connections: 8,
+            status: TaskStatus::Paused,
+            added_ms: 1,
+            segments,
+            cookies: Vec::new(),
+            error: None,
+            referer: None,
+            sha256: None,
+            auto_retries: 0,
+            retry_not_before: 0,
+            retry_restart: false,
+            error_hint: None,
+        }
+    }
+
+    #[test]
+    fn name_key_folds_case_variants_together() {
+        assert_eq!(name_key("File.bin"), name_key("file.bin"));
+        assert_eq!(name_key("FILE.BIN"), "file.bin");
+        assert_ne!(name_key("file.bin"), name_key("file (1).bin"));
+    }
+
+    #[test]
+    fn load_tasks_dedupes_case_variant_names() {
+        let dir = std::env::temp_dir().join(format!("pico-dl-casefold-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut a = bare_task(vec![seg(0, 10, 0)], Some(10));
+        a.id = 1;
+        a.file_name = "File.bin".to_string();
+        let mut b = bare_task(vec![seg(0, 10, 0)], Some(10));
+        b.id = 2;
+        b.file_name = "file.bin".to_string();
+        std::fs::write(dir.join("1.json"), serde_json::to_string(&a).unwrap()).unwrap();
+        std::fs::write(dir.join("2.json"), serde_json::to_string(&b).unwrap()).unwrap();
+        let loaded = load_tasks(&dir);
+        assert_eq!(loaded.len(), 2);
+        let keys: HashSet<String> = loaded.iter().map(|t| name_key(&t.file_name)).collect();
+        assert_eq!(
+            keys.len(),
+            2,
+            "case variants never share one .part: {loaded:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn coalesce_merges_finished_and_zero_runs_honestly() {
+        let map = vec![
+            seg(0, 100, 100),
+            seg(100, 200, 100),
+            seg(200, 300, 40),
+            seg(300, 400, 0),
+            seg(400, 500, 0),
+        ];
+        let out = coalesce_segments(&map);
+        assert_eq!(
+            out,
+            vec![seg(0, 300, 240), seg(300, 500, 0)],
+            "the finished run absorbs the partial; the zero run stays pending work"
+        );
+        let before: u64 = map.iter().map(|s| s.done).sum();
+        let after: u64 = out.iter().map(|s| s.done).sum();
+        assert_eq!(before, after, "downloaded total is preserved exactly");
+    }
+
+    #[test]
+    fn coalesce_capped_never_exceeds_the_loader_cap() {
+        // 6000 finished segments: honest merging collapses
+        // them to one.
+        let finished: Vec<Segment> = (0..6000u64).map(|i| seg(i * 10, i * 10 + 10, 10)).collect();
+        let out = coalesce_segments_capped(&finished);
+        assert_eq!(out, vec![seg(0, 60_000, 60_000)]);
+        // 6000 alternating partial segments: no honest merge
+        // exists, so the cap merge under-claims instead of
+        // producing a map the loader rejects.
+        let partial: Vec<Segment> = (0..6000u64).map(|i| seg(i * 10, i * 10 + 10, 5)).collect();
+        let out = coalesce_segments_capped(&partial);
+        assert!(out.len() <= MAX_SEGMENTS, "capped: {}", out.len());
+        assert!(segment_map_is_honest(&out, 60_000), "still an honest map");
+        let claimed: u64 = out.iter().map(|s| s.done).sum();
+        assert!(claimed <= 30_000, "never over-claims: {claimed}");
+    }
+
+    #[test]
+    fn over_cap_honest_map_survives_sanitizing() {
+        let segments: Vec<Segment> = (0..6000u64).map(|i| seg(i * 10, i * 10 + 10, 10)).collect();
+        let task = bare_task(segments, Some(60_000));
+        let clean = task.sanitized().expect("recoverable");
+        assert_eq!(
+            clean.downloaded(),
+            60_000,
+            "progress is kept, not replanned"
+        );
+        assert!(clean.segments.len() <= MAX_SEGMENTS);
+    }
+
+    #[test]
+    fn planner_sync_into_coalesces_finished_segments() {
+        let segments: Vec<Segment> = (0..5000u64).map(|i| seg(i * 10, i * 10 + 10, 10)).collect();
+        let planner = Planner::new(segments);
+        let mut task = bare_task(Vec::new(), Some(50_000));
+        planner.sync_into(&mut task);
+        assert_eq!(task.segments, vec![seg(0, 50_000, 50_000)]);
+    }
+
+    #[test]
+    fn sanitizer_strips_the_remaining_format_chars() {
+        assert_eq!(
+            sanitize_file_name("a\u{061c}b\u{180e}c\u{2065}d\u{fff9}e\u{fffb}.txt"),
+            "abcde.txt"
+        );
+    }
+
+    #[test]
+    fn sanitizer_strips_the_unicode_tags_and_line_separators() {
+        // The local format-char set used to be narrower than
+        // the shared one (`core::redact::is_invisible_format`):
+        // the Unicode Tags range (U+E0001, U+E0020..U+E007F, the
+        // "invisible text" spoof set) and the U+2028/U+2029
+        // line/paragraph separators survived into a downloaded
+        // file's name. A hostile Content-Disposition could land
+        // them on disk. One shared set now covers both.
+        assert_eq!(
+            sanitize_file_name("invoice\u{E0041}\u{E0042}.exe"),
+            "invoice.exe"
+        );
+        assert_eq!(sanitize_file_name("a\u{2028}b.txt"), "ab.txt");
+        assert_eq!(sanitize_file_name("a\u{2029}b.txt"), "ab.txt");
+        assert_eq!(sanitize_file_name("a\u{E0001}b.txt"), "ab.txt");
+        assert_eq!(sanitize_file_name("a\u{E007F}b.txt"), "ab.txt");
+        // The shared set still keeps the ordinary characters.
+        assert_eq!(sanitize_file_name("report-2026.pdf"), "report-2026.pdf");
+    }
+
+    #[test]
+    fn sanitizer_prefixes_leading_dot_names() {
+        assert_eq!(sanitize_file_name(".env"), "_.env");
+        assert_eq!(sanitize_file_name(".hidden.txt"), "_.hidden.txt");
+        assert_eq!(sanitize_file_name("normal.txt"), "normal.txt");
+    }
+
+    #[test]
+    fn sanitizer_truncation_never_leaves_a_dot_or_space_stem() {
+        // The cut lands right after a run of dots/spaces.
+        let dotted = format!("{}... .txt", "a".repeat(193));
+        let out = sanitize_file_name(&dotted);
+        let stem = out.strip_suffix(".txt").expect("extension kept");
+        assert!(!stem.ends_with(['.', ' ']), "stem ends cleanly: {out:?}");
+        let spaced = format!("{} {}", "b".repeat(199), "c".repeat(50));
+        let out = sanitize_file_name(&spaced);
+        assert!(!out.ends_with(['.', ' ']), "no trailing dot/space: {out:?}");
+        assert!(out.chars().count() <= 200);
+    }
+
+    #[test]
+    fn refresh_new_validator_is_unverified_against_the_partial() {
+        let mut saved = bare_task(vec![seg(0, 100, 50)], Some(100));
+        let probe = ProbeFacts {
+            status: 200,
+            total: Some(100),
+            accept_ranges: true,
+            etag: Some("\"new\"".to_string()),
+            last_modified: None,
+        };
+        assert!(
+            refresh_validators_unverified(&saved, &probe),
+            "a validator appearing from nowhere proves nothing about the partial"
+        );
+        saved.etag = Some("\"new\"".to_string());
+        assert!(
+            !refresh_validators_unverified(&saved, &probe),
+            "the same strong etag on both sides is proven equal"
+        );
+        let probe_modified = ProbeFacts {
+            last_modified: Some("Wed, 21 Oct 2015 07:28:00 GMT".to_string()),
+            ..probe.clone()
+        };
+        assert!(
+            refresh_validators_unverified(&saved, &probe_modified),
+            "any newly appearing validator forces the spot-check"
+        );
+        let probe_weak = ProbeFacts {
+            etag: Some("W/\"new\"".to_string()),
+            last_modified: None,
+            ..probe
+        };
+        saved.etag = None;
+        assert!(
+            !refresh_validators_unverified(&saved, &probe_weak),
+            "a weak etag is no validator and waives nothing either way"
+        );
     }
 }

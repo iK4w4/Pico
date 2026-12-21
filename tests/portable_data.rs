@@ -1088,10 +1088,14 @@ fn every_webview_is_built_on_the_one_explicit_context() {
         // pub(super); the pins scan plain `fn` shapes.
         out.replace("pub(super) fn ", "fn ")
     };
+    // Two constructions, one folder: the startup context
+    // and the software-rendering retry's fresh context over
+    // the SAME explicit data dir (a failed GPU environment
+    // may be poisoned; the folder never changes).
     assert_eq!(
-        app.matches("WebContext::new(Some(").count(),
-        1,
-        "exactly one explicit WebContext"
+        app.matches("WebContext::new(Some(data_dir").count(),
+        2,
+        "startup + GPU-fallback contexts, both on the explicit data dir"
     );
     assert_eq!(
         app.matches("WebViewBuilder::new_with_web_context").count(),

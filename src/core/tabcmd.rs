@@ -135,6 +135,43 @@ pub const TAB_COMMANDS: &[TabCommandSpec] = &[
         args: TabArgSchema::NoArgs,
         surfaces: &[Chrome],
     },
+    // Tab-menu verbs: each names one tab; the shell owns
+    // the records they act on.
+    TabCommandSpec {
+        name: "close-others",
+        args: TabArgSchema::TabOnly,
+        surfaces: &[Chrome],
+    },
+    TabCommandSpec {
+        name: "close-right",
+        args: TabArgSchema::TabOnly,
+        surfaces: &[Chrome],
+    },
+    TabCommandSpec {
+        name: "duplicate",
+        args: TabArgSchema::TabOnly,
+        surfaces: &[Chrome],
+    },
+    TabCommandSpec {
+        name: "reload-tab",
+        args: TabArgSchema::TabOnly,
+        surfaces: &[Chrome],
+    },
+    TabCommandSpec {
+        name: "pin-toggle",
+        args: TabArgSchema::TabOnly,
+        surfaces: &[Chrome],
+    },
+    TabCommandSpec {
+        name: "mute-toggle",
+        args: TabArgSchema::TabOnly,
+        surfaces: &[Chrome],
+    },
+    TabCommandSpec {
+        name: "bookmark-tab",
+        args: TabArgSchema::TabOnly,
+        surfaces: &[Chrome],
+    },
 ];
 
 /// Look up a verb's spec by its wire spelling.
@@ -163,6 +200,27 @@ pub enum TabCommand {
     /// Reopen the most recently closed tab from the
     /// shell's closed-tab stack.
     ReopenClosed,
+    CloseOthers {
+        tab: u64,
+    },
+    CloseRight {
+        tab: u64,
+    },
+    Duplicate {
+        tab: u64,
+    },
+    ReloadTab {
+        tab: u64,
+    },
+    PinToggle {
+        tab: u64,
+    },
+    MuteToggle {
+        tab: u64,
+    },
+    BookmarkTab {
+        tab: u64,
+    },
 }
 
 impl TabCommand {
@@ -173,6 +231,13 @@ impl TabCommand {
             Self::MoveStep { .. } => "move-step",
             Self::OpenInNewPico { .. } => "open-in-new-pico",
             Self::ReopenClosed => "reopen-closed",
+            Self::CloseOthers { .. } => "close-others",
+            Self::CloseRight { .. } => "close-right",
+            Self::Duplicate { .. } => "duplicate",
+            Self::ReloadTab { .. } => "reload-tab",
+            Self::PinToggle { .. } => "pin-toggle",
+            Self::MuteToggle { .. } => "mute-toggle",
+            Self::BookmarkTab { .. } => "bookmark-tab",
         }
     }
 
@@ -181,9 +246,16 @@ impl TabCommand {
     /// closed-tab stack — and reports 0.
     pub fn tab(&self) -> u64 {
         match self {
-            Self::Move { tab, .. } | Self::MoveStep { tab, .. } | Self::OpenInNewPico { tab } => {
-                *tab
-            }
+            Self::Move { tab, .. }
+            | Self::MoveStep { tab, .. }
+            | Self::OpenInNewPico { tab }
+            | Self::CloseOthers { tab }
+            | Self::CloseRight { tab }
+            | Self::Duplicate { tab }
+            | Self::ReloadTab { tab }
+            | Self::PinToggle { tab }
+            | Self::MuteToggle { tab }
+            | Self::BookmarkTab { tab } => *tab,
             Self::ReopenClosed => 0,
         }
     }
@@ -291,6 +363,27 @@ pub fn parse_tab_body(raw: &str) -> Result<TabCommand, TabDeny> {
             tab: parsed.tab.unwrap_or(0),
         }),
         "reopen-closed" => Ok(TabCommand::ReopenClosed),
+        "close-others" => Ok(TabCommand::CloseOthers {
+            tab: parsed.tab.unwrap_or(0),
+        }),
+        "close-right" => Ok(TabCommand::CloseRight {
+            tab: parsed.tab.unwrap_or(0),
+        }),
+        "duplicate" => Ok(TabCommand::Duplicate {
+            tab: parsed.tab.unwrap_or(0),
+        }),
+        "reload-tab" => Ok(TabCommand::ReloadTab {
+            tab: parsed.tab.unwrap_or(0),
+        }),
+        "pin-toggle" => Ok(TabCommand::PinToggle {
+            tab: parsed.tab.unwrap_or(0),
+        }),
+        "mute-toggle" => Ok(TabCommand::MuteToggle {
+            tab: parsed.tab.unwrap_or(0),
+        }),
+        "bookmark-tab" => Ok(TabCommand::BookmarkTab {
+            tab: parsed.tab.unwrap_or(0),
+        }),
         _ => Err(TabDeny::UnknownAction),
     }
 }
@@ -466,153 +559,329 @@ pub fn new_pico_plan(f: &NewPicoFacts) -> NewPicoPlan {
     NewPicoPlan::MoveAndClose
 }
 
-/// Does this URL's query or fragment carry a
-/// secret-looking parameter? Matched against each
-/// `key=value` parameter's key, in the query AND the
-/// fragment (OAuth implicit flow puts `access_token` in
-/// the fragment). A value's presence is not required —
-/// the key alone marks the URL as carrying credential
-/// material that must not ride a command line.
-///
-/// Two matches (adds the second): the whole key,
-/// lowercased, in the exact list — or any SEGMENT of
-/// the key (split on `_` and `-`, lowercased) in the
-/// segment list. The segment rule is what catches the
-/// composed names real services use (`refresh_token`,
-/// `client_secret`, `x-amz-signature`); segment
-/// equality, never substring, is what keeps `author`
-/// (one segment, "author") and `design` (one segment,
-/// "design" — despite its "sig" substring) OUT.
-pub fn has_query_secret(url: &str) -> bool {
-    const SECRET_KEYS: [&str; 14] = [
-        "token",
-        "access_token",
-        "api_key",
-        "apikey",
-        "key",
-        "auth",
-        "password",
-        "passwd",
-        "secret",
-        "signature",
-        "sig",
-        "session",
-        "session_id",
-        "sessionid",
-    ];
-    const SECRET_SEGMENTS: [&str; 13] = [
-        "token",
-        "secret",
-        "sig",
-        "signature",
-        "auth",
-        "code",
-        "session",
-        "passwd",
-        "password",
-        "apikey",
-        "credential",
-        "credentials",
-        "key",
-    ];
-    let mut parts: Vec<&str> = Vec::new();
-    if let Some(q) = url.split_once('?').map(|(_, q)| q) {
-        parts.push(q.split('#').next().unwrap_or(q));
+/// Percent-decode one parameter key. `+` decodes to a
+/// space (the form-encoding rule query strings follow),
+/// a `%` not followed by two hex digits stays literal,
+/// and decoding repeats a bounded number of times so a
+/// double-encoded key (`%2574oken`) normalizes to the
+/// same key a double-decoding server reads. The result
+/// is lossy UTF-8: a key that decodes to invalid bytes
+/// still yields its ASCII segments for matching.
+fn percent_decode_key(raw: &str) -> String {
+    fn hex_val(b: u8) -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
     }
-    if let Some(f) = url.split_once('#').map(|(_, f)| f) {
-        parts.push(f);
+    let mut current = raw.to_string();
+    for _ in 0..3 {
+        if !current.contains('%') && !current.contains('+') {
+            break;
+        }
+        let bytes = current.as_bytes();
+        let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'+' => {
+                    out.push(b' ');
+                    i += 1;
+                }
+                b'%' if i + 2 < bytes.len() => {
+                    match (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                        (Some(hi), Some(lo)) => {
+                            out.push(hi * 16 + lo);
+                            i += 3;
+                        }
+                        _ => {
+                            out.push(bytes[i]);
+                            i += 1;
+                        }
+                    }
+                }
+                b => {
+                    out.push(b);
+                    i += 1;
+                }
+            }
+        }
+        let decoded = String::from_utf8_lossy(&out).into_owned();
+        if decoded == current {
+            break;
+        }
+        current = decoded;
     }
-    parts.iter().any(|part| {
-        part.split('&').any(|param| {
-            let key = param.split('=').next().unwrap_or(param);
-            let lower = key.to_ascii_lowercase();
-            SECRET_KEYS.contains(&lower.as_str())
-                || lower
-                    .split(['_', '-'])
-                    .any(|seg| SECRET_SEGMENTS.contains(&seg))
-        })
-    })
+    current
 }
 
-/// Does this URL carry a secret that must not PERSIST? The
-/// loose predicate above was built to over-fire for ephemeral
-/// screening — a closed-tab entry or a command line costs
-/// nothing to drop — but wired into the persistent store it
-/// silently deleted benign bookmarks (`country_code`,
-/// `promo_code`, `?key=`, `?auth=`) on load and silently
-/// refused new stars.
+/// Normalize one raw parameter key into its lowercase
+/// segments: percent-decode first, then split on every
+/// non-alphanumeric character (`_`, `-`, `.`, a decoded
+/// separator, …), on camelCase boundaries
+/// (`accessToken` → `access` + `token`,
+/// `SAMLResponse` → `saml` + `response`,
+/// `XAmzSignature` → `x` + `amz` + `signature`), and on
+/// letter/digit boundaries (`token2` → `token` + `2`).
+/// Segment equality — never substring — is what keeps
+/// `author`, `design`, `monkey`, and `tokenize` (one
+/// segment each) out of every secret list below.
+fn normalized_key_segments(raw_key: &str) -> Vec<String> {
+    let decoded = percent_decode_key(raw_key);
+    let chars: Vec<char> = decoded.chars().collect();
+    let mut segments: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for (i, &c) in chars.iter().enumerate() {
+        if !c.is_alphanumeric() {
+            if !current.is_empty() {
+                segments.push(std::mem::take(&mut current));
+            }
+            continue;
+        }
+        if !current.is_empty() {
+            let prev = chars[i - 1];
+            let next_is_lower = chars.get(i + 1).is_some_and(|n| n.is_lowercase());
+            let boundary = (c.is_uppercase()
+                && (prev.is_lowercase()
+                    || prev.is_numeric()
+                    || (prev.is_uppercase() && next_is_lower)))
+                || (c.is_numeric() && prev.is_alphabetic())
+                || (c.is_alphabetic() && prev.is_numeric());
+            if boundary {
+                segments.push(std::mem::take(&mut current));
+            }
+        }
+        current.extend(c.to_lowercase());
+    }
+    if !current.is_empty() {
+        segments.push(current);
+    }
+    segments
+}
+
+/// The raw parameter keys a URL carries, from every
+/// place parameters live: the query (after the first
+/// `?` before any `#`), a fragment parameter list
+/// (`#access_token=…`), a fragment route's own query
+/// (`#/callback?access_token=…` — screened even when a
+/// benign query precedes the fragment), a slash
+/// fragment's own `key=value` segments
+/// (`#/access_token=…`, `#/callback/access_token=…`),
+/// and semicolon matrix parameters on a path segment
+/// (`/app;jsessionid=…/page`). Parameters split on `&`
+/// AND `;`; a key is the text before the parameter's
+/// first `=`, and a value's presence is not required.
+/// A fragment route segment with no `=` and no `;`
+/// (`#/route/access_token/123`) and a plain anchor
+/// (`#section`) carry no parameter list and yield no
+/// keys — a route NAME that merely reads like a secret
+/// word is not a parameter.
+fn url_param_keys(url: &str) -> Vec<&str> {
+    fn push_params<'a>(keys: &mut Vec<&'a str>, part: &'a str) {
+        for param in part.split(['&', ';']) {
+            if !param.is_empty() {
+                keys.push(param.split('=').next().unwrap_or(param));
+            }
+        }
+    }
+    /// Matrix parameters ride after a path segment's
+    /// first `;` (`app;jsessionid=…`); the segment's own
+    /// name before the `;` is a route name, never a key.
+    fn push_matrix_params<'a>(keys: &mut Vec<&'a str>, path: &'a str) {
+        for segment in path.split('/') {
+            if let Some((_, matrix)) = segment.split_once(';') {
+                push_params(keys, matrix);
+            }
+        }
+    }
+    /// A slash fragment's route segments: a segment
+    /// carrying `=` is a parameter list in its own right
+    /// (`access_token=…`, `a=1;access_token=…`); a
+    /// segment carrying only `;` is matrix parameters on
+    /// a route name (`app;jsessionid=…`); a segment with
+    /// neither is a plain route name and yields nothing.
+    fn push_route_segment_params<'a>(keys: &mut Vec<&'a str>, route: &'a str) {
+        for segment in route.split('/') {
+            match segment.split_once(';') {
+                Some((before, matrix)) if !before.contains('=') => {
+                    push_params(keys, matrix);
+                }
+                _ if segment.contains('=') => push_params(keys, segment),
+                _ => {}
+            }
+        }
+    }
+    let mut keys: Vec<&str> = Vec::new();
+    let (head, fragment) = match url.split_once('#') {
+        Some((head, fragment)) => (head, Some(fragment)),
+        None => (url, None),
+    };
+    let (path, query) = match head.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (head, None),
+    };
+    push_matrix_params(&mut keys, path);
+    if let Some(query) = query {
+        push_params(&mut keys, query);
+    }
+    if let Some(fragment) = fragment {
+        if let Some((route, route_query)) = fragment.split_once('?') {
+            push_route_segment_params(&mut keys, route);
+            push_params(&mut keys, route_query);
+        } else if fragment.starts_with('/') {
+            push_route_segment_params(&mut keys, fragment);
+        } else if fragment.contains('=') {
+            push_params(&mut keys, fragment);
+        }
+    }
+    keys
+}
+
+/// Is one normalized key secret-bearing? Both screening
+/// predicates share this core so they read a URL the
+/// same way; `ephemeral` adds the stricter segment rule
+/// described on [`has_query_secret`], which makes the
+/// ephemeral predicate a strict superset of the
+/// persisted one.
 ///
-/// Rules, applied to query parameters AND fragment
-/// parameters, with keys extracted exactly as
-/// [`has_query_secret`] extracts them (split the part
-/// on `&`, the key is the text before the first `=`,
-/// ASCII-lowercased; neither predicate percent-decodes
-/// keys, so the two read URLs the same way):
+/// A key is secret when any segment equals a secret
+/// word (`token`, `secret`, `signature`, `credential`,
+/// `credentials`, `assertion`, `otp`, `pwd`, `passwd`,
+/// `password`, `private`, `verifier`, `apikey`, `sig`,
+/// `jwt`, `bearer`, `authorization`), when a segment
+/// pair names one (`api` + `key`, `session` + `id` —
+/// the shapes `api-key`, `x-api-key`, and `x-session-id`
+/// normalize to), when the whole key matches an exact
+/// shape joined (`session_id`, `saml_response`) or
+/// squashed (`sessionid`, `phpsessid`, `samlresponse`,
+/// `accesstoken`), or when it belongs to a presigned-URL
+/// parameter family (`x-amz-*`, `x-goog-*` — every
+/// member of those families rides a signed URL, so the
+/// family itself is the marker, not only its
+/// `signature`/`credential` members).
 ///
-/// - SECRET when any SEGMENT of the key (split on `_`
-///   and `-`) equals `token` or `secret` — catches
-///   `access_token`, `auth_token`, `oauth_token`,
-///   `refresh_token`, `id_token`, `client_secret`, and
-///   the bare `token` / `secret` themselves.
-/// - SECRET when the full key is exactly one of:
-///   `code` (an OAuth authorization code — the bare
-///   word only, never a `*_code` segment), `session`,
-///   `session_id`, `sessionid`, `phpsessid`,
-///   `jsessionid`, `api_key`, `apikey`, `password`,
-///   `passwd`, `signature`, `sig`, `jwt`, `bearer`,
-///   `authorization`.
-/// - NOT secret otherwise: `country_code`,
-///   `promo_code`, `zip_code` and `error_code` (a `code`
-///   segment that is not the whole key), bare `key` and
-///   bare `auth`, `auth_type`, `author` and
-///   `session_duration` all pass.
-///
-/// The fragment is parsed as `&`-separated `k=v` pairs
-/// ONLY when it has that shape: it must contain an `=`
-/// and must not start with `/`. SPA routes (`#/path`,
-/// `#/callback?next=…`) and plain anchors (`#section`)
-/// are not parameter lists and never trip.
-pub fn has_persisted_secret(url: &str) -> bool {
-    const SECRET_EXACT_KEYS: [&str; 15] = [
-        "code",
-        "session",
-        "session_id",
-        "sessionid",
-        "phpsessid",
-        "jsessionid",
-        "api_key",
-        "apikey",
-        "password",
-        "passwd",
+/// Benign shapes stay benign by construction: a `code`
+/// segment that is not the whole key (`country_code`,
+/// `promo_code`, `countryCode`), bare `key`, bare
+/// `auth`, `auth_type`, `author`, and `session_duration`
+/// match nothing here.
+fn normalized_key_is_secret(segments: &[String], ephemeral: bool) -> bool {
+    const SECRET_SEGMENTS: [&str; 17] = [
+        "token",
+        "secret",
         "signature",
+        "credential",
+        "credentials",
+        "assertion",
+        "otp",
+        "pwd",
+        "passwd",
+        "password",
+        "private",
+        "verifier",
+        "apikey",
         "sig",
         "jwt",
         "bearer",
         "authorization",
     ];
-    let key_is_secret = |param: &str| {
-        let key = param.split('=').next().unwrap_or(param);
-        let lower = key.to_ascii_lowercase();
-        SECRET_EXACT_KEYS.contains(&lower.as_str())
-            || lower
-                .split(['_', '-'])
-                .any(|seg| seg == "token" || seg == "secret")
-    };
-    // Query: parsed exactly as in `has_query_secret`.
-    if let Some(q) = url.split_once('?').map(|(_, q)| q) {
-        let query = q.split('#').next().unwrap_or(q);
-        if query.split('&').any(key_is_secret) {
-            return true;
-        }
+    // The ephemeral-only segments: words that are
+    // secret-bearing in a composed name only when the
+    // cost of over-firing is a dropped closed-tab entry
+    // or a refused command line, never a deleted
+    // bookmark. This list is the one remaining
+    // divergence between the two predicates.
+    const EPHEMERAL_SEGMENTS: [&str; 4] = ["auth", "code", "key", "session"];
+    const SECRET_JOINED: [&str; 6] = [
+        "code",
+        "session",
+        "session_id",
+        "api_key",
+        "saml_response",
+        "authorization",
+    ];
+    const SECRET_SQUASHED: [&str; 15] = [
+        "sessionid",
+        "phpsessid",
+        "jsessionid",
+        "apikey",
+        "apisecret",
+        "samlresponse",
+        "samlassertion",
+        "accesstoken",
+        "refreshtoken",
+        "idtoken",
+        "clientsecret",
+        "authtoken",
+        "sessiontoken",
+        "privatekey",
+        "codeverifier",
+    ];
+    if segments.is_empty() {
+        return false;
     }
-    // Fragment: only when it is shaped like a parameter
-    // list (OAuth implicit flow: `#access_token=…&…`).
-    if let Some(f) = url.split_once('#').map(|(_, f)| f) {
-        if !f.starts_with('/') && f.contains('=') && f.split('&').any(key_is_secret) {
-            return true;
-        }
+    // Presigned-URL parameter families.
+    if segments.len() >= 3 && segments[0] == "x" && (segments[1] == "amz" || segments[1] == "goog")
+    {
+        return true;
     }
-    false
+    if segments.iter().any(|seg| {
+        SECRET_SEGMENTS.contains(&seg.as_str())
+            || (ephemeral && EPHEMERAL_SEGMENTS.contains(&seg.as_str()))
+    }) {
+        return true;
+    }
+    if segments.windows(2).any(|pair| {
+        (pair[0] == "api" && pair[1] == "key") || (pair[0] == "session" && pair[1] == "id")
+    }) {
+        return true;
+    }
+    let joined = segments.join("_");
+    if SECRET_JOINED.contains(&joined.as_str()) {
+        return true;
+    }
+    let squashed: String = segments.concat();
+    SECRET_SQUASHED.contains(&squashed.as_str())
+}
+
+/// Does this URL's query or fragment carry a
+/// secret-looking parameter? The ephemeral predicate:
+/// it guards things that cost nothing to drop (a
+/// closed-tab entry, a URL on a new process's command
+/// line), so it over-fires on composed names a
+/// persisted store must keep — any `auth`, `code`,
+/// `key`, or `session` segment trips it (`country_code`,
+/// bare `key=`, bare `auth=`), where
+/// [`has_persisted_secret`] lets those pass. Keys are
+/// extracted and normalized exactly as the persisted
+/// predicate extracts and normalizes them (see
+/// [`url_param_keys`] and [`normalized_key_segments`]):
+/// percent-decoded, camelCase-split, `;` counts as a
+/// separator, and fragment-route queries are screened.
+pub fn has_query_secret(url: &str) -> bool {
+    url_param_keys(url)
+        .iter()
+        .any(|key| normalized_key_is_secret(&normalized_key_segments(key), true))
+}
+
+/// Does this URL carry a secret that must not PERSIST?
+/// The persisted predicate: wired into the persistent
+/// store, over-firing silently deletes benign bookmarks
+/// on load and silently refuses new stars, so it trips
+/// only on true credential shapes — the shared core in
+/// [`normalized_key_is_secret`] without the ephemeral
+/// segment list. `country_code`, `promo_code`, bare
+/// `key=`, bare `auth=`, `auth_type`, `author`, and
+/// `session_duration` pass; `access_token` in any
+/// spelling (`accessToken`, `access%5Ftoken`,
+/// `%61ccess_token`, `;`-separated, in a fragment list,
+/// or in a fragment route's query) trips.
+pub fn has_persisted_secret(url: &str) -> bool {
+    url_param_keys(url)
+        .iter()
+        .any(|key| normalized_key_is_secret(&normalized_key_segments(key), false))
 }
 
 /// Assemble a tab's new-Pico facts from its URL and the shell's
@@ -717,6 +986,12 @@ impl ClosedTabStack {
     pub fn clear(&mut self) {
         self.entries.clear();
     }
+
+    /// Entries newest-first (tab search's recently-closed
+    /// list).
+    pub fn entries_newest_first(&self) -> Vec<ClosedTabEntry> {
+        self.entries.iter().rev().cloned().collect()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -733,6 +1008,13 @@ pub const TAB_MENU_MOVE_LEFT: &str = "move_left";
 pub const TAB_MENU_MOVE_RIGHT: &str = "move_right";
 pub const TAB_MENU_OPEN_NEW_PICO: &str = "open_new_pico";
 pub const TAB_MENU_REOPEN_CLOSED: &str = "reopen_closed";
+pub const TAB_MENU_CLOSE_OTHERS: &str = "close_others";
+pub const TAB_MENU_CLOSE_RIGHT: &str = "close_right";
+pub const TAB_MENU_DUPLICATE: &str = "duplicate";
+pub const TAB_MENU_RELOAD: &str = "reload_tab";
+pub const TAB_MENU_PIN: &str = "pin_toggle";
+pub const TAB_MENU_MUTE: &str = "mute_toggle";
+pub const TAB_MENU_BOOKMARK: &str = "bookmark_tab";
 
 /// The tab context menu for the tab at `index` in a strip
 /// of `len`, under new-Pico `plan`: Move Left / Move
@@ -787,6 +1069,51 @@ pub fn tab_menu_items(
     out
 }
 
+/// The full tab menu: the base rows plus pin/mute/
+/// duplicate/reload/bookmark and the close-others/
+/// close-right pair. Labels reflect current state.
+pub fn tab_menu_items_full(
+    index: usize,
+    len: usize,
+    plan: NewPicoPlan,
+    has_closed: bool,
+    pinned: bool,
+    muted: bool,
+) -> Vec<CtxItem> {
+    let row = |id: &'static str, label: &'static str, enabled: bool| CtxItem {
+        id,
+        label,
+        shortcut: None,
+        enabled,
+        sep: false,
+    };
+    let mut out = vec![
+        row(TAB_MENU_RELOAD, "Reload Tab", true),
+        row(TAB_MENU_DUPLICATE, "Duplicate Tab", true),
+        row(
+            TAB_MENU_PIN,
+            if pinned { "Unpin Tab" } else { "Pin Tab" },
+            true,
+        ),
+        row(
+            TAB_MENU_MUTE,
+            if muted { "Unmute Tab" } else { "Mute Tab" },
+            true,
+        ),
+        row(TAB_MENU_BOOKMARK, "Bookmark Tab", true),
+        CtxItem::sep(),
+    ];
+    out.extend(tab_menu_items(index, len, plan, has_closed));
+    out.push(CtxItem::sep());
+    out.push(row(TAB_MENU_CLOSE_OTHERS, "Close Other Tabs", len > 1));
+    out.push(row(
+        TAB_MENU_CLOSE_RIGHT,
+        "Close Tabs to the Right",
+        len > 0 && index + 1 < len,
+    ));
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -797,7 +1124,7 @@ mod tests {
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), TAB_COMMANDS.len(), "verb names unique");
-        assert_eq!(TAB_COMMANDS.len(), 4, "the tab vocabulary");
+        assert_eq!(TAB_COMMANDS.len(), 11, "the tab vocabulary");
         for spec in TAB_COMMANDS {
             assert_eq!(spec_for(spec.name).map(|s| s.name), Some(spec.name));
             assert!(spec.allows(TabSurface::Chrome), "{} is chrome", spec.name);
@@ -1115,6 +1442,130 @@ mod tests {
             "https://example.com/app#client_secret=abc",
         ] {
             assert!(has_persisted_secret(u), "{u} must block persistence");
+        }
+    }
+
+    #[test]
+    fn secret_screening_normalizes_keys() {
+        // Every credential shape trips BOTH predicates:
+        // the ephemeral one is a superset of the
+        // persisted one, and normalization (percent-
+        // decoding, camelCase splitting, `;` separators,
+        // fragment-route queries) is shared.
+        for u in [
+            "https://example.com/cb?accessToken=abc",
+            "https://example.com/cb?refreshToken=abc",
+            "https://example.com/cb?idToken=abc",
+            "https://example.com/cb?clientSecret=abc",
+            "https://example.com/cb?authToken=abc",
+            "https://example.com/cb?sessionToken=abc",
+            "https://example.com/cb?apiKey=abc",
+            "https://example.com/cb?privateKey=abc",
+            "https://example.com/cb?codeVerifier=abc",
+            "https://example.com/cb?sessionId=abc",
+            "https://example.com/cb?accesstoken=abc",
+            "https://example.com/cb?samlresponse=abc",
+            "https://example.com/cb?codeverifier=abc",
+            "https://example.com/dl?my_signature=abc",
+            "https://example.com/cb?credential=abc",
+            "https://example.com/cb?user_credentials=abc",
+            "https://example.com/cb?SAMLResponse=abc",
+            "https://example.com/cb?assertion=abc",
+            "https://example.com/cb?saml_assertion=abc",
+            "https://example.com/cb?otp=123456",
+            "https://example.com/cb?user_otp=123456",
+            "https://example.com/cb?pwd=abc",
+            "https://example.com/cb?user_passwd=abc",
+            "https://example.com/cb?user_password=abc",
+            "https://example.com/cb?private_key=abc",
+            "https://example.com/cb?code_verifier=abc",
+            "https://example.com/cb?verifier=abc",
+            "https://example.com/cb?api-key=abc",
+            "https://example.com/cb?x-api-key=abc",
+            "https://example.com/cb?x_apikey=abc",
+            "https://example.com/cb?APIKEY=abc",
+            // Presigned-URL parameter families: every
+            // member trips, not only signature/credential.
+            "https://example.com/dl?X-Amz-Signature=abc",
+            "https://example.com/dl?X-Amz-Credential=abc",
+            "https://example.com/dl?X-Amz-Security-Token=abc",
+            "https://example.com/dl?X-Amz-Algorithm=abc",
+            "https://example.com/dl?X-Amz-Expires=3600",
+            "https://example.com/dl?X-Goog-Signature=abc",
+            "https://example.com/dl?X-Goog-Credential=abc",
+            "https://example.com/dl?X-Goog-Expires=3600",
+            "https://example.com/dl?GoogleAccessId=abc&Signature=def",
+            // Percent-encoded keys, single and double.
+            "https://example.com/cb?%74oken=abc",
+            "https://example.com/cb?access%5Ftoken=abc",
+            "https://example.com/cb?%61ccess_token=abc",
+            "https://example.com/cb?%2574oken=abc",
+            // `;` separates parameters like `&` does.
+            "https://example.com/cb?a=1;access_token=abc",
+            "https://example.com/cb?a=1;token=abc",
+            "https://example.com/app#a=1;access_token=abc",
+            // Fragment-route callback queries, with and
+            // without a benign query before the fragment.
+            "https://example.com/app#/callback?access_token=abc",
+            "https://example.com/app?x=1#/callback?access_token=abc",
+            "https://example.com/app#/callback?code=abc",
+        ] {
+            assert!(has_persisted_secret(u), "{u} must block persistence");
+            assert!(has_query_secret(u), "{u} must block ephemeral use");
+        }
+        // Benign shapes pass the persisted predicate
+        // under normalization too.
+        for u in [
+            "https://example.com/?countryCode=US",
+            "https://example.com/?promoCode=SAVE10",
+            "https://example.com/?sessionDuration=30",
+            "https://example.com/?authType=oauth",
+            "https://example.com/?privacy=1",
+            "https://example.com/app#/callback?next=/home",
+            "https://example.com/app?x=1#/callback?country_code=US",
+            "https://example.com/app#/route/access_token/123",
+            "https://example.com/?design=abc",
+            "https://example.com/?monkey=abc",
+            "https://example.com/?tokenize=abc",
+            "https://example.com/?signaturex=abc",
+        ] {
+            assert!(!has_persisted_secret(u), "{u} must NOT block persistence");
+        }
+    }
+
+    #[test]
+    fn secret_screening_covers_slash_fragments_and_matrix_params() {
+        // A slash fragment can carry a parameter list as
+        // its own segment, and a path segment can carry
+        // matrix parameters after a `;`. Both shapes held
+        // real credentials past both predicates.
+        for u in [
+            "https://example.com/#/access_token=abc",
+            "https://example.com/app#/callback/access_token=abc",
+            "https://example.com/app#/a=1;access_token=abc",
+            "https://example.com/app#/app;jsessionid=abc/page",
+            "https://example.com/app;jsessionid=abc/page",
+            "https://example.com/app;v=2;jsessionid=abc/page",
+            "https://example.com/app;jsessionid=abc",
+            "https://example.com/app;session_id=abc/page?x=1",
+        ] {
+            assert!(has_persisted_secret(u), "{u} must block persistence");
+            assert!(has_query_secret(u), "{u} must block ephemeral use");
+        }
+        // Benign route names and benign parameters in the
+        // same shapes stay clean: a segment that merely
+        // reads like a secret word, with no `=` and no
+        // `;`, is a route name, not a parameter.
+        for u in [
+            "https://example.com/app#/route/access_token/123",
+            "https://example.com/app#/route/token",
+            "https://example.com/app#/search/country_code=US",
+            "https://example.com/app#/route;section=2",
+            "https://example.com/app;v=2/page",
+            "https://example.com/app;session_duration=30/page",
+            "https://example.com/token;v=2/page",
+        ] {
+            assert!(!has_persisted_secret(u), "{u} must NOT block persistence");
         }
     }
 

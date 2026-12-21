@@ -352,6 +352,8 @@ fn lite_decision_matrix() {
             FilterState {
                 shield_on: false,
                 lite_on,
+                shield_site_off: false,
+                lite_site_off: false,
             },
             None,
         )

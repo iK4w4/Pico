@@ -129,6 +129,29 @@ pub const REQUIRED_CHROME_IDS: &[&str] = &[
     "suggest-list",
     "tabmenu",
     "tab-drop",
+    // Shell overlays: find bar, tab search, site panel,
+    // permission prompt, zoom + site indicators.
+    "findbar",
+    "find-input",
+    "find-count",
+    "find-prev",
+    "find-next",
+    "find-close",
+    "tabsearch",
+    "tabsearch-input",
+    "tabsearch-list",
+    "sitepanel",
+    "site-origin",
+    "site-shield",
+    "site-lite",
+    "site-lite-hint",
+    "site-clear",
+    "permprompt",
+    "perm-text",
+    "perm-allow",
+    "perm-deny",
+    "zoom-ind",
+    "site-btn",
 ];
 
 /// Control ids the downloads page must contain. The
@@ -154,6 +177,7 @@ pub const REQUIRED_DOWNLOADS_IDS: &[&str] = &[
 pub const REQUIRED_HISTORY_IDS: &[&str] = &[
     "hist-search",
     "hist-clear",
+    "hist-range",
     "hist-list",
     "hist-empty",
     "hist-nomatch",

@@ -363,7 +363,10 @@ fn verify_migration_copy_scoped(from: &Path, to: &Path, scope: VerifyScope) -> b
             include_profile,
             missing_only,
         } => (include_profile, missing_only),
-        VerifyScope::StateOnly => unreachable!(),
+        // Handled by the early return above; if a future
+        // edit breaks that, fail verification closed
+        // instead of panicking mid-migration.
+        VerifyScope::StateOnly => return false,
     };
     // Top-level entries are depth-less (the performer's top
     // loop); each top-level directory is walked at depth 0,

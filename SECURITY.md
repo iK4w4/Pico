@@ -22,8 +22,9 @@ certutil -hashfile Pico.exe SHA256
 
 - **No telemetry, no accounts, no sync.** Pico sends
   nothing about you or your browsing anywhere.
-- The traffic Pico itself originates is: the **one-time
-  filter-list download** (below); **downloads you start**
+- The traffic Pico itself originates is: the **filter-list
+  downloads** (below — fetched in the background and kept
+  fresh on each list's own schedule); **downloads you start**
   (below — fetched by Pico's own HTTP client, with the
   cookies the page's site set, scoped as described); and a
   **Google search** when you type non-URL text into the
@@ -77,7 +78,13 @@ program, so the routing is deliberately narrow:
   is sent in full only to its own origin — a token in
   a page's address does not leak to third-party CDNs.
   A server that streams more bytes than its promised
-  range is cut off.
+  range is cut off. Downloads honor the same Windows
+  proxy settings as browsing and the filter-list
+  fetch, so a proxy or VPN you configured in Windows
+  Settings covers Pico's downloads too. Finished
+  files are marked as coming from the internet
+  (Mark-of-the-Web) with any query string stripped
+  from the recorded addresses.
 - **Cookies.** A download carries the cookies the
   *page's site* set, matched by host relatedness
   (registrable domain), recomputed for each redirect
@@ -155,9 +162,14 @@ machine:
   if it names an item that menu actually offered, in
   the state it offered it.
 - Tabs are capped at 30.
-- Popup windows are opened with `window.opener`
-  severed. The known cost: popup-based sign-in flows
-  on some sites break.
+- **Popups.** A popup that follows your click opens as
+  a tab with `window.opener` severed; a popup with no
+  click behind it is blocked and shown as a notice you
+  can click to open it anyway — it never opens itself.
+  The known cost: popup-based sign-in flows on some
+  sites break. `mailto:` and `tel:` links hand off to
+  the apps Windows has registered for them; no other
+  scheme leaves Pico.
 - Right-click **Inspect** (DevTools) is available,
   aimed at the local-development use case.
 
@@ -168,29 +180,51 @@ machine:
 - The filter lists (EasyList, EasyPrivacy, uBlock
   Origin) are **downloaded at runtime, never
   bundled** — see [SOURCES.md](SOURCES.md) for the
-  exact sources and licensing. The downloader's URL
-  set is a closed constant: it fetches those four
-  lists and nothing else, ever.
+  exact sources, mirror fallbacks and licensing. The
+  downloader fetches only those lists (and the
+  sublists a list itself includes), from the sources
+  SOURCES.md names, and nothing else.
 - The download is HTTPS-only, follows at most five
   https-to-https redirects, sends no cookies and no
   custom headers, and enforces per-file size caps
   while streaming. Downloaded bytes are untrusted
-  input: each file is validated (size, encoding, list
-  shape) and the whole set must compile into a sane
-  engine before anything is cached or installed. The
-  cache in `%LOCALAPPDATA%\Pico\lists\` is written
-  atomically, and
-  Pico retries a failed download on the next launch
-  and once after 60 seconds.
-- Until the lists land, the Shield is **idle** and
-  Pico browses normally. If the filter engine ever
-  hits an error, it **fails open**: filtering stops,
-  browsing continues.
+  input: each list is validated on its own (size,
+  encoding, list shape, and a sanity floor — a stub
+  or drastically shrunken copy never replaces a good
+  cached list) and cached atomically in
+  `%LOCALAPPDATA%\Pico\lists\` as it lands. Lists are
+  independent: Pico protects with the lists it has
+  while missing ones retry with backoff, each list
+  refreshes on its own declared schedule, and the
+  site panel shows every list's state with a Retry
+  button.
+- Until the first list lands, the Shield is **idle**
+  and Pico browses normally. If the filter engine
+  ever hits an error, it **fails open**: filtering
+  stops, browsing continues.
+- The Shield and Lite can each be switched off **per
+  site** from the site panel; the exemption is stored
+  per origin and applies to that origin only.
 - Loopback and internal pages are never blocked or
   injected. Main-frame documents are never blocked
   except by explicit `$document` rules. Turning the
   Shield off is a single atomic flag checked by every
   layer.
+
+## Permissions
+
+- Camera, microphone, location and notifications
+  **ask first**. Your answer is remembered per origin
+  (in the state file) and applied without asking
+  again; clearing a site's data from the site panel
+  forgets its answers too.
+- Clipboard **read** is allowed without asking — a
+  deliberate trade for a local-development browser,
+  stated here so it is not a surprise. Every other
+  permission kind is denied by default.
+- A second request while a prompt is open denies the
+  first rather than stranding it, and an answer only
+  ever completes the exact prompt it was given to.
 
 ## Lite mode
 
@@ -198,10 +232,12 @@ Lite mode blocks heavy resources on public pages.
 Exactly one video per page — the one you chose by
 clicking it, or the one a video page presents as its
 main video — plays normally; hover previews and all
-other unsolicited playback are refused. Images and
-fonts are never exempted for the chosen video. The
-Shield is senior: Lite never re-allows anything the
-Shield blocked.
+other unsolicited playback are refused. Opening a
+watch-shaped page counts as choosing its main video,
+so its stream bytes are allowed before the in-page
+designation lands; images and fonts are never
+exempted. The Shield is senior: Lite never re-allows
+anything the Shield blocked.
 
 ## Your data
 

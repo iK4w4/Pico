@@ -201,7 +201,13 @@ pub fn install_panic_hook() {
         } else {
             "unknown payload".to_string()
         };
-        write_line(&format!("PANIC at {loc}: {payload}"));
+        // The payload can embed a URL with a query (a failed
+        // navigation, a transport error): redact before it
+        // reaches the shareable log.
+        write_line(&format!(
+            "PANIC at {loc}: {}",
+            pico_core::core::redact::redact_free_text(&payload)
+        ));
         default_hook(info);
     }));
 }

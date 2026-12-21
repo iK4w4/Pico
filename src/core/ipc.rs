@@ -202,6 +202,61 @@ pub enum Command {
     WinMax,
     WinDrag,
     WinClose,
+    /// Find-in-page verbs: open the bar, run/refresh the
+    /// query, step matches, close (stops the session).
+    FindOpen,
+    FindQuery {
+        text: String,
+    },
+    FindStep {
+        dir: i32,
+    },
+    FindClose,
+    /// Page zoom: dir +1 in, -1 out, 0 reset. Persisted per
+    /// origin by the app.
+    Zoom {
+        dir: i32,
+    },
+    /// F11 fullscreen toggle.
+    FullscreenToggle,
+    /// Tab search overlay open/close (Ctrl+Shift+A); the
+    /// chrome filters locally and picks ride SwitchTab /
+    /// tab-command reopen bodies.
+    TabSearchOpen,
+    TabSearchClose,
+    /// Print the active page (Ctrl+P).
+    PrintPage,
+    /// Screenshot the active page to Downloads
+    /// (Ctrl+Shift+S).
+    Screenshot,
+    /// Site panel open/close + its per-site toggles. The
+    /// panel acts on the ACTIVE tab's origin; the chrome
+    /// names no origin, so a forged sender cannot toggle
+    /// another site.
+    SitePanelOpen,
+    SitePanelClose,
+    SiteShieldToggle,
+    SiteLiteToggle,
+    /// Reader mode for the active tab.
+    ReaderToggle,
+    /// Permission prompt answer: allow=true grants (and
+    /// remembers for the origin), false denies (remembered
+    /// too). The prompt itself is app state; the chrome
+    /// only answers the one showing.
+    PermissionAnswer {
+        allow: bool,
+    },
+    /// Clear browsing data for the active origin (site
+    /// panel): cookies + storage for that site only.
+    ClearSiteData,
+    /// Address-bar answer row accepted: copy the answer
+    /// text (the app recomputes it from the query — the
+    /// chrome cannot inject clipboard text).
+    AnswerCopy {
+        text: String,
+    },
+    /// Ctrl+N: new Pico window.
+    NewWindow,
 }
 
 /// A parsed chrome command with its dedupe identity.
@@ -234,13 +289,17 @@ fn allowed_command_keys(t: &str) -> Option<&'static [&'static str]> {
         | "theme_toggle" | "shield_toggle" | "lite_toggle" | "teleport" | "teleport_close"
         | "teleport_copy" | "palette" | "palette_close" | "ctx_close" | "win_min" | "win_max"
         | "win_drag" | "win_close" | "suggest_close" | "history_page" | "tab_menu_close"
-        | "stop_load" => Some(COMMON),
+        | "stop_load" | "find_open" | "find_close" | "fullscreen_toggle" | "tab_search_open"
+        | "tab_search_close" | "print_page" | "screenshot" | "site_panel_open"
+        | "site_panel_close" | "site_shield_toggle" | "site_lite_toggle" | "reader_toggle"
+        | "clear_site_data" | "new_window" => Some(COMMON),
         "cycle_tab_from" => Some(&["t", "v", "boot", "req", "tab", "dir"]),
         "social" => Some(SOCIAL),
         "tab_menu_open" => Some(TABXY),
         "close_tab" | "switch_tab" => Some(TAB),
-        "cycle_tab" => Some(DIR),
-        "navigate" => Some(TEXT),
+        "cycle_tab" | "find_step" | "zoom" => Some(DIR),
+        "navigate" | "find_query" | "answer_copy" => Some(TEXT),
+        "permission_answer" => Some(&["t", "v", "boot", "req", "allow"]),
         "theme_set" | "ctx_pick" => Some(ID),
         _ => None,
     }

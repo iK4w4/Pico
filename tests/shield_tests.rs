@@ -411,7 +411,9 @@ fn law4_engine_off_allows_everything() {
             &facts,
             FilterState {
                 shield_on: false,
-                lite_on: false
+                lite_on: false,
+                shield_site_off: false,
+                lite_site_off: false
             },
             Some(&e)
         ),
@@ -422,7 +424,9 @@ fn law4_engine_off_allows_everything() {
             &facts,
             FilterState {
                 shield_on: true,
-                lite_on: false
+                lite_on: false,
+                shield_site_off: false,
+                lite_site_off: false
             },
             None
         ),
@@ -449,6 +453,8 @@ fn corpus_does_not_shield_block_the_chosen_videos_playback() {
     let both_on = FilterState {
         shield_on: true,
         lite_on: true,
+        shield_site_off: false,
+        lite_site_off: false,
     };
     for (url, rt) in [
         (

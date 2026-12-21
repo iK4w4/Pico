@@ -33,6 +33,16 @@ pub const SCHEMA_VERSION: u32 = 3;
 
 pub const MAX_RECENTS_TOMBSTONES: usize = 256;
 
+/// One recents deletion tombstone. `path` stores the
+/// SHA-256 hex digest of the removed path, never the
+/// path itself: a tombstone outlives the entry it
+/// deletes, and the merge only compares paths for
+/// equality, which the digest preserves. A legacy
+/// plaintext path (written before tombstones hashed)
+/// hashes during sanitization, so an old file migrates
+/// on load and its removals keep suppressing their
+/// entries.
+///
 /// Tombstones are what make a recents removal survive
 /// [`merge_state_for_save`]: the merge has a union component,
 /// so without them a second process holding the pre-removal
@@ -51,19 +61,72 @@ pub struct RecentsTombstone {
     pub removed_at_ms: u64,
 }
 
-/// Normalize a recents-tombstone list in place, mirroring
-/// nav's `prune_tombstones`: dedupe by path keeping the
-/// max `removed_at_ms`, sort by (`removed_at_ms`, path)
-/// so two runs agree, and cap at
-/// [`MAX_RECENTS_TOMBSTONES`] pruning the oldest.
-fn prune_recents_tombstones(tombstones: &mut Vec<RecentsTombstone>) {
-    let mut deduped: Vec<RecentsTombstone> = Vec::with_capacity(tombstones.len());
-    for t in tombstones.drain(..) {
-        match deduped.iter_mut().find(|x| x.path == t.path) {
-            Some(existing) => existing.removed_at_ms = existing.removed_at_ms.max(t.removed_at_ms),
-            None => deduped.push(t),
-        }
+/// The stored form of a recents-tombstone path: the
+/// SHA-256 hex digest of the path string.
+fn recents_tombstone_hash(path: &str) -> String {
+    crate::core::sha256::sha256_hex(path.as_bytes())
+}
+
+/// Is this stored tombstone path already a digest (64
+/// lowercase hex chars)? A real path a recents entry
+/// carries — a drive path, a home-relative path — never
+/// has that shape in practice, and a bare 64-hex name
+/// hashes to a different digest than itself, so the
+/// shape alone tells a current tombstone from a legacy
+/// plaintext one.
+fn is_recents_tombstone_hash(stored: &str) -> bool {
+    stored.len() == 64
+        && stored
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Normalize one stored tombstone path to its digest:
+/// a current digest passes through, a legacy plaintext
+/// path hashes in place.
+fn normalized_recents_tombstone_path(stored: &str) -> String {
+    if is_recents_tombstone_hash(stored) {
+        stored.to_string()
+    } else {
+        recents_tombstone_hash(stored)
     }
+}
+
+/// Normalize a recents-tombstone list in place,
+/// mirroring nav's `prune_tombstones`: legacy
+/// plaintext paths hash, dedupe by path keeping the
+/// max `removed_at_ms`, sort by (`removed_at_ms`,
+/// path) so two runs agree, and cap at
+/// [`MAX_RECENTS_TOMBSTONES`] pruning the oldest. The
+/// work is bounded before it starts: a list longer
+/// than a sane multiple of the cap truncates to its
+/// last entries first (a well-formed list sorts
+/// ascending, so the tail is the newest removals —
+/// the ones the cap keeps anyway), and dedupe runs
+/// through a hash map, so a crafted file cannot hang
+/// startup in a quadratic scan. For any list within
+/// the bound the output is exact: same dedupe, same
+/// order, same cap.
+fn prune_recents_tombstones(tombstones: &mut Vec<RecentsTombstone>) {
+    const PRUNE_INPUT_CAP: usize = MAX_RECENTS_TOMBSTONES * 8;
+    if tombstones.len() > PRUNE_INPUT_CAP {
+        let excess = tombstones.len() - PRUNE_INPUT_CAP;
+        tombstones.drain(..excess);
+    }
+    let mut by_path: std::collections::HashMap<String, u64> =
+        std::collections::HashMap::with_capacity(tombstones.len());
+    for t in tombstones.drain(..) {
+        let path = normalized_recents_tombstone_path(&t.path);
+        let slot = by_path.entry(path).or_insert(t.removed_at_ms);
+        *slot = (*slot).max(t.removed_at_ms);
+    }
+    let mut deduped: Vec<RecentsTombstone> = by_path
+        .into_iter()
+        .map(|(path, removed_at_ms)| RecentsTombstone {
+            path,
+            removed_at_ms,
+        })
+        .collect();
     deduped.sort_by(|a, b| {
         a.removed_at_ms
             .cmp(&b.removed_at_ms)
@@ -188,6 +251,22 @@ pub struct PersistState {
     /// and task records are never rewritten.
     #[serde(default)]
     pub legacy_downloads_dir: Option<String>,
+    /// Per-origin zoom: (origin, permille) — 1000 = 100%.
+    /// Integer permille keeps the state Eq and the file
+    /// stable; 1000 entries are never stored.
+    #[serde(default)]
+    pub zoom_by_origin: Vec<(String, u32)>,
+    /// Origins where the user turned the Shield off.
+    #[serde(default)]
+    pub shield_exempt_origins: Vec<String>,
+    /// Origins where the user turned Lite off.
+    #[serde(default)]
+    pub lite_exempt_origins: Vec<String>,
+    /// Remembered permission answers: (origin, kind,
+    /// allowed). Kinds are the closed label set
+    /// (microphone/camera/location/notifications).
+    #[serde(default)]
+    pub permission_answers: Vec<(String, String, bool)>,
 }
 
 fn default_theme() -> String {
@@ -229,6 +308,10 @@ impl Default for PersistState {
             downloads_max_concurrent: default_downloads_max_concurrent(),
             downloads_speed_limit_kbps: 0,
             legacy_downloads_dir: None,
+            zoom_by_origin: Vec::new(),
+            shield_exempt_origins: Vec::new(),
+            lite_exempt_origins: Vec::new(),
+            permission_answers: Vec::new(),
         }
     }
 }
@@ -246,9 +329,85 @@ impl PersistState {
     /// could itself contact a hostile SMB server).
     pub fn sanitized(mut self) -> Self {
         self.version = SCHEMA_VERSION;
-        if self.theme != "light" && self.theme != "dark" {
+        if self.theme != "light" && self.theme != "dark" && self.theme != "system" {
             self.theme = "light".to_string();
         }
+        // Per-site settings: origins must be plain
+        // http/https origins, lists capped and deduped.
+        //
+        // The slash check runs on the text AFTER the scheme
+        // prefix, and the two prefixes are different lengths
+        // (`http://` = 7 bytes, `https://` = 8). Slicing at a
+        // single fixed offset panicked on the shorter scheme
+        // (`"http://"` has no byte 8) and split a multi-byte
+        // character on `"http://é"` — a hand-edited or corrupt
+        // state file could abort the process at startup (the
+        // release profile is `panic = "abort"`). Strip the
+        // prefix instead of indexing past it.
+        fn sane_origin(o: &str) -> bool {
+            let after_scheme = o
+                .strip_prefix("http://")
+                .or_else(|| o.strip_prefix("https://"));
+            let Some(after_scheme) = after_scheme else {
+                return false;
+            };
+            o.len() <= 512
+                && !o.chars().any(|c| c.is_control() || c.is_whitespace())
+                && !after_scheme.contains('/')
+        }
+        // Re-key a stored origin onto the canonical spelling
+        // (`core::addr::origin_key`): default ports drop, the
+        // host lowercases. A 0.43/0.44 state file may hold
+        // `https://example.com:443` beside `https://example.com`
+        // — before this, those were two keys and a per-site
+        // setting could silently not apply. Normalizing on load
+        // folds them into one entry (the first wins) so existing
+        // data keeps working after the key change.
+        fn canonical_origin(o: &str) -> Option<String> {
+            if !sane_origin(o) {
+                return None;
+            }
+            crate::core::addr::origin_key(o)
+        }
+        let mut seen_zoom = std::collections::HashSet::new();
+        self.zoom_by_origin = self
+            .zoom_by_origin
+            .into_iter()
+            .filter_map(|(o, permille)| {
+                let o = canonical_origin(&o)?;
+                ((250..=5000).contains(&permille)
+                    && permille != 1000
+                    && seen_zoom.insert(o.clone()))
+                .then_some((o, permille))
+            })
+            .collect();
+        self.zoom_by_origin.truncate(512);
+        for list in [
+            &mut self.shield_exempt_origins,
+            &mut self.lite_exempt_origins,
+        ] {
+            let mut seen = std::collections::HashSet::new();
+            *list = list
+                .iter()
+                .filter_map(|o| canonical_origin(o))
+                .filter(|o| seen.insert(o.clone()))
+                .collect();
+            list.truncate(512);
+        }
+        let mut seen_perm = std::collections::HashSet::new();
+        self.permission_answers = self
+            .permission_answers
+            .into_iter()
+            .filter_map(|(o, kind, allow)| {
+                let o = canonical_origin(&o)?;
+                (matches!(
+                    kind.as_str(),
+                    "microphone" | "camera" | "location" | "notifications"
+                ) && seen_perm.insert((o.clone(), kind.clone())))
+                .then_some((o, kind, allow))
+            })
+            .collect();
+        self.permission_answers.truncate(512);
         // Palette: the empty migration sentinel passes
         // through untouched (the app resolves it, so it can log
         // the migration); an unknown non-empty id falls back to
@@ -269,10 +428,16 @@ impl PersistState {
         // which copies a tombstone may kill is a merge-time
         // question that needs the baseline (see
         // merge_state_for_save_at).
+        // A digest-shaped tombstone is current and
+        // stays; a legacy plaintext path must pass the
+        // same safety gate a recents entry passes, and
+        // the prune below hashes it — the plaintext
+        // never survives sanitization.
         self.recents_tombstones.retain(|t| {
-            t.path.len() <= 4096
-                && !t.path.chars().any(|c: char| c.is_control())
-                && crate::core::addr::is_safe_local_path(std::path::Path::new(&t.path))
+            is_recents_tombstone_hash(&t.path)
+                || (t.path.len() <= 4096
+                    && !t.path.chars().any(|c: char| c.is_control())
+                    && crate::core::addr::is_safe_local_path(std::path::Path::new(&t.path)))
         });
         prune_recents_tombstones(&mut self.recents_tombstones);
         self.window = self.window.and_then(WindowRect::validated);
@@ -419,11 +584,14 @@ pub fn merge_state_for_save_at(
     for r in &baseline.recents {
         if !ours.recents.contains(r) {
             tombstones.push(RecentsTombstone {
-                path: r.clone(),
+                path: recents_tombstone_hash(r),
                 removed_at_ms: now_ms,
             });
         }
     }
+    // The prune hashes any legacy plaintext record
+    // from either side, so every comparison below runs
+    // on digests.
     prune_recents_tombstones(&mut tombstones);
     let tombstoned: std::collections::HashSet<&str> =
         tombstones.iter().map(|t| t.path.as_str()).collect();
@@ -450,7 +618,7 @@ pub fn merge_state_for_save_at(
     let mut recents: Vec<String> = Vec::with_capacity(candidates.len());
     for r in candidates {
         let fresh_ours = ours.recents.contains(&r) && !baseline.recents.contains(&r);
-        if tombstoned.contains(r.as_str()) && !fresh_ours {
+        if tombstoned.contains(recents_tombstone_hash(&r).as_str()) && !fresh_ours {
             continue;
         }
         recents.push(r);
@@ -462,7 +630,13 @@ pub fn merge_state_for_save_at(
     // after its baseline must not stay marked removed,
     // or a later stale copy filter would be working from
     // a deletion the live list contradicts.
-    tombstones.retain(|t| !(ours.recents.contains(&t.path) && !baseline.recents.contains(&t.path)));
+    let fresh_hashes: std::collections::HashSet<String> = ours
+        .recents
+        .iter()
+        .filter(|r| !baseline.recents.contains(r))
+        .map(|r| recents_tombstone_hash(r))
+        .collect();
+    tombstones.retain(|t| !fresh_hashes.contains(&t.path));
     out.recents_tombstones = tombstones;
     // Scalars: the baseline rule.
     out.theme = pick(&baseline.theme, &disk.theme, &ours.theme);
@@ -489,6 +663,91 @@ pub fn merge_state_for_save_at(
         &baseline.downloads_speed_limit_kbps,
         &disk.downloads_speed_limit_kbps,
         &ours.downloads_speed_limit_kbps,
+    );
+    // Per-site settings merge per key under the same
+    // baseline rule, applied to each entry instead of the
+    // whole list: an entry we left exactly as the baseline
+    // had it (present with the same value, or absent) takes
+    // the disk side, so a peer's grant, exemption, zoom
+    // change, or REMOVAL of any of those survives our
+    // unrelated save instead of being overwritten or
+    // resurrected by our stale copy. An entry we changed
+    // (added, altered, or removed) keeps our side. Two
+    // processes changing DIFFERENT origins therefore both
+    // keep their changes; the same origin changed on both
+    // sides resolves to ours, the process saving now.
+    fn merge_keyed<T: PartialEq + Clone, K: PartialEq + Clone>(
+        baseline: &[T],
+        disk: &[T],
+        ours: &[T],
+        key: impl Fn(&T) -> K,
+    ) -> Vec<T> {
+        fn find<'a, T, K: PartialEq>(
+            list: &'a [T],
+            wanted: &K,
+            key: &impl Fn(&T) -> K,
+        ) -> Option<&'a T> {
+            list.iter().find(|entry| &key(entry) == wanted)
+        }
+        let mut merged: Vec<T> = Vec::new();
+        let mut seen: Vec<K> = Vec::new();
+        for entry in ours {
+            let k = key(entry);
+            if seen.contains(&k) {
+                continue;
+            }
+            seen.push(k.clone());
+            if find(baseline, &k, &key) == Some(entry) {
+                // Untouched by us: the disk side decides —
+                // its entry if it still has one, absence if
+                // the peer removed it.
+                if let Some(disk_entry) = find(disk, &k, &key) {
+                    merged.push(disk_entry.clone());
+                }
+            } else {
+                merged.push(entry.clone());
+            }
+        }
+        for entry in disk {
+            let k = key(entry);
+            if seen.contains(&k) {
+                continue;
+            }
+            seen.push(k.clone());
+            // Absent from ours. It joins only when it was
+            // absent from the baseline too (the peer added
+            // it and we never touched that key); a baseline
+            // entry missing from ours is our removal and
+            // stays removed.
+            if find(baseline, &k, &key).is_none() {
+                merged.push(entry.clone());
+            }
+        }
+        merged
+    }
+    out.zoom_by_origin = merge_keyed(
+        &baseline.zoom_by_origin,
+        &disk.zoom_by_origin,
+        &ours.zoom_by_origin,
+        |(origin, _)| origin.clone(),
+    );
+    out.shield_exempt_origins = merge_keyed(
+        &baseline.shield_exempt_origins,
+        &disk.shield_exempt_origins,
+        &ours.shield_exempt_origins,
+        |origin| origin.clone(),
+    );
+    out.lite_exempt_origins = merge_keyed(
+        &baseline.lite_exempt_origins,
+        &disk.lite_exempt_origins,
+        &ours.lite_exempt_origins,
+        |origin| origin.clone(),
+    );
+    out.permission_answers = merge_keyed(
+        &baseline.permission_answers,
+        &disk.permission_answers,
+        &ours.permission_answers,
+        |(origin, kind, _)| (origin.clone(), kind.clone()),
     );
     out.sanitized()
 }
@@ -1053,7 +1312,10 @@ pub fn push_recent(state: &mut PersistState, path: &str) {
     state.recents.retain(|r| r != path);
     state.recents.insert(0, path.to_string());
     state.recents.truncate(MAX_RECENTS);
-    state.recents_tombstones.retain(|t| t.path != path);
+    let hash = recents_tombstone_hash(path);
+    state
+        .recents_tombstones
+        .retain(|t| t.path != hash && t.path != path);
 }
 
 // ---------------------------------------------------------------------------
@@ -1064,11 +1326,11 @@ pub fn push_recent(state: &mut PersistState, path: &str) {
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
-mod audit_031_tests {
+mod recovery_and_merge_tests {
     use super::*;
 
     fn scratch(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("pico-031-state-{tag}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("pico-state-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("mkdir: {e}"));
         dir
@@ -1276,6 +1538,109 @@ mod remaster_merge_tests {
         );
     }
 
+    #[test]
+    fn merge_per_site_disk_only_changes_survive_our_unrelated_save() {
+        // The peer changed every per-site list after our
+        // baseline; we changed only the theme. Our save
+        // must carry the peer's per-site settings, not
+        // overwrite them with our stale copies.
+        let baseline = base();
+        let mut disk = base();
+        disk.zoom_by_origin = vec![("https://zoom.example".to_string(), 1500)];
+        disk.shield_exempt_origins = vec!["https://shield.example".to_string()];
+        disk.lite_exempt_origins = vec!["https://lite.example".to_string()];
+        disk.permission_answers = vec![(
+            "https://cam.example".to_string(),
+            "camera".to_string(),
+            true,
+        )];
+        let mut ours = base();
+        ours.theme = "dark".to_string();
+        let merged = merge_state_for_save(&baseline, &disk, &ours);
+        assert_eq!(merged.theme, "dark", "our change still lands");
+        assert_eq!(merged.zoom_by_origin, disk.zoom_by_origin);
+        assert_eq!(merged.shield_exempt_origins, disk.shield_exempt_origins);
+        assert_eq!(merged.lite_exempt_origins, disk.lite_exempt_origins);
+        assert_eq!(merged.permission_answers, disk.permission_answers);
+    }
+
+    #[test]
+    fn merge_per_site_removal_on_disk_is_not_resurrected() {
+        // Baseline and our stale copy still hold a camera
+        // grant, a Shield exemption, a Lite exemption, and
+        // a zoom entry; the peer removed all four and
+        // saved. Our unrelated save must not bring any of
+        // them back.
+        let mut baseline = base();
+        baseline.zoom_by_origin = vec![("https://zoom.example".to_string(), 1500)];
+        baseline.shield_exempt_origins = vec!["https://shield.example".to_string()];
+        baseline.lite_exempt_origins = vec!["https://lite.example".to_string()];
+        baseline.permission_answers = vec![(
+            "https://cam.example".to_string(),
+            "camera".to_string(),
+            true,
+        )];
+        let disk = base(); // the peer removed everything
+        let mut ours = baseline.clone();
+        ours.theme = "dark".to_string();
+        let merged = merge_state_for_save(&baseline, &disk, &ours);
+        assert!(merged.zoom_by_origin.is_empty(), "zoom removal stands");
+        assert!(
+            merged.shield_exempt_origins.is_empty(),
+            "Shield exemption removal stands"
+        );
+        assert!(
+            merged.lite_exempt_origins.is_empty(),
+            "Lite exemption removal stands"
+        );
+        assert!(
+            merged.permission_answers.is_empty(),
+            "the removed camera grant stays removed"
+        );
+    }
+
+    #[test]
+    fn merge_per_site_our_removal_and_peer_addition_both_stand() {
+        // We removed one origin's grant; the peer added a
+        // different origin's. Both edits survive. The same
+        // origin changed on both sides resolves to ours.
+        let mut baseline = base();
+        baseline.permission_answers = vec![
+            ("https://a.example".to_string(), "camera".to_string(), true),
+            ("https://b.example".to_string(), "camera".to_string(), true),
+        ];
+        baseline.zoom_by_origin = vec![("https://z.example".to_string(), 1250)];
+        let mut disk = baseline.clone();
+        disk.permission_answers.push((
+            "https://peer.example".to_string(),
+            "microphone".to_string(),
+            true,
+        ));
+        disk.zoom_by_origin = vec![("https://z.example".to_string(), 2000)];
+        let mut ours = baseline.clone();
+        ours.permission_answers
+            .retain(|(o, _, _)| o != "https://a.example");
+        ours.zoom_by_origin = vec![("https://z.example".to_string(), 1500)];
+        let merged = merge_state_for_save(&baseline, &disk, &ours);
+        assert_eq!(
+            merged.permission_answers,
+            vec![
+                ("https://b.example".to_string(), "camera".to_string(), true),
+                (
+                    "https://peer.example".to_string(),
+                    "microphone".to_string(),
+                    true
+                ),
+            ],
+            "our removal stands and the peer's addition joins"
+        );
+        assert_eq!(
+            merged.zoom_by_origin,
+            vec![("https://z.example".to_string(), 1500)],
+            "same origin changed on both sides: the saving process wins"
+        );
+    }
+
     const NOW: u64 = 1_700_000_000_000;
 
     fn with_recents(paths: &[&str]) -> PersistState {
@@ -1286,7 +1651,7 @@ mod remaster_merge_tests {
 
     #[test]
     fn merge_recents_clear_persists() {
-        // F2's exact shape: disk still lists L, the user
+        // Disk still lists the entries, the user
         // cleared (ours = []), the removal save itself must
         // write [] — and a second save must keep it [].
         let baseline = with_recents(&["/tmp/a", "/tmp/b"]);
@@ -1315,7 +1680,11 @@ mod remaster_merge_tests {
         let merged = merge_state_for_save_at(&baseline, &disk, &ours, NOW);
         assert_eq!(merged.recents, vec!["/tmp/a", "/tmp/c"]);
         assert_eq!(merged.recents_tombstones.len(), 1);
-        assert_eq!(merged.recents_tombstones[0].path, "/tmp/b");
+        assert_eq!(
+            merged.recents_tombstones[0].path,
+            recents_tombstone_hash("/tmp/b"),
+            "the tombstone stores the path's digest, never the path"
+        );
         assert_eq!(merged.recents_tombstones[0].removed_at_ms, NOW);
     }
 
@@ -1390,8 +1759,97 @@ mod remaster_merge_tests {
     }
 
     #[test]
+    fn recents_tombstones_store_no_plaintext_path() {
+        let baseline = with_recents(&["C:\\Users\\someone\\secret-report.pdf", "/tmp/a"]);
+        let disk = baseline.clone();
+        let ours = with_recents(&["/tmp/a"]);
+        let merged = merge_state_for_save_at(&baseline, &disk, &ours, NOW);
+        assert_eq!(merged.recents_tombstones.len(), 1);
+        assert!(is_recents_tombstone_hash(
+            &merged.recents_tombstones[0].path
+        ));
+        let json = serde_json::to_string(&merged).unwrap();
+        assert!(
+            !json.contains("secret-report"),
+            "no plaintext path survives removal: {json}"
+        );
+    }
+
+    #[test]
+    fn legacy_plaintext_recents_tombstone_migrates_and_suppresses() {
+        // A pre-hashing file's tombstone carries the
+        // path itself. Sanitization hashes it, and the
+        // merge still filters a stale copy of the entry.
+        let mut disk = with_recents(&["/tmp/a"]);
+        disk.recents_tombstones = vec![RecentsTombstone {
+            path: "/tmp/gone".to_string(),
+            removed_at_ms: NOW - 1_000,
+        }];
+        let disk = disk.sanitized();
+        assert_eq!(disk.recents_tombstones.len(), 1);
+        assert!(
+            is_recents_tombstone_hash(&disk.recents_tombstones[0].path),
+            "the plaintext path hashed during sanitization"
+        );
+        let json = serde_json::to_string(&disk).unwrap();
+        assert!(
+            !json.contains("/tmp/gone"),
+            "no plaintext after migration: {json}"
+        );
+        let baseline = with_recents(&["/tmp/gone", "/tmp/a"]);
+        let ours = baseline.clone();
+        let merged = merge_state_for_save_at(&baseline, &disk, &ours, NOW);
+        assert_eq!(
+            merged.recents,
+            vec!["/tmp/a"],
+            "the migrated tombstone filters the stale copy"
+        );
+    }
+
+    #[test]
+    fn prune_recents_tombstones_bounds_a_crafted_oversized_list() {
+        // 50k distinct tombstones, ascending: the prune
+        // completes (hash-map dedupe, bounded input)
+        // and caps exactly — the newest
+        // MAX_RECENTS_TOMBSTONES survive.
+        let mut tombstones: Vec<RecentsTombstone> = (0..50_000u64)
+            .map(|i| RecentsTombstone {
+                path: recents_tombstone_hash(&format!("/tmp/d{i}")),
+                removed_at_ms: i,
+            })
+            .collect();
+        prune_recents_tombstones(&mut tombstones);
+        assert_eq!(tombstones.len(), MAX_RECENTS_TOMBSTONES);
+        assert_eq!(
+            tombstones.first().map(|t| t.removed_at_ms),
+            Some(50_000 - MAX_RECENTS_TOMBSTONES as u64)
+        );
+        assert_eq!(tombstones.last().map(|t| t.removed_at_ms), Some(49_999));
+        // Duplicates within the bound dedupe to the max
+        // stamp, exact semantics.
+        let mut dupes = vec![
+            RecentsTombstone {
+                path: recents_tombstone_hash("/tmp/a"),
+                removed_at_ms: 10,
+            },
+            RecentsTombstone {
+                path: recents_tombstone_hash("/tmp/b"),
+                removed_at_ms: 20,
+            },
+            RecentsTombstone {
+                path: recents_tombstone_hash("/tmp/a"),
+                removed_at_ms: 30,
+            },
+        ];
+        prune_recents_tombstones(&mut dupes);
+        assert_eq!(dupes.len(), 2);
+        assert_eq!(dupes[0].removed_at_ms, 20);
+        assert_eq!(dupes[1].removed_at_ms, 30);
+    }
+
+    #[test]
     fn merge_stats_reset_persists() {
-        // F3's exact shape: the book stood at the baseline
+        // The book stood at the baseline
         // values on disk too; Reset Stats zeroed ours.
         // The delta merge must write the zero book.
         let mut baseline = base();
@@ -1412,7 +1870,7 @@ mod remaster_merge_tests {
 
     #[test]
     fn merge_stats_concurrent_increments_sum() {
-        // F4: base 100; A reached 150, B (the disk side)
+        // Base 100; A reached 150, B (the disk side)
         // reached 130. The increments sum: 100 + 50 + 30.
         let mut baseline = base();
         baseline.stats.shield.blocked = 100;
@@ -1452,5 +1910,126 @@ mod remaster_merge_tests {
         let zero = base();
         let merged2 = merge_state_for_save(&baseline, &zero, &zero);
         assert_eq!(merged2.stats.shield.blocked, 0, "double reset clamps at 0");
+    }
+
+    #[test]
+    fn bare_scheme_origins_do_not_panic_the_sanitizer() {
+        // `sane_origin` used to slice `&o[8..]` after checking
+        // `starts_with("http://")` — but `http://` is 7 bytes,
+        // so the bare scheme panicked (`start byte index 8 is
+        // out of bounds`), and `http://é` panicked on a
+        // non-char-boundary. A corrupt or hand-edited state
+        // file could therefore abort Pico at startup (release
+        // is `panic = "abort"`). Every list that runs through
+        // `sane_origin` must survive these inputs.
+        let s = PersistState {
+            shield_exempt_origins: vec![
+                "http://".to_string(),
+                "https://".to_string(),
+                "http://é".to_string(),
+                "https://example.com".to_string(),
+                "http://a".to_string(),
+            ],
+            lite_exempt_origins: vec![
+                "http://".to_string(),
+                "https://".to_string(),
+                "http://é".to_string(),
+                "https://example.com".to_string(),
+                "http://a".to_string(),
+            ],
+            zoom_by_origin: vec![
+                ("http://".to_string(), 1500),
+                ("http://é".to_string(), 1500),
+                ("https://example.com".to_string(), 1500),
+            ],
+            permission_answers: vec![
+                ("http://".to_string(), "camera".to_string(), true),
+                (
+                    "https://example.com".to_string(),
+                    "camera".to_string(),
+                    true,
+                ),
+            ],
+            ..PersistState::default()
+        };
+        let out = s.sanitized();
+        assert_eq!(
+            out.shield_exempt_origins,
+            vec!["http://é", "https://example.com", "http://a"]
+        );
+        assert_eq!(
+            out.lite_exempt_origins,
+            vec!["http://é", "https://example.com", "http://a"]
+        );
+        assert_eq!(
+            out.zoom_by_origin,
+            vec![
+                ("http://é".to_string(), 1500),
+                ("https://example.com".to_string(), 1500)
+            ]
+        );
+        assert_eq!(
+            out.permission_answers,
+            vec![(
+                "https://example.com".to_string(),
+                "camera".to_string(),
+                true
+            )]
+        );
+    }
+
+    #[test]
+    fn stored_origins_rekey_onto_the_canonical_spelling() {
+        // A 0.43/0.44 state file can hold `https://example.com:443`
+        // beside `https://example.com` — two keys for one origin
+        // before the canonical key existed. Sanitizing folds them
+        // into one entry so existing per-site data keeps working.
+        let s = PersistState {
+            zoom_by_origin: vec![
+                ("https://example.com:443".to_string(), 1500),
+                ("https://example.com".to_string(), 1250),
+            ],
+            shield_exempt_origins: vec![
+                "https://example.com:443".to_string(),
+                "https://example.com".to_string(),
+            ],
+            lite_exempt_origins: vec!["http://example.com:80".to_string()],
+            permission_answers: vec![
+                (
+                    "https://example.com:443".to_string(),
+                    "microphone".to_string(),
+                    true,
+                ),
+                (
+                    "https://example.com".to_string(),
+                    "microphone".to_string(),
+                    false,
+                ),
+            ],
+            ..PersistState::default()
+        };
+        let out = s.sanitized();
+        assert_eq!(out.zoom_by_origin.len(), 1, "two spellings, one key");
+        assert_eq!(out.zoom_by_origin[0].0, "https://example.com");
+        // Collision winner is deterministic: first entry
+        // wins. Real files store these lists sorted, and
+        // `https://example.com` sorts before the `:443`
+        // spelling, so the plain spelling's value is the
+        // one that survives a real upgrade.
+        assert_eq!(out.zoom_by_origin[0].1, 1500, "first entry wins");
+        assert_eq!(out.shield_exempt_origins, vec!["https://example.com"]);
+        assert_eq!(out.lite_exempt_origins, vec!["http://example.com"]);
+        assert_eq!(out.permission_answers.len(), 1);
+        assert_eq!(out.permission_answers[0].0, "https://example.com");
+        assert!(out.permission_answers[0].2, "first entry wins");
+        // A non-default port is part of the origin and stays.
+        let s2 = PersistState {
+            shield_exempt_origins: vec!["https://example.com:8443".to_string()],
+            ..PersistState::default()
+        };
+        assert_eq!(
+            s2.sanitized().shield_exempt_origins,
+            vec!["https://example.com:8443"]
+        );
     }
 }

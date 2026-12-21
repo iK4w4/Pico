@@ -169,6 +169,31 @@ pub fn suggestions_h() -> f64 {
     (SUGGEST_TOP + SUGGEST_MAX_H + 10.0 - CHROME_H).max(0.0)
 }
 
+/// Shell overlay geometry (find bar, tab search, site
+/// panel, permission prompt): cards hanging under the
+/// toolbar at top 80, priced like the suggestions claim.
+/// The CSS in assets/chrome.html shares these numbers.
+pub const FIND_BAR_H: f64 = 44.0;
+pub const TAB_SEARCH_MAX_H: f64 = 420.0;
+pub const SITE_PANEL_H: f64 = 300.0;
+pub const PERMISSION_H: f64 = 120.0;
+
+pub fn find_bar_h() -> f64 {
+    (SUGGEST_TOP + FIND_BAR_H + 10.0 - CHROME_H).max(0.0)
+}
+
+pub fn tab_search_h() -> f64 {
+    (SUGGEST_TOP + TAB_SEARCH_MAX_H + 10.0 - CHROME_H).max(0.0)
+}
+
+pub fn site_panel_h() -> f64 {
+    (SUGGEST_TOP + SITE_PANEL_H + 10.0 - CHROME_H).max(0.0)
+}
+
+pub fn permission_h() -> f64 {
+    (SUGGEST_TOP + PERMISSION_H + 10.0 - CHROME_H).max(0.0)
+}
+
 /// Context menu geometry: Pico's own right-click menu is a
 /// card drawn by the chrome page, anchored at the resolved
 /// cursor point (see `core::ctxmenu::resolve_anchor`). These
@@ -278,6 +303,45 @@ pub fn tile(inner_w: u32, inner_h: u32, scale: f64) -> (PhysRect, PhysRect) {
         h: inner_h - top,
     };
     (chrome, content)
+}
+
+/// Keep a restored window reachable: the stored rect (logical
+/// pixels) survives only if its tab row — the top 40 logical
+/// pixels, at least 120 wide — intersects some monitor. A
+/// window restored after its monitor was unplugged (or the
+/// resolution changed, or an RDP session shrank the desktop)
+/// would otherwise sit entirely off-screen with no title bar
+/// to grab. When no monitor holds a usable piece, the window
+/// recenters on the first monitor with its size clamped to fit.
+/// `monitors` are logical rects `(x, y, w, h)`; an empty list
+/// (monitor enumeration failed) returns the rect unchanged.
+pub fn clamp_window_to_monitors(
+    rect: (i32, i32, u32, u32),
+    monitors: &[(i32, i32, u32, u32)],
+) -> (i32, i32, u32, u32) {
+    let (x, y, w, h) = rect;
+    if monitors.is_empty() {
+        return rect;
+    }
+    let row_h = 40i64;
+    let (x0, y0) = (i64::from(x), i64::from(y));
+    let (x1, y1) = (x0 + i64::from(w), y0 + row_h);
+    let reachable = monitors.iter().any(|&(mx, my, mw, mh)| {
+        let (mx0, my0) = (i64::from(mx), i64::from(my));
+        let (mx1, my1) = (mx0 + i64::from(mw), my0 + i64::from(mh));
+        let ix = x1.min(mx1) - x0.max(mx0);
+        let iy = y1.min(my1) - y0.max(my0);
+        ix >= 120 && iy >= 24
+    });
+    if reachable {
+        return rect;
+    }
+    let (mx, my, mw, mh) = monitors[0];
+    let w = w.min(mw).max(1);
+    let h = h.min(mh).max(1);
+    let x = mx + ((i64::from(mw) - i64::from(w)) / 2) as i32;
+    let y = my + ((i64::from(mh) - i64::from(h)) / 2) as i32;
+    (x, y, w, h)
 }
 
 #[cfg(test)]
@@ -552,6 +616,56 @@ mod tests {
         assert_eq!(ctx_menu_extra(100.0, 141.0), 165.0);
         // A menu fully inside the chrome band needs nothing.
         assert_eq!(ctx_menu_extra(4.0, 30.0), 0.0);
+    }
+
+    #[test]
+    fn window_clamp_keeps_reachable_rects() {
+        let mons = [(0, 0, 1920, 1080), (1920, 0, 1280, 1024)];
+        // Fully on the primary monitor.
+        assert_eq!(
+            clamp_window_to_monitors((80, 80, 1180, 780), &mons),
+            (80, 80, 1180, 780)
+        );
+        // On the second monitor.
+        assert_eq!(
+            clamp_window_to_monitors((2000, 100, 1000, 700), &mons),
+            (2000, 100, 1000, 700)
+        );
+        // Mostly off the left edge but 200px of tab row visible.
+        assert_eq!(
+            clamp_window_to_monitors((-980, 100, 1180, 780), &mons),
+            (-980, 100, 1180, 780)
+        );
+        // No monitors known: unchanged.
+        assert_eq!(
+            clamp_window_to_monitors((5000, 5000, 800, 600), &[]),
+            (5000, 5000, 800, 600)
+        );
+    }
+
+    #[test]
+    fn window_clamp_recenters_lost_windows() {
+        let mons = [(0, 0, 1920, 1080)];
+        // The monitor it lived on is gone.
+        assert_eq!(
+            clamp_window_to_monitors((3000, 200, 1180, 780), &mons),
+            (370, 150, 1180, 780)
+        );
+        // Tab row above the desktop (negative y beyond reach).
+        assert_eq!(
+            clamp_window_to_monitors((100, -900, 1180, 780), &mons),
+            (370, 150, 1180, 780)
+        );
+        // Bigger than the only monitor: size clamps to fit.
+        assert_eq!(
+            clamp_window_to_monitors((3000, 0, 3440, 1440), &mons),
+            (0, 0, 1920, 1080)
+        );
+        // Only a sliver of tab row on screen is not reachable.
+        assert_eq!(
+            clamp_window_to_monitors((-1120, 100, 1180, 780), &mons),
+            (370, 150, 1180, 780)
+        );
     }
 
     #[test]

@@ -152,6 +152,27 @@ pub fn redact_url(url: &str) -> String {
     cap_and_clean(&out)
 }
 
+/// Redact free text that may EMBED a URL — panic payloads,
+/// OS error strings, transport errors. Every whitespace-
+/// separated token that looks like a URL goes through
+/// [`redact_url`]; the rest passes with control characters
+/// stripped and the whole line capped. A panic message must
+/// never carry a query string into the shareable log.
+pub fn redact_free_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len().min(MAX_LOG_VALUE_CHARS));
+    for (i, token) in text.split_whitespace().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        if token.contains("://") || token.contains('?') && token.contains('=') {
+            out.push_str(&redact_url(token));
+        } else {
+            out.push_str(token);
+        }
+    }
+    cap_and_clean(&out)
+}
+
 pub fn is_invisible_format(c: char) -> bool {
     matches!(c,
         '\u{00AD}' | '\u{061C}' | '\u{180E}' | '\u{2028}' | '\u{2029}'

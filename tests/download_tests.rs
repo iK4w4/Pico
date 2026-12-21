@@ -5,7 +5,7 @@
 //!
 //! Everything here is pure or temp-dir I/O: no network, no
 //! window. The transport and manager layers are exercised
-//! elsewhere; this suite pins the CONTRACT in the brief.
+//! elsewhere; this suite pins the contract.
 
 use pico_core::core::download::{
     classify_failure, cookie_capture_allowed, cookie_expiry_unix_ms, cookie_header,
@@ -432,7 +432,7 @@ fn disposition_quoted_and_token_forms() {
         Some("data.bin")
     );
     // The raw name comes back unsanitized — sanitizing is the
-    // caller's step (the brief's contract).
+    // caller's step (the contract).
     assert_eq!(
         file_name_from_disposition("attachment; filename=\"../evil.sh\"").as_deref(),
         Some("../evil.sh")

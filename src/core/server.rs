@@ -779,9 +779,12 @@ pub struct ParsedRequest {
 }
 
 /// Validate a `Host` header value against this server. Only the
-/// loopback spellings are accepted, and an explicit port must be
-/// ours. This is the DNS-rebinding wall: a rebinding hostname is
-/// neither `localhost` nor a loopback literal, so it fails here.
+/// loopback spellings are accepted — one trailing dot on the
+/// host included, matching [`is_served_url`]'s classification,
+/// so a URL that classifies as served is not then refused here
+/// — and an explicit port must be ours. This is the
+/// DNS-rebinding wall: a rebinding hostname is neither
+/// `localhost` nor a loopback literal, so it fails here.
 pub fn validate_host_header(value: &str, expected_port: u16) -> bool {
     let v = value.trim().to_ascii_lowercase();
     if v.is_empty()
@@ -824,6 +827,12 @@ pub fn validate_host_header(value: &str, expected_port: u16) -> bool {
         if p != expected_port {
             return false;
         }
+    }
+    // One trailing dot is the same host; two are not — the
+    // exact rule `is_served_url` classifies by.
+    let host = host.strip_suffix('.').unwrap_or(&host);
+    if host.ends_with('.') {
+        return false;
     }
     host == "localhost" || host == "127.0.0.1" || host == "::1"
 }
@@ -1745,22 +1754,53 @@ pub fn normalize_relative_path(decoded: &str) -> Result<Vec<String>, u16> {
     Ok(out)
 }
 
-/// Sensitive-file deny list, adapted from Vite's
-/// default `server.fs.deny` as extended in current versions:
-/// basenames `.env`, `.env.*`, `.npmrc`, `.yarnrc.yml`;
-/// extensions `crt/pem/key/p12/pfx/cer/der`; and any `.git`
-/// path component. A served page is same-origin with its whole
-/// root — and opening one file serves its entire parent folder
-/// — so without this list an untrusted previewed page could
-/// `fetch()` a sibling `.env` or the project's `.git` tree and
-/// POST it out. Name-based and checked on the normalized
-/// segments, before any filesystem access (the watcher already
-/// special-cases `.git` the same way). Matching is
-/// case-insensitive: Windows filesystems are.
+/// Sensitive-file deny list. The intent is narrow: names
+/// that carry credentials or key material, so a served page
+/// — same-origin with its whole root, and opening one file
+/// serves its entire parent folder — cannot `fetch()` a
+/// sibling secret and POST it out. It is a deny list, not a
+/// dotfile ban: ordinary web assets under dot-directories
+/// (`.well-known/…`) and public keys (`id_rsa.pub` — public
+/// by definition) still serve. Adapted from Vite's default
+/// `server.fs.deny` as extended in current versions, plus
+/// the credential stores a home-directory root would expose:
+/// any `.git`/`.ssh`/`.aws`/`.gnupg`/`.kube`/`.docker` path
+/// component; basenames `.env`, `.env.*`, `.envrc`, `.npmrc`,
+/// `.yarnrc`, `.yarnrc.yml`, `.netrc`, `.git-credentials`,
+/// `.htpasswd`, `.dockercfg`, `credentials.json` and the
+/// extensionless private keys `id_rsa`/`id_ed25519`/
+/// `id_ecdsa`/`id_dsa`; extensions
+/// `crt/pem/key/p12/pfx/cer/der/ppk/kdbx`. Name-based,
+/// checked on the normalized request segments before any
+/// filesystem access and again on the canonical target's
+/// segments relative to the root (see `resolve_file`), so an
+/// in-root alias cannot smuggle a denied name past it.
+/// Matching is case-insensitive: Windows filesystems are.
 pub fn is_sensitive_path(segments: &[String]) -> bool {
-    const DENIED_EXTS: &[&str] = &["crt", "pem", "key", "p12", "pfx", "cer", "der"];
+    const DENIED_COMPONENTS: &[&str] = &[".git", ".ssh", ".aws", ".gnupg", ".kube", ".docker"];
+    const DENIED_BASENAMES: &[&str] = &[
+        ".npmrc",
+        ".yarnrc",
+        ".yarnrc.yml",
+        ".netrc",
+        ".git-credentials",
+        ".htpasswd",
+        ".envrc",
+        ".dockercfg",
+        "credentials.json",
+        "id_rsa",
+        "id_ed25519",
+        "id_ecdsa",
+        "id_dsa",
+    ];
+    const DENIED_EXTS: &[&str] = &[
+        "crt", "pem", "key", "p12", "pfx", "cer", "der", "ppk", "kdbx",
+    ];
     for seg in segments {
-        if seg.eq_ignore_ascii_case(".git") {
+        if DENIED_COMPONENTS
+            .iter()
+            .any(|d| seg.eq_ignore_ascii_case(d))
+        {
             return true;
         }
     }
@@ -1768,13 +1808,32 @@ pub fn is_sensitive_path(segments: &[String]) -> bool {
         return false;
     };
     let lower = name.to_ascii_lowercase();
-    if lower == ".env" || lower.starts_with(".env.") || lower == ".npmrc" || lower == ".yarnrc.yml"
-    {
+    if lower == ".env" || lower.starts_with(".env.") || DENIED_BASENAMES.contains(&lower.as_str()) {
         return true;
     }
     match lower.rsplit_once('.') {
         Some((_, ext)) => DENIED_EXTS.contains(&ext),
         None => false,
+    }
+}
+
+/// The sensitive check on a canonical target: its segments
+/// relative to the canonical root, so a symlink, junction or
+/// 8.3 alias inside the root that resolves to a denied name
+/// is refused exactly as a direct request for that name is.
+/// A target that does not sit under the root at all is
+/// sensitive by default (the containment check refuses it
+/// either way; this never widens it).
+fn canonical_is_sensitive(root: &Path, canon: &Path) -> bool {
+    match canon.strip_prefix(root) {
+        Ok(rel) => {
+            let segments: Vec<String> = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect();
+            is_sensitive_path(&segments)
+        }
+        Err(_) => true,
     }
 }
 
@@ -1841,10 +1900,23 @@ fn resolve_file(
     if !canon.starts_with(&root) {
         return Err(404);
     }
+    // The requested name passed the deny list; the canonical
+    // target must pass it too. An in-root alias (`notes.txt`
+    // → `.env`, `link` → `.git`) resolves inside the root, so
+    // containment alone lets it through — the relative
+    // canonical segments are what the deny list judges.
+    if canonical_is_sensitive(&root, &canon) {
+        return Err(404);
+    }
     if canon.is_dir() {
         let index = canon.join("index.html");
         match index.canonicalize() {
-            Ok(c) if c.starts_with(&root) && c.is_file() => Ok((c, id)),
+            // The index target gets the same canonical
+            // sensitive check: `index.html` aliased to a
+            // denied name is refused, not served as the page.
+            Ok(c) if c.starts_with(&root) && c.is_file() && !canonical_is_sensitive(&root, &c) => {
+                Ok((c, id))
+            }
             _ => Err(404),
         }
     } else if canon.is_file() {
@@ -1984,6 +2056,17 @@ fn respond_bytes_validated(
     stream.flush()
 }
 
+/// Read at most `cap + 1` bytes of a file: the caller learns
+/// "over the cap" from the length without the whole file ever
+/// landing in memory, however large it grew since any
+/// metadata check.
+fn read_bounded(path: &Path, cap: u64) -> std::io::Result<Vec<u8>> {
+    let file = std::fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(cap.saturating_add(1)).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
 /// Serve a resolved file: injected-in-memory for small HTML,
 /// streamed (with optional single-range window) for everything
 /// else. `validators`/`if_*` carry conditional
@@ -2004,8 +2087,14 @@ fn respond_file(
     if_modified_since: Option<&str>,
 ) -> std::io::Result<()> {
     if range.is_none() && is_html(file_path) && len <= MAX_INJECT_HTML_BYTES {
-        match std::fs::read(file_path) {
-            Ok(bytes) => {
+        // Bounded read: metadata said the file fits the
+        // injection cap, but the read itself enforces it
+        // (`take(MAX + 1)`), so a file that grows huge
+        // between the metadata check and the read is never
+        // pulled into memory whole — it falls through to the
+        // streamed path below, uninjected.
+        match read_bounded(file_path, MAX_INJECT_HTML_BYTES) {
+            Ok(bytes) if bytes.len() as u64 <= MAX_INJECT_HTML_BYTES => {
                 let body = inject_reload_script(&bytes, root_id);
                 // The validator covers the INJECTED bytes
                 // (strong ETag = their SHA-256), so a
@@ -2027,6 +2116,9 @@ fn respond_file(
                     close_after,
                 );
             }
+            // Grew past the injection cap after the metadata
+            // check: stream it uninjected below.
+            Ok(_) => {}
             Err(e) => {
                 // A read failure on the resolved (existing)
                 // file is busy/locked, not missing.
@@ -2216,4 +2308,182 @@ pub fn collect_watch_batch(
         }
     }
     batch
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn segs(s: &str) -> Vec<String> {
+        s.split('/').map(str::to_string).collect()
+    }
+
+    #[test]
+    fn sensitive_deny_list_covers_credential_stores() {
+        for denied in [
+            ".ssh/id_rsa",
+            ".ssh/config",
+            "home/.aws/credentials",
+            ".gnupg/secring.gpg",
+            ".kube/config",
+            ".docker/config.json",
+            ".netrc",
+            "sub/.git-credentials",
+            ".htpasswd",
+            ".envrc",
+            ".dockercfg",
+            ".yarnrc",
+            "credentials.json",
+            "sub/Credentials.JSON",
+            "id_rsa",
+            "id_ed25519",
+            "id_ecdsa",
+            "id_dsa",
+            "keys/backup.ppk",
+            "vault.kdbx",
+            ".SSH/anything",
+        ] {
+            assert!(is_sensitive_path(&segs(denied)), "denied: {denied}");
+        }
+    }
+
+    #[test]
+    fn sensitive_deny_list_keeps_normal_web_assets() {
+        for allowed in [
+            ".well-known/security.txt",
+            ".well-known/assetlinks.json",
+            "favicon.ico",
+            "index.html",
+            "id_rsa.pub",
+            "id_ed25519.pub",
+            "credentials.json.txt",
+            "mycredentials.json",
+            "docker-compose.yml",
+            "ssh-guide.html",
+            "aws-notes.md",
+            "env.js",
+            "keynote.html",
+        ] {
+            assert!(!is_sensitive_path(&segs(allowed)), "allowed: {allowed}");
+        }
+        assert!(is_sensitive_path(&segs(".env.example")));
+    }
+
+    #[test]
+    fn host_header_trailing_dot_matches_served_url_classification() {
+        // One trailing dot: accepted by both, so a served URL
+        // is never refused by the Host wall.
+        assert!(validate_host_header("localhost.:8080", 8080));
+        assert!(validate_host_header("127.0.0.1.:8080", 8080));
+        assert!(validate_host_header("localhost.", 8080));
+        assert!(is_served_url("http://localhost.:8080/r/1/page.html", 8080));
+        // Two trailing dots: refused by both.
+        assert!(!validate_host_header("localhost..:8080", 8080));
+        assert!(!is_served_url(
+            "http://localhost..:8080/r/1/page.html",
+            8080
+        ));
+        // The dot does not weaken the port or name checks.
+        assert!(!validate_host_header("localhost.:9999", 8080));
+        assert!(!validate_host_header("evil.example.:8080", 8080));
+        assert!(validate_host_header("localhost:8080", 8080));
+    }
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("pico-server-test-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp root");
+        dir.canonicalize().expect("canonical temp root")
+    }
+
+    fn roots_with(root: &Path) -> RwLock<HashMap<u64, RootEntry>> {
+        let mut map = HashMap::new();
+        map.insert(
+            7u64,
+            RootEntry {
+                path: root.to_path_buf(),
+                refs: 1,
+            },
+        );
+        RwLock::new(map)
+    }
+
+    /// Create a file symlink; `false` when the OS or the
+    /// account refuses (unprivileged Windows), so the caller
+    /// can skip rather than fail.
+    fn symlink_file(target: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_file(target, link).is_ok()
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (target, link);
+            false
+        }
+    }
+
+    #[test]
+    fn canonical_alias_to_sensitive_file_is_denied() {
+        let root = temp_root("alias");
+        std::fs::write(root.join(".env"), "SECRET").expect("write .env");
+        std::fs::write(root.join("notes.txt"), "fine").expect("write notes");
+        if !symlink_file(&root.join(".env"), &root.join("innocent.txt")) {
+            let _ = std::fs::remove_dir_all(&root);
+            return; // symlinks unavailable on this host/account
+        }
+        let roots = roots_with(&root);
+        // The alias name is innocent; the canonical target is
+        // `.env` inside the same root, so containment passes
+        // and only the canonical sensitive check refuses it.
+        assert_eq!(resolve_file("/r/7/innocent.txt", &roots), Err(404));
+        // Direct request and normal files behave as before.
+        assert_eq!(resolve_file("/r/7/.env", &roots), Err(404));
+        let (file, id) = resolve_file("/r/7/notes.txt", &roots).expect("normal file serves");
+        assert_eq!(id, 7);
+        assert_eq!(std::fs::read_to_string(&file).expect("read notes"), "fine");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn directory_index_alias_to_sensitive_file_is_denied() {
+        let root = temp_root("index-alias");
+        std::fs::write(root.join(".env"), "SECRET").expect("write .env");
+        let sub = root.join("sub");
+        std::fs::create_dir_all(&sub).expect("mkdir sub");
+        if !symlink_file(&root.join(".env"), &sub.join("index.html")) {
+            let _ = std::fs::remove_dir_all(&root);
+            return; // symlinks unavailable on this host/account
+        }
+        // A normal directory index still serves.
+        let ok = root.join("ok");
+        std::fs::create_dir_all(&ok).expect("mkdir ok");
+        std::fs::write(ok.join("index.html"), "<p>hi</p>").expect("write index");
+        let roots = roots_with(&root);
+        assert_eq!(resolve_file("/r/7/sub", &roots), Err(404));
+        assert_eq!(resolve_file("/r/7/sub/", &roots), Err(404));
+        assert!(resolve_file("/r/7/ok", &roots).is_ok());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bounded_read_never_exceeds_cap_plus_one() {
+        let root = temp_root("bounded");
+        let big = root.join("big.html");
+        std::fs::write(&big, vec![b'x'; 100_000]).expect("write big");
+        let bytes = read_bounded(&big, 1024).expect("bounded read");
+        assert_eq!(bytes.len(), 1025, "cap + 1, never the whole file");
+        let small = root.join("small.html");
+        std::fs::write(&small, b"<p>hi</p>").expect("write small");
+        assert_eq!(
+            read_bounded(&small, 1024).expect("small read"),
+            b"<p>hi</p>"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

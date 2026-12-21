@@ -1957,7 +1957,7 @@ dependencies = [
 
 [[package]]
 name = "pico"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "notify",
  "rfd",

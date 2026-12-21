@@ -78,6 +78,14 @@ const CHROME_WATCHDOG_DELAY: Duration = Duration::from_millis(2500);
 /// much history — the bounded batching cost.
 const NAV_SAVE_COALESCE_MS: u64 = 1000;
 
+/// Coalesce window for `state.json` saves. A state save is a
+/// load-merge-write with an fsync and a durable replace, so a
+/// user-facing action that fires it repeatedly (a zoom ladder
+/// step, a recents push, a theme click) must not pay a disk
+/// round-trip per step. One second matches the nav store's
+/// window; the clean-exit paths flush unconditionally.
+const STATE_SAVE_COALESCE_MS: u64 = 1000;
+
 /// Theme surface colors as RGBA, matching `--bg` in
 /// assets/style.css. Every content WebView and the window itself get
 /// one of these as an explicit background, so a surface
@@ -126,24 +134,32 @@ fn log_save_failure(e: &std::io::Error) {
 /// comes back unheld the save proceeds anyway, exactly as nav's
 /// does. Loads the current disk state, merges `ours` against it
 /// with `baseline` as the merge baseline, writes the merged
-/// value, and returns it (the caller adopts it as its new
-/// in-memory state / baseline, or — at startup, before any App
-/// exists — simply keeps it as its snapshot).
+/// value, and returns it with whether the write landed. The
+/// caller adopts the merged value as its in-memory state either
+/// way, but advances its merge baseline ONLY on a landed write:
+/// adopting a failed save as the baseline would make the next
+/// merge see "unchanged since baseline" everywhere and pick the
+/// old disk copy, silently rewinding the unsaved change instead
+/// of retrying it.
 fn save_state_snapshot_merged(
     path: &Path,
     baseline: &PersistState,
     ours: &PersistState,
-) -> PersistState {
+) -> (PersistState, bool) {
     let dir = path.parent().map_or_default(std::path::Path::to_path_buf);
     let _lock = pico_core::core::download::SaveLock::acquire_named(&dir, "state.lock");
     let merged = match pstore::load_from_checked(path) {
         LoadOutcome::Loaded(disk) => pstore::merge_state_for_save(baseline, &disk, ours),
         _ => ours.clone(),
     };
-    if let Err(e) = pstore::save_to(path, &merged) {
-        log_save_failure(&e);
-    }
-    merged
+    let landed = match pstore::save_to(path, &merged) {
+        Ok(()) => true,
+        Err(e) => {
+            log_save_failure(&e);
+            false
+        }
+    };
+    (merged, landed)
 }
 
 /// A generation counter under a Mutex + a Condvar:
@@ -154,6 +170,61 @@ fn save_state_snapshot_merged(
 /// lives here beyond the generation — the toggle itself stays
 /// the Shield runtime's `on` atomic, read fresh after every
 /// wake.
+/// Retry ladder for list acquisition: 60 s, 2 m, 5 m,
+/// then every 10 m. Progress (a list newly cached)
+/// resets to the first rung; otherwise each wait climbs
+/// one rung and stays at the top. Bounded — never a hot
+/// loop, never an unbounded sleep.
+fn shield_backoff_wait(ladder: usize, progress: bool) -> (u64, usize) {
+    const BACKOFF_SECS: [u64; 4] = [60, 120, 300, 600];
+    let rung = if progress { 0 } else { ladder.min(3) };
+    (BACKOFF_SECS[rung], (rung + 1).min(3))
+}
+
+/// Shield filter-list status shared between the acquire
+/// thread (writer) and the snapshot (reader): the
+/// `shieldLists` contract the chrome renders —
+/// state ready|partial|downloading|missing, coverage
+/// counts, and a plain-words detail naming each list's
+/// standing or exact failure.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ShieldListsSnap {
+    state: String,
+    have: usize,
+    total: usize,
+    detail: String,
+}
+
+impl Default for ShieldListsSnap {
+    fn default() -> Self {
+        Self {
+            state: "missing".to_string(),
+            have: 0,
+            total: 4,
+            detail: "Filter lists not downloaded yet".to_string(),
+        }
+    }
+}
+
+type ShieldListsCell = Arc<Mutex<ShieldListsSnap>>;
+
+fn set_shield_lists(
+    cell: &ShieldListsCell,
+    state: &str,
+    have: usize,
+    total: usize,
+    detail: String,
+) {
+    let mut g = cell
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    g.state = state.to_string();
+    g.have = have;
+    g.total = total;
+    g.detail = detail;
+}
+
 struct ShieldWake {
     gen: Mutex<u64>,
     cv: std::sync::Condvar,
@@ -509,10 +580,12 @@ fn render_downloads(shared: &Shared) -> String {
 
 /// Handler for the `pico://` custom protocol, registered on every
 /// webview. Serves only four documents: the chrome, the start
-/// page, the Downloads page and the History page.
-/// (it intentionally does not distinguish webviews — the
-/// documents carry no secrets, and content navigation to them is
-/// denied by the navigation handler.)
+/// page, the Downloads page and the History page. The documents
+/// embed the user's history, bookmarks, recents and downloads,
+/// so every response carries frame protection: a web page must
+/// never display one inside an iframe. Main-frame navigation to
+/// them from web content is denied by the navigation handler,
+/// and their IPC verbs are gated on shell-tracked tab kind.
 fn pico_protocol_handler(
     shared: Shared,
 ) -> impl Fn(wry::WebViewId<'_>, Request<Vec<u8>>) -> Response<Cow<'static, [u8]>> + 'static {
@@ -540,6 +613,8 @@ fn pico_protocol_handler(
         match Response::builder()
             .status(status)
             .header("Content-Type", "text/html; charset=utf-8")
+            .header("X-Frame-Options", "DENY")
+            .header("Content-Security-Policy", "frame-ancestors 'none'")
             .body(Cow::Owned(body.into_bytes()))
         {
             Ok(resp) => resp,
@@ -935,6 +1010,1331 @@ fn set_app_user_model_id() -> String {
 #[cfg(not(windows))]
 fn set_app_user_model_id() -> String {
     "not applicable (non-Windows)".to_string()
+}
+
+// ---------------------------------------------------------------------------
+// Startup preflight: runtime presence, data-folder writability,
+// migration exclusion, software-rendering fallback.
+// ---------------------------------------------------------------------------
+
+/// Set once when the first chrome WebView creation fails and the
+/// retry runs with GPU acceleration disabled. A broken GPU driver
+/// must not be a dead browser: software rendering is slower, but
+/// it starts. Read by `browser_args` for every later WebView so
+/// all views over the one user-data folder agree on options.
+static SOFTWARE_RENDERING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// The pinned browser arguments, plus `--disable-gpu` after a
+/// software-rendering fallback. The pinned set itself never
+/// changes (media law); the fallback flag is the one deliberate,
+/// logged degradation.
+fn browser_args() -> String {
+    if SOFTWARE_RENDERING.load(std::sync::atomic::Ordering::Relaxed) {
+        format!(
+            "{} --disable-gpu",
+            pico_core::core::media::PICO_BROWSER_ARGS
+        )
+    } else {
+        pico_core::core::media::PICO_BROWSER_ARGS.to_string()
+    }
+}
+
+/// Is the WebView2 Runtime installed? The documented registry
+/// witness: the EdgeUpdate client key for the runtime carries a
+/// `pv` version value under HKLM (WOW6432Node on 64-bit Windows)
+/// or HKCU for a per-user install. `None` means the check itself
+/// could not run — startup proceeds and lets WebView creation
+/// give the real verdict (fail open, never block on a guess).
+#[cfg(windows)]
+fn webview2_runtime_present() -> Option<bool> {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
+        KEY_READ, REG_SZ,
+    };
+    const CLIENT: &str = "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}";
+    let subkeys = [
+        format!("SOFTWARE\\WOW6432Node\\Microsoft\\EdgeUpdate\\Clients\\{CLIENT}"),
+        format!("SOFTWARE\\Microsoft\\EdgeUpdate\\Clients\\{CLIENT}"),
+    ];
+    let mut any_key_opened = false;
+    for root in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
+        for sub in &subkeys {
+            let wide: Vec<u16> = sub.encode_utf16().chain(std::iter::once(0)).collect();
+            let mut key: HKEY = std::ptr::null_mut();
+            // SAFETY: wide is NUL-terminated and outlives the
+            // call; key receives the handle only on success and
+            // is closed before every continue.
+            let opened = unsafe { RegOpenKeyExW(root, wide.as_ptr(), 0, KEY_READ, &mut key) };
+            if opened != 0 {
+                continue;
+            }
+            any_key_opened = true;
+            let value_name: Vec<u16> = "pv".encode_utf16().chain(std::iter::once(0)).collect();
+            let mut buf = [0u8; 128];
+            let mut len = buf.len() as u32;
+            let mut kind = 0u32;
+            // SAFETY: key is open; buf/len bound the write; kind
+            // receives the value type.
+            let queried = unsafe {
+                RegQueryValueExW(
+                    key,
+                    value_name.as_ptr(),
+                    std::ptr::null_mut(),
+                    &mut kind,
+                    buf.as_mut_ptr(),
+                    &mut len,
+                )
+            };
+            // SAFETY: key came from a successful open above.
+            unsafe { RegCloseKey(key) };
+            if queried == 0 && kind == REG_SZ && len >= 4 {
+                let units: Vec<u16> = buf[..(len as usize).min(buf.len())]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_le_bytes(*c))
+                    .take_while(|u| *u != 0)
+                    .collect();
+                let version = String::from_utf16_lossy(&units);
+                if !version.is_empty() && version != "0.0.0.0" {
+                    return Some(true);
+                }
+            }
+        }
+    }
+    if any_key_opened {
+        // Keys exist but carry no usable version: treat as
+        // missing rather than guessing.
+        Some(false)
+    } else {
+        // No client key anywhere: the runtime is not installed.
+        Some(false)
+    }
+}
+
+#[cfg(not(windows))]
+fn webview2_runtime_present() -> Option<bool> {
+    None
+}
+
+/// A path's leaf name for log lines: identifies the folder
+/// or file without printing the user's home path. A root
+/// path has no leaf and says so (the downloads backend's
+/// treatment, shared by every log line that names a path).
+fn leaf_name(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || "(root)".to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    )
+}
+
+/// "1 bookmark" / "2 bookmarks": count + noun with the
+/// singular form exactly when the count is one.
+fn count_label(n: usize, singular: &str, plural: &str) -> String {
+    if n == 1 {
+        format!("1 {singular}")
+    } else {
+        format!("{n} {plural}")
+    }
+}
+
+/// The bookmark-import notice: what landed, plus what was
+/// skipped (duplicates, screened entries, the bookmark
+/// cap) whenever anything was — an import that silently
+/// drops entries reads as data loss.
+fn bookmark_import_notice(added: usize, skipped: usize) -> String {
+    let base = format!("Imported {}", count_label(added, "bookmark", "bookmarks"));
+    if skipped == 0 {
+        base
+    } else {
+        format!(
+            "{base}, {} skipped (duplicate, screened, or over the limit)",
+            count_label(skipped, "entry", "entries")
+        )
+    }
+}
+
+/// Probe that the data folder can actually be written. A profile
+/// folder Pico cannot write means silent loss of history,
+/// bookmarks, settings and downloads state — startup stops with
+/// the real cause named instead.
+fn probe_data_dir_writable(dir: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("cannot create the folder: {e}"))?;
+    let probe = dir.join(".pico-write-probe");
+    std::fs::write(&probe, b"pico").map_err(|e| format!("cannot write in the folder: {e}"))?;
+    let _ = std::fs::remove_file(&probe);
+    Ok(())
+}
+
+/// Migration exclusion: two Pico processes launched together must
+/// not migrate the same legacy folder at once (one deleting the
+/// source under the other). The migrator holds `migration.lock`
+/// (pid + process start time); a second process waits while that
+/// holder is alive, then proceeds — by then migration is done and
+/// its own check finds nothing to do. A dead holder's lock is
+/// broken, as is a lock whose pid was recycled (the recorded
+/// start time no longer matches the live process wearing that
+/// pid). An empty or unreadable lock that is still FRESH counts
+/// as held — the holder may be between creating the file and
+/// writing its pid, and deleting it then would let both migrate.
+/// The wait is bounded (~30 s): migration is a folder copy, and
+/// a recycled pid or a wedged holder must never hang startup
+/// pre-UI for minutes; past the bound the launch proceeds
+/// unlocked and the migration's own verified-copy rules keep it
+/// safe.
+struct MigrationLock {
+    path: PathBuf,
+    held: bool,
+}
+
+impl Drop for MigrationLock {
+    fn drop(&mut self) {
+        if self.held {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// How long a second launch waits on a live migration holder
+/// before proceeding unlocked.
+const MIGRATION_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+/// An empty/unreadable lock younger than this is a holder
+/// mid-write, not a crashed holder's leftover.
+const MIGRATION_LOCK_FRESH_MS: u128 = 5_000;
+
+#[derive(Debug, PartialEq, Eq)]
+enum MigrationLockVerdict {
+    /// A live holder (or a fresh, still-unwritten lock): wait.
+    Held,
+    /// A dead/recycled holder or a stale unreadable lock:
+    /// delete it and claim.
+    Break,
+    /// This very process already holds it: proceed, and do
+    /// not delete the file on drop.
+    AlreadyOurs,
+}
+
+/// The lock decision, pure over the facts the caller read:
+/// the file's contents, its age, our pid + start time, and
+/// the recorded holder's liveness + start time.
+fn migration_lock_verdict(
+    content: Option<&str>,
+    age_ms: u128,
+    self_pid: u32,
+    self_start: Option<u64>,
+    holder_alive: bool,
+    holder_start: Option<u64>,
+) -> MigrationLockVerdict {
+    let parsed = content.and_then(|c| {
+        let mut parts = c.split_whitespace();
+        let pid = parts.next()?.parse::<u32>().ok()?;
+        let start = parts.next().and_then(|v| v.parse::<u64>().ok());
+        Some((pid, start))
+    });
+    let Some((pid, recorded_start)) = parsed else {
+        // Empty or unreadable: fresh means the holder has
+        // not finished writing its pid yet.
+        return if age_ms < MIGRATION_LOCK_FRESH_MS {
+            MigrationLockVerdict::Held
+        } else {
+            MigrationLockVerdict::Break
+        };
+    };
+    if pid == self_pid {
+        // Our own lock (a second acquire in this process), or
+        // a previous process whose pid was recycled to us —
+        // the start time tells them apart when both are known.
+        return match (recorded_start, self_start) {
+            (Some(recorded), Some(ours)) if recorded != ours => MigrationLockVerdict::Break,
+            _ => MigrationLockVerdict::AlreadyOurs,
+        };
+    }
+    if !holder_alive {
+        return MigrationLockVerdict::Break;
+    }
+    // Alive, but is it the process that wrote the lock? A
+    // start-time mismatch means the pid was recycled and the
+    // real holder is gone.
+    if let (Some(recorded), Some(live)) = (recorded_start, holder_start) {
+        if recorded != live {
+            return MigrationLockVerdict::Break;
+        }
+    }
+    MigrationLockVerdict::Held
+}
+
+fn acquire_migration_lock(dir: &Path) -> MigrationLock {
+    let path = dir.join("migration.lock");
+    let deadline = Instant::now() + MIGRATION_LOCK_WAIT;
+    let self_pid = std::process::id();
+    let self_start = process_start_time(self_pid);
+    loop {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut f) => {
+                use std::io::Write;
+                match self_start {
+                    Some(start) => {
+                        let _ = writeln!(f, "{self_pid} {start}");
+                    }
+                    None => {
+                        let _ = writeln!(f, "{self_pid}");
+                    }
+                }
+                return MigrationLock { path, held: true };
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let content = std::fs::read_to_string(&path).ok();
+                let age_ms = std::fs::metadata(&path)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .map_or(u128::MAX, |d| d.as_millis());
+                let holder_pid = content
+                    .as_deref()
+                    .and_then(|c| c.split_whitespace().next())
+                    .and_then(|v| v.parse::<u32>().ok());
+                let (holder_alive, holder_start) = match holder_pid {
+                    Some(pid) if pid != self_pid => {
+                        (process_is_alive(pid), process_start_time(pid))
+                    }
+                    _ => (false, None),
+                };
+                match migration_lock_verdict(
+                    content.as_deref(),
+                    age_ms,
+                    self_pid,
+                    self_start,
+                    holder_alive,
+                    holder_start,
+                ) {
+                    MigrationLockVerdict::Break => {
+                        let _ = std::fs::remove_file(&path);
+                        continue;
+                    }
+                    MigrationLockVerdict::AlreadyOurs => {
+                        return MigrationLock { path, held: false };
+                    }
+                    MigrationLockVerdict::Held => {}
+                }
+                if Instant::now() >= deadline {
+                    // Beyond any honest migration; proceed
+                    // unlocked rather than hang startup.
+                    log::error("migration: lock holder still present after 30s; proceeding");
+                    return MigrationLock { path, held: false };
+                }
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+            Err(_) => return MigrationLock { path, held: false },
+        }
+    }
+}
+
+#[cfg(windows)]
+fn process_is_alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: the handle is checked non-null and closed on every
+    // path; GetExitCodeProcess writes one u32.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let mut code = 0u32;
+        let ok = GetExitCodeProcess(handle, &mut code);
+        let _ = CloseHandle(handle);
+        ok != 0 && code == 259 // STILL_ACTIVE
+    }
+}
+
+#[cfg(not(windows))]
+fn process_is_alive(_pid: u32) -> bool {
+    false
+}
+
+/// A process's creation time as a raw FILETIME: pid + start
+/// time identifies one process across pid recycling. `None`
+/// when the process is gone or the query fails (the lock
+/// then falls back to pid-only liveness).
+#[cfg(windows)]
+fn process_start_time(pid: u32) -> Option<u64> {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    if pid == 0 {
+        return None;
+    }
+    // SAFETY: the handle is checked non-null and closed on
+    // every path; GetProcessTimes writes four FILETIMEs.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let mut creation: FILETIME = std::mem::zeroed();
+        let mut exit: FILETIME = std::mem::zeroed();
+        let mut kernel: FILETIME = std::mem::zeroed();
+        let mut user: FILETIME = std::mem::zeroed();
+        let ok = GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user);
+        let _ = CloseHandle(handle);
+        if ok == 0 {
+            return None;
+        }
+        Some((u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime))
+    }
+}
+
+#[cfg(not(windows))]
+fn process_start_time(_pid: u32) -> Option<u64> {
+    None
+}
+
+/// The origin key for per-site settings: scheme + host +
+/// non-default port, lowercased. Only http/https pages have
+/// one; internal and file pages return None.
+///
+/// Delegates to `core::addr::origin_key`, the ONE canonical
+/// origin spelling: default ports drop (`:443` on https, `:80`
+/// on http), the host lowercases, IPv6 brackets. The local
+/// copy that used to live here kept the authority verbatim,
+/// so `https://example.com:443/` and `https://example.com/`
+/// produced two different keys — a per-site zoom, Shield/Lite
+/// exemption or permission answer set on one spelling never
+/// matched the other. Every per-site map now keys on the same
+/// canonical string.
+fn origin_of(url: &str) -> Option<String> {
+    pico_core::core::addr::origin_key(url)
+}
+
+/// External protocols Pico hands to the OS: mail and phone
+/// links are dead clicks otherwise. The allowlist is exact
+/// — no other scheme ever reaches ShellExecute.
+fn is_external_protocol(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.starts_with("mailto:") || lower.starts_with("tel:")
+}
+
+#[cfg(windows)]
+fn open_external_protocol(url: &str) {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let wide: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+    let verb: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: both buffers are NUL-terminated and outlive the
+    // call; the URL passed the exact mailto:/tel: allowlist.
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            wide.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (result as isize) <= 32 {
+        log::error(&format!(
+            "external protocol handoff failed: {}",
+            redact_url(url)
+        ));
+    } else {
+        log::info(&format!("external protocol opened: {}", redact_url(url)));
+    }
+}
+
+#[cfg(not(windows))]
+fn open_external_protocol(_url: &str) {}
+
+/// Resolve the persisted theme mode to the effective
+/// light/dark: "system" follows the Windows app theme.
+fn effective_theme(mode: &str) -> &'static str {
+    match mode {
+        "dark" => "dark",
+        "system" if system_prefers_dark() => "dark",
+        "system" => "light",
+        _ => "light",
+    }
+}
+
+#[cfg(windows)]
+fn system_prefers_dark() -> bool {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+    };
+    let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut key: HKEY = std::ptr::null_mut();
+    // SAFETY: NUL-terminated buffers outlive the calls; the
+    // key is closed on every path that opened it.
+    unsafe {
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut key) != 0 {
+            return false;
+        }
+        let name: Vec<u16> = "AppsUseLightTheme"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut value: u32 = 1;
+        let mut len = 4u32;
+        let ok = RegQueryValueExW(
+            key,
+            name.as_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut value as *mut u32 as *mut u8,
+            &mut len,
+        ) == 0;
+        RegCloseKey(key);
+        ok && value == 0
+    }
+}
+
+#[cfg(not(windows))]
+fn system_prefers_dark() -> bool {
+    false
+}
+
+/// Address-bar security state for the site indicator.
+fn security_state(url: &str, internal: bool) -> &'static str {
+    if internal || url.starts_with("pico://") {
+        return "internal";
+    }
+    if url.starts_with("https://") {
+        "secure"
+    } else if url.starts_with("http://") {
+        let host = pico_core::core::shield::host_of(url).unwrap_or_default();
+        if host == "localhost" || host == "127.0.0.1" || host == "::1" {
+            "local"
+        } else {
+            "insecure"
+        }
+    } else if url.starts_with("file://") {
+        "local"
+    } else {
+        "internal"
+    }
+}
+
+/// The zoom ladder: standard steps, dir +1/-1 moves one
+/// rung, 0 resets. Off-ladder values (a stored factor from
+/// an older build) snap to the nearest rung first.
+fn zoom_step(current: f64, dir: i32) -> f64 {
+    const LADDER: &[f64] = &[
+        0.25, 0.33, 0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0, 5.0,
+    ];
+    if dir == 0 {
+        return 1.0;
+    }
+    let mut idx = 0usize;
+    let mut best = f64::MAX;
+    for (i, rung) in LADDER.iter().enumerate() {
+        let d = (rung - current).abs();
+        if d < best {
+            best = d;
+            idx = i;
+        }
+    }
+    let next = (idx as i32 + dir.signum()).clamp(0, LADDER.len() as i32 - 1);
+    LADDER[next as usize]
+}
+
+// ---------------------------------------------------------------------------
+// Permissions: remembered per origin, prompt for the sensitive
+// kinds, deny the rest. The memory + pending deferral live in
+// thread-locals: the request handler and the user's answer both
+// run on the UI thread, and COM objects never cross threads.
+// ---------------------------------------------------------------------------
+
+enum PermissionDecision {
+    Allow,
+    Deny,
+    Prompt(&'static str),
+}
+
+thread_local! {
+    static PERMISSION_MEMORY: std::cell::RefCell<std::collections::HashMap<(String, &'static str), bool>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn permission_label(kind: i32) -> Option<&'static str> {
+    // COREWEBVIEW2_PERMISSION_KIND values (vendored bindings).
+    match kind {
+        1 => Some("microphone"),
+        2 => Some("camera"),
+        3 => Some("location"),
+        4 => Some("notifications"),
+        _ => None,
+    }
+}
+
+fn permission_decision(kind: i32, origin: &str) -> PermissionDecision {
+    // Clipboard-read (6): paste is a user act; allow.
+    if kind == 6 {
+        return PermissionDecision::Allow;
+    }
+    let Some(label) = permission_label(kind) else {
+        return PermissionDecision::Deny;
+    };
+    if origin.is_empty() {
+        return PermissionDecision::Deny;
+    }
+    let remembered =
+        PERMISSION_MEMORY.with(|m| m.borrow().get(&(origin.to_string(), label)).copied());
+    match remembered {
+        Some(true) => PermissionDecision::Allow,
+        Some(false) => PermissionDecision::Deny,
+        None => PermissionDecision::Prompt(label),
+    }
+}
+
+fn remember_permission(origin: &str, label: &'static str, allow: bool) {
+    PERMISSION_MEMORY.with(|m| {
+        m.borrow_mut().insert((origin.to_string(), label), allow);
+    });
+}
+
+/// Drop every remembered permission answer for one origin
+/// (Clear site data): the site asks again next time, like
+/// its cookies and storage are gone. Returns how many
+/// answers were dropped.
+fn forget_permissions_for_origin(origin: &str) -> usize {
+    PERMISSION_MEMORY.with(|m| {
+        let mut map = m.borrow_mut();
+        let before = map.len();
+        map.retain(|(o, _), _| o != origin);
+        before - map.len()
+    })
+}
+
+fn permission_memory_snapshot() -> Vec<(String, String, bool)> {
+    PERMISSION_MEMORY.with(|m| {
+        let mut out: Vec<(String, String, bool)> = m
+            .borrow()
+            .iter()
+            .map(|((o, k), v)| (o.clone(), k.to_string(), *v))
+            .collect();
+        out.sort();
+        out
+    })
+}
+
+fn permission_memory_load(answers: &[(String, String, bool)]) {
+    PERMISSION_MEMORY.with(|m| {
+        let mut map = m.borrow_mut();
+        for (origin, kind, allow) in answers {
+            if let Some(label) = ["microphone", "camera", "location", "notifications"]
+                .into_iter()
+                .find(|l| l == kind)
+            {
+                map.insert((origin.clone(), label), *allow);
+            }
+        }
+    });
+}
+
+#[cfg(windows)]
+thread_local! {
+    static PENDING_PERMISSION: std::cell::RefCell<Option<(
+        u64,
+        webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2PermissionRequestedEventArgs,
+        webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Deferral,
+    )>> = const { std::cell::RefCell::new(None) };
+    static PERMISSION_TOKEN_SEQ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(windows)]
+fn stash_pending_permission(
+    args: webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2PermissionRequestedEventArgs,
+    deferral: webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Deferral,
+) -> u64 {
+    // A second prompt while one is pending: deny the older
+    // (its page gets an answer) and take the newer.
+    complete_pending_permission(false);
+    let token = PERMISSION_TOKEN_SEQ.with(|s| {
+        let next = s.get() + 1;
+        s.set(next);
+        next
+    });
+    PENDING_PERMISSION.with(|p| {
+        *p.borrow_mut() = Some((token, args, deferral));
+    });
+    token
+}
+
+#[cfg(windows)]
+fn complete_pending_permission(allow: bool) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_PERMISSION_STATE_ALLOW, COREWEBVIEW2_PERMISSION_STATE_DENY,
+    };
+    let pending = PENDING_PERMISSION.with(|p| p.borrow_mut().take());
+    if let Some((_token, args, deferral)) = pending {
+        // SAFETY: both objects were stashed on this thread by
+        // the request handler; SetState then Complete is the
+        // documented deferral sequence.
+        unsafe {
+            let _ = args.SetState(if allow {
+                COREWEBVIEW2_PERMISSION_STATE_ALLOW
+            } else {
+                COREWEBVIEW2_PERMISSION_STATE_DENY
+            });
+            let _ = deferral.Complete();
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn complete_pending_permission(_allow: bool) {}
+
+/// Complete the pending deferral ONLY when `token` is the
+/// one it was stashed under: a stale answer (the user
+/// clicked Allow on a prompt a newer request has since
+/// replaced) must never grant the newer request.
+#[cfg(windows)]
+fn complete_pending_permission_token(token: u64, allow: bool) -> bool {
+    let matched = PENDING_PERMISSION.with(|p| {
+        p.borrow()
+            .as_ref()
+            .is_some_and(|(pending_token, _, _)| *pending_token == token)
+    });
+    if matched {
+        complete_pending_permission(allow);
+    }
+    matched
+}
+
+#[cfg(not(windows))]
+fn complete_pending_permission_token(_token: u64, _allow: bool) -> bool {
+    true
+}
+
+/// Answer the showing permission prompt. The answer carries
+/// the prompt's token (the snapshot ships it, the chrome
+/// echoes it back); an answer whose token does not match
+/// the current prompt is stale — it named an older request
+/// — and completes nothing.
+fn answer_pending_permission(app: &mut App, allow: bool, token: Option<u64>) {
+    let Some(prompt_token) = app.permission_prompt.as_ref().map(|p| p.3) else {
+        return;
+    };
+    if token != Some(prompt_token) {
+        log::info("permission answer ignored (stale prompt token)");
+        return;
+    }
+    let Some((_tab, origin, kind, _token)) = app.permission_prompt.take() else {
+        return;
+    };
+    if let Some(label) = ["microphone", "camera", "location", "notifications"]
+        .into_iter()
+        .find(|l| *l == kind)
+    {
+        remember_permission(&origin, label, allow);
+    }
+    complete_pending_permission_token(prompt_token, allow);
+    log::info(&format!(
+        "permission {kind} for {}: {}",
+        redact_url(&origin),
+        if allow { "allowed" } else { "denied" }
+    ));
+    app.layout();
+    app.push_state(true);
+}
+
+// ---------------------------------------------------------------------------
+// Find / print / screenshot / reader / site data / exemptions.
+// Windows implementations ride the raw COM seams; non-Windows
+// twins keep the host build honest.
+// ---------------------------------------------------------------------------
+
+#[cfg(windows)]
+fn active_find(
+    app: &App,
+) -> Option<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Find> {
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_28;
+    use windows_core::Interface;
+    use wry::WebViewExtWindows;
+    let view = app.active_tab()?.view()?;
+    // SAFETY: cast + getter on the live core.
+    unsafe {
+        let core28: ICoreWebView2_28 = view.webview().cast().ok()?;
+        core28.Find().ok()
+    }
+}
+
+#[cfg(windows)]
+fn start_find_in_active(app: &mut App, query: &str) {
+    use webview2_com::FindStartCompletedHandler;
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment15;
+    use windows_core::Interface;
+    use wry::WebViewExtWindows;
+    let Some(view) = app.active_tab().and_then(|t| t.view()) else {
+        return;
+    };
+    let Some(find) = active_find(app) else {
+        // Older runtime: page-script fallback.
+        js_find(app, query, 0);
+        return;
+    };
+    // SAFETY: environment cast + options creation on live
+    // objects; the completion handler only logs.
+    unsafe {
+        let env15: Result<ICoreWebView2Environment15, _> = view.environment().cast();
+        let Ok(env15) = env15 else {
+            js_find(app, query, 0);
+            return;
+        };
+        let Ok(options) = env15.CreateFindOptions() else {
+            js_find(app, query, 0);
+            return;
+        };
+        let wide: Vec<u16> = query.encode_utf16().chain(std::iter::once(0)).collect();
+        let _ = options.SetFindTerm(windows_core::PCWSTR(wide.as_ptr()));
+        let _ = options.SetShouldHighlightAllMatches(true);
+        let _ = options.SetSuppressDefaultFindDialog(true);
+        let handler = FindStartCompletedHandler::create(Box::new(|_hr| Ok(())));
+        if find.Start(&options, &handler).is_err() {
+            js_find(app, query, 0);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn start_find_in_active(_app: &mut App, _query: &str) {}
+
+#[cfg(windows)]
+fn step_find_in_active(app: &mut App, dir: i32) {
+    if let Some(find) = active_find(app) {
+        // SAFETY: plain calls on the live Find object.
+        unsafe {
+            if dir >= 0 {
+                let _ = find.FindNext();
+            } else {
+                let _ = find.FindPrevious();
+            }
+        }
+    } else {
+        let query = app.find_query.clone();
+        js_find(app, &query, dir);
+    }
+}
+
+#[cfg(not(windows))]
+fn step_find_in_active(_app: &mut App, _dir: i32) {}
+
+#[cfg(windows)]
+fn stop_find_in_active(app: &App) {
+    if let Some(find) = active_find(app) {
+        // SAFETY: plain call on the live Find object.
+        unsafe {
+            let _ = find.Stop();
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn stop_find_in_active(_app: &App) {}
+
+/// Page-script find fallback for runtimes without the native
+/// Find API: window.find with direction; the count stays
+/// unknown (-1) and the bar says so honestly.
+#[cfg(windows)]
+fn js_find(app: &App, query: &str, dir: i32) {
+    let Some(view) = app.active_tab().and_then(|t| t.view()) else {
+        return;
+    };
+    let quoted = serde_json::to_string(query).unwrap_or_else(|_| "\"\"".to_string());
+    let backwards = if dir < 0 { "true" } else { "false" };
+    let _ = view.evaluate_script(&format!(
+        "window.find({quoted}, false, {backwards}, true, false, true, false)"
+    ));
+}
+
+#[cfg(windows)]
+fn print_active_view(app: &mut App) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2_16, COREWEBVIEW2_PRINT_DIALOG_KIND_BROWSER,
+    };
+    use windows_core::Interface;
+    use wry::WebViewExtWindows;
+    let Some(view) = app.active_tab().and_then(|t| t.view()) else {
+        return;
+    };
+    // SAFETY: cast + call on the live core.
+    let shown = unsafe {
+        match view.webview().cast::<ICoreWebView2_16>() {
+            Ok(core16) => core16
+                .ShowPrintUI(COREWEBVIEW2_PRINT_DIALOG_KIND_BROWSER)
+                .is_ok(),
+            Err(_) => false,
+        }
+    };
+    if !shown {
+        // Older runtime: the page's own print path.
+        let _ = view.evaluate_script("window.print()");
+    }
+}
+
+#[cfg(not(windows))]
+fn print_active_view(_app: &mut App) {}
+
+/// Screenshot the active page's viewport as PNG into the
+/// Downloads folder. CapturePreview writes into a memory
+/// stream; the completion handler reads it back through the
+/// IStream vtable (the typed stream type is unnameable from
+/// here — the neutered-response seam's pattern) and writes
+/// the file, then reports through the event loop.
+#[cfg(windows)]
+fn screenshot_active_view(app: &mut App) {
+    use webview2_com::CapturePreviewCompletedHandler;
+    use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG;
+    use windows_core::Interface;
+    use wry::WebViewExtWindows;
+
+    let Some(tab) = app.active_tab() else { return };
+    let Some(view) = tab.view() else { return };
+    let host = pico_core::core::shield::host_of(&tab.url).unwrap_or_else(|| "page".to_string());
+    let dir = pstore::user_downloads_dir().unwrap_or_else(pstore::pico_dir);
+    let proxy = app.proxy.clone();
+    // SAFETY: the stream is a fresh COM object whose
+    // reference we own; CapturePreview AddRefs what it keeps
+    // and the completion handler owns the read-back.
+    unsafe {
+        let raw = windows_sys::Win32::UI::Shell::SHCreateMemStream(std::ptr::null(), 0);
+        if raw.is_null() {
+            log::error("screenshot: SHCreateMemStream failed");
+            app.set_shell_notice("screenshot", "Screenshot failed");
+            return;
+        }
+        let stream_owner = windows_core::IUnknown::from_raw(raw);
+        let stream_ptr = stream_owner.as_raw() as usize;
+        let handler = CapturePreviewCompletedHandler::create(Box::new(move |hr| {
+            let name = if hr.is_ok() {
+                read_stream_bytes(stream_ptr as *mut core::ffi::c_void)
+                    .and_then(|bytes| write_screenshot_file(&dir, &host, &bytes))
+            } else {
+                // The capture failed: our stream reference
+                // still has to be released, or every failed
+                // screenshot leaks one COM object.
+                release_stream(stream_ptr as *mut core::ffi::c_void);
+                None
+            };
+            let _ = proxy.send_event(UserEvent::ScreenshotDone { name });
+            Ok(())
+        }));
+        let core = view.webview();
+        let hr = (windows_core::Interface::vtable(&core).CapturePreview)(
+            windows_core::Interface::as_raw(&core),
+            COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
+            stream_owner.as_raw(),
+            windows_core::Interface::as_raw(&handler),
+        );
+        // Keep our reference until the completion fires: the
+        // handler reads through the raw pointer, so ownership
+        // transfers to a leaked-until-completion box the
+        // handler drops. (CapturePreview also holds its own
+        // reference; ours keeps the object alive for the
+        // read-back even if it releases early.)
+        if hr.is_err() {
+            // A synchronous refusal means the completion
+            // handler will not fire, so the reference is
+            // still ours to drop — forgetting it here would
+            // leak the stream on every refused capture.
+            drop(stream_owner);
+            log::error("screenshot: CapturePreview refused");
+            app.set_shell_notice("screenshot", "Screenshot failed");
+            return;
+        }
+        std::mem::forget(stream_owner);
+    }
+}
+
+#[cfg(not(windows))]
+fn screenshot_active_view(_app: &mut App) {}
+
+/// Release one IStream reference through its vtable (the
+/// screenshot seam's ownership ends here on the paths that
+/// never read the stream back).
+#[cfg(windows)]
+fn release_stream(stream: *mut core::ffi::c_void) {
+    type ReleaseFn = unsafe extern "system" fn(*mut core::ffi::c_void) -> u32;
+    if stream.is_null() {
+        return;
+    }
+    // SAFETY: stream is the live IStream from the screenshot
+    // seam; slot 2 of the vtable is IUnknown::Release.
+    unsafe {
+        let vtbl = *(stream as *const *const usize);
+        let release: ReleaseFn = std::mem::transmute(*vtbl.add(2));
+        release(stream);
+    }
+}
+
+/// Read an IStream's full contents through its vtable:
+/// Seek to end for the size, Seek back, Read in chunks.
+/// Releases the stream afterwards (the screenshot seam's
+/// ownership transfer ends here).
+#[cfg(windows)]
+fn read_stream_bytes(stream: *mut core::ffi::c_void) -> Option<Vec<u8>> {
+    // IStream vtable after IUnknown's three slots:
+    // Read, Write, Seek, SetSize, CopyTo, Commit, Revert,
+    // LockRegion, UnlockRegion, Stat, Clone.
+    type ReadFn = unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        *mut core::ffi::c_void,
+        u32,
+        *mut u32,
+    ) -> windows_core::HRESULT;
+    type SeekFn = unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        i64,
+        u32,
+        *mut u64,
+    ) -> windows_core::HRESULT;
+    type ReleaseFn = unsafe extern "system" fn(*mut core::ffi::c_void) -> u32;
+    if stream.is_null() {
+        return None;
+    }
+    // SAFETY: stream is the live IStream from the screenshot
+    // seam; vtable slots follow the documented IStream
+    // layout; buffers are sized from the Seek-reported
+    // length and clamped.
+    unsafe {
+        let vtbl = *(stream as *const *const usize);
+        let release: ReleaseFn = std::mem::transmute(*vtbl.add(2));
+        let read: ReadFn = std::mem::transmute(*vtbl.add(3));
+        let seek: SeekFn = std::mem::transmute(*vtbl.add(5));
+        let mut size: u64 = 0;
+        // STREAM_SEEK_END = 2, STREAM_SEEK_SET = 0.
+        let ok = seek(stream, 0, 2, &mut size).is_ok()
+            && seek(stream, 0, 0, std::ptr::null_mut()).is_ok();
+        let mut out = Vec::new();
+        if ok && size > 0 && size <= 64 * 1024 * 1024 {
+            out.reserve(size as usize);
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                let mut got: u32 = 0;
+                let hr = read(
+                    stream,
+                    buf.as_mut_ptr() as *mut core::ffi::c_void,
+                    buf.len() as u32,
+                    &mut got,
+                );
+                if hr.is_err() || got == 0 {
+                    break;
+                }
+                out.extend_from_slice(&buf[..got as usize]);
+                if out.len() as u64 >= size {
+                    break;
+                }
+            }
+        }
+        release(stream);
+        if out.is_empty() {
+            None
+        } else {
+            Some(out)
+        }
+    }
+}
+
+fn write_screenshot_file(dir: &Path, host: &str, bytes: &[u8]) -> Option<String> {
+    let stamp = screenshot_stamp(wall_now_ms());
+    let safe_host: String = host
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(48)
+        .collect();
+    for n in 0..100 {
+        let name = if n == 0 {
+            format!("pico-{safe_host}-{stamp}.png")
+        } else {
+            format!("pico-{safe_host}-{stamp}-{n}.png")
+        };
+        let path = dir.join(&name);
+        if path.exists() {
+            continue;
+        }
+        match std::fs::write(&path, bytes) {
+            Ok(()) => return Some(name),
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+/// YYYYMMDD-HHMMSS in UTC from unix milliseconds (civil-date
+/// conversion, no dependency).
+fn screenshot_stamp(ms: u64) -> String {
+    let secs = (ms / 1000) as i64;
+    let days = secs.div_euclid(86_400);
+    let tod = secs.rem_euclid(86_400);
+    let (h, mi, s) = (tod / 3600, (tod % 3600) / 60, tod % 60);
+    // Howard Hinnant's civil_from_days.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}{m:02}{d:02}-{h:02}{mi:02}{s:02}")
+}
+
+/// Reader mode: a page-script overlay that lifts the main
+/// article text into a clean column. Toggling again (or
+/// Esc, or the close pill) removes it. Colors come from
+/// the active palette's derived tokens (core::themes) so
+/// the overlay wears Pico's own design — raised card on
+/// the surface, --r-xl radius, dual shadow, accent links,
+/// Segoe UI stack — in whichever palette + mode is live.
+/// Inline styles only: this is injected into a web page.
+fn reader_toggle_active(app: &mut App) {
+    let Some(tab) = app.active_tab() else { return };
+    if tab.is_start || tab.is_downloads || tab.is_history {
+        app.set_shell_notice("reader", "Reader works on web pages");
+        return;
+    }
+    let Some(view) = tab.view() else { return };
+    let dark = effective_theme(&app.persist.theme) == "dark";
+    let palette = pico_core::core::themes::palette_by_id(&app.persist.theme_id)
+        .unwrap_or(&pico_core::core::themes::PALETTES[0]);
+    let tokens = pico_core::core::themes::derive(palette, dark);
+    let tok = |name: &str, fallback: &str| {
+        pico_core::core::themes::token(&tokens, name)
+            .unwrap_or(fallback)
+            .to_string()
+    };
+    let bg = tok("--bg", "#14181d");
+    let raised = tok("--raised", "#1d232b");
+    let text = tok("--text", "#e8e6e1");
+    let muted = tok("--muted", "#9aa3ad");
+    let accent = tok("--accent", "#7fb069");
+    let shadow_dark = tok("--shadow-dark", "rgba(0,0,0,0.5)");
+    let shadow_light = tok("--shadow-light", "rgba(255,255,255,0.08)");
+    let inset = tok("--inset-line", "rgba(255,255,255,0.12)");
+    let script = format!(
+        r#"(function() {{
+  var old = document.getElementById('pico-reader');
+  if (old) {{ old.remove(); return; }}
+  var src = document.querySelector('article') || document.querySelector('main') || document.body;
+  if (!src) return;
+  var clone = src.cloneNode(true);
+  clone.querySelectorAll('script,style,nav,aside,footer,header,form,iframe,video,button,input,select,textarea,svg,noscript').forEach(function(n) {{ n.remove(); }});
+  var wrap = document.createElement('div');
+  wrap.id = 'pico-reader';
+  wrap.setAttribute('style', 'position:fixed;inset:0;z-index:2147483647;overflow:auto;background:{bg};color:{text};font-family:"Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;');
+  var col = document.createElement('div');
+  col.setAttribute('style', 'max-width:760px;margin:40px auto 72px;padding:44px 52px 56px;background:{raised};border:1px solid {inset};border-radius:18px;box-shadow:0 18px 50px {shadow_dark},0 2px 10px {shadow_dark},inset 0 1px 0 {shadow_light};font-size:17.5px;line-height:1.7;');
+  var meta = document.createElement('div');
+  meta.textContent = location.hostname;
+  meta.setAttribute('style', 'color:{accent};font-size:12.5px;font-weight:600;letter-spacing:0.08em;text-transform:uppercase;margin-bottom:14px;');
+  var title = document.createElement('h1');
+  title.textContent = document.title || '';
+  title.setAttribute('style', 'font-size:31px;line-height:1.22;font-weight:650;letter-spacing:-0.01em;margin:0 0 26px;color:{text};');
+  col.appendChild(meta);
+  col.appendChild(title);
+  var body = document.createElement('div');
+  body.innerHTML = clone.innerHTML;
+  body.querySelectorAll('*').forEach(function(n) {{
+    n.removeAttribute('style'); n.removeAttribute('class'); n.removeAttribute('id');
+    var t = n.tagName;
+    if (t === 'IMG') {{ n.setAttribute('style', 'max-width:100%;height:auto;border-radius:14px;margin:14px 0;'); }}
+    else if (t === 'A') {{ n.setAttribute('style', 'color:{accent};text-decoration:none;border-bottom:1px solid {inset};'); }}
+    else if (t === 'H1' || t === 'H2') {{ n.setAttribute('style', 'font-size:23px;line-height:1.3;font-weight:650;margin:34px 0 12px;color:{text};'); }}
+    else if (t === 'H3' || t === 'H4') {{ n.setAttribute('style', 'font-size:18.5px;line-height:1.35;font-weight:650;margin:26px 0 10px;color:{text};'); }}
+    else if (t === 'P') {{ n.setAttribute('style', 'margin:0 0 16px;'); }}
+    else if (t === 'BLOCKQUOTE') {{ n.setAttribute('style', 'margin:20px 0;padding:4px 0 4px 18px;border-left:3px solid {accent};color:{muted};'); }}
+    else if (t === 'CODE') {{ n.setAttribute('style', 'font-family:Consolas,"Cascadia Mono",monospace;font-size:0.88em;background:{bg};border:1px solid {inset};border-radius:6px;padding:1px 5px;'); }}
+    else if (t === 'PRE') {{ n.setAttribute('style', 'font-family:Consolas,"Cascadia Mono",monospace;font-size:13.5px;line-height:1.55;background:{bg};border:1px solid {inset};border-radius:14px;padding:16px 18px;overflow:auto;margin:18px 0;'); }}
+    else if (t === 'TABLE') {{ n.setAttribute('style', 'border-collapse:collapse;width:100%;margin:18px 0;font-size:15px;'); }}
+    else if (t === 'TH' || t === 'TD') {{ n.setAttribute('style', 'border:1px solid {inset};padding:8px 12px;text-align:left;'); }}
+    else if (t === 'HR') {{ n.setAttribute('style', 'border:none;border-top:1px solid {inset};margin:30px 0;'); }}
+    else if (t === 'FIGCAPTION' || t === 'SMALL') {{ n.setAttribute('style', 'color:{muted};font-size:13.5px;'); }}
+    else if (t === 'LI') {{ n.setAttribute('style', 'margin:0 0 8px;'); }}
+  }});
+  col.appendChild(body);
+  var hint = document.createElement('div');
+  hint.textContent = 'Reader · Esc or Ctrl+Shift+R to close';
+  hint.setAttribute('style', 'margin-top:38px;padding-top:16px;border-top:1px solid {inset};color:{muted};font-size:12.5px;');
+  col.appendChild(hint);
+  var close = document.createElement('button');
+  close.textContent = '✕';
+  close.setAttribute('aria-label', 'Close reader');
+  close.setAttribute('style', 'position:fixed;top:18px;right:22px;width:36px;height:36px;border-radius:999px;border:1px solid {inset};background:{raised};color:{muted};font-size:15px;cursor:pointer;box-shadow:0 6px 18px {shadow_dark};');
+  close.onclick = function() {{ wrap.remove(); }};
+  wrap.appendChild(col);
+  wrap.appendChild(close);
+  document.documentElement.appendChild(wrap);
+  wrap.scrollTop = 0;
+  var onKey = function(e) {{
+    if (e.key === 'Escape') {{ wrap.remove(); document.removeEventListener('keydown', onKey, true); }}
+  }};
+  document.addEventListener('keydown', onKey, true);
+}})()"#
+    );
+    let _ = view.evaluate_script(&script);
+}
+
+/// Clear cookies + web storage for the active origin only.
+/// The vendored SDK has no per-site browsing-data API, so
+/// this deletes the origin's cookies through the cookie
+/// manager (GetCookies → DeleteCookie each) and clears
+/// local/session storage in the page. IndexedDB and cache
+/// storage are not reachable per-site here — the notice
+/// says what was cleared, honestly.
+#[cfg(windows)]
+fn clear_active_site_data(app: &mut App) {
+    use webview2_com::GetCookiesCompletedHandler;
+    use webview2_com::Microsoft::Web::WebView2::Win32::{ICoreWebView2Profile5, ICoreWebView2_13};
+    use windows_core::Interface;
+    use wry::WebViewExtWindows;
+    let Some(tab) = app.active_tab() else { return };
+    let Some(origin) = origin_of(&tab.url) else {
+        app.set_shell_notice("site", "No site data for this page");
+        return;
+    };
+    let Some(view) = tab.view() else { return };
+    let _ = view.evaluate_script(
+        "try{localStorage.clear()}catch(e){} try{sessionStorage.clear()}catch(e){}",
+    );
+    // SAFETY: profile/cookie-manager getters on live objects
+    // (the download-cookie seam's chain); the completion
+    // handler deletes each listed cookie.
+    let started = unsafe {
+        let chain = (|| -> Result<_, String> {
+            let core13 = view
+                .webview()
+                .cast::<ICoreWebView2_13>()
+                .map_err(|e| e.to_string())?;
+            let profile = core13.Profile().map_err(|e| e.to_string())?;
+            let profile5 = profile
+                .cast::<ICoreWebView2Profile5>()
+                .map_err(|e| e.to_string())?;
+            profile5.CookieManager().map_err(|e| e.to_string())
+        })();
+        match chain {
+            Ok(manager) => {
+                let manager2 = manager.clone();
+                let handler =
+                    GetCookiesCompletedHandler::create(Box::new(move |error_code, cookies| {
+                        if error_code.is_ok() {
+                            if let Some(list) = cookies {
+                                // SAFETY: list + entries valid
+                                // for this callback (the outer
+                                // unsafe block covers this).
+                                let mut count: u32 = 0;
+                                if list.Count(&mut count).is_ok() {
+                                    for i in 0..count {
+                                        if let Ok(cookie) = list.GetValueAtIndex(i) {
+                                            let _ = manager2.DeleteCookie(&cookie);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Ok(())
+                    }));
+                let wide: Vec<u16> = origin.encode_utf16().chain(std::iter::once(0)).collect();
+                manager
+                    .GetCookies(windows_core::PCWSTR(wide.as_ptr()), &handler)
+                    .is_ok()
+            }
+            Err(_) => false,
+        }
+    };
+    if started {
+        // Remembered permission answers for the origin go
+        // too, and the removal persists through the ordinary
+        // state save (which snapshots the permission memory).
+        let forgotten = forget_permissions_for_origin(&origin);
+        if forgotten > 0 {
+            app.save_state();
+        }
+        log::info(&format!(
+            "site cookies + storage cleared for {} ({forgotten} permission answers forgotten)",
+            redact_url(&origin)
+        ));
+        app.set_shell_notice_success(
+            "site",
+            "Cookies, local/session storage and permission answers cleared; \
+             IndexedDB and cache untouched",
+        );
+    } else {
+        app.set_shell_notice("site", "Could not clear site data");
+    }
+}
+
+#[cfg(not(windows))]
+fn clear_active_site_data(_app: &mut App) {}
+
+/// Per-site Shield/Lite exemption toggle for the active
+/// origin. The exemption sets live on the runtimes (the
+/// request handler consults them per request) and persist
+/// in state.json.
+#[cfg(windows)]
+fn set_tab_muted(app: &App, tab_id: u64, muted: bool) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_8;
+    use windows_core::Interface;
+    use wry::WebViewExtWindows;
+    let Some(view) = app
+        .tabs
+        .iter()
+        .find(|t| t.id == tab_id)
+        .and_then(|t| t.view())
+    else {
+        return;
+    };
+    // SAFETY: cast + call on the live core.
+    unsafe {
+        if let Ok(core8) = view.webview().cast::<ICoreWebView2_8>() {
+            let _ = core8.SetIsMuted(muted);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn set_tab_muted(_app: &App, _tab_id: u64, _muted: bool) {}
+
+fn toggle_site_exemption(app: &mut App, shield: bool) {
+    let Some(tab) = app.active_tab() else { return };
+    let Some(origin) = origin_of(&tab.url) else {
+        app.set_shell_notice("site", "Per-site toggles work on web pages");
+        return;
+    };
+    let now_off = if shield {
+        app.shield.toggle_site_exemption(&origin)
+    } else {
+        app.lite.toggle_site_exemption(&origin)
+    };
+    log::info(&format!(
+        "{} {} for {}",
+        if shield { "shield" } else { "lite" },
+        if now_off { "off" } else { "on" },
+        redact_url(&origin)
+    ));
+    app.save_state();
+    app.push_state(true);
 }
 
 /// Set the system clipboard's Unicode text: the
@@ -1537,20 +2937,42 @@ fn split_https_url(url: &str) -> Option<(String, u16, String)> {
 /// while streaming — a response is never buffered past
 /// `max_bytes`. Returns the body or a short log-safe error
 /// (status codes and OS error numbers only).
+/// WinHTTP error code -> plain words for the log and the
+/// Shield status detail. Codes are the documented
+/// ERROR_WINHTTP_* values; anything unmapped keeps its
+/// number so a report is still diagnosable.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn winhttp_error_words(code: u32) -> String {
+    let words = match code {
+        12002 => "timed out",
+        12005 => "invalid URL",
+        12007 => "could not resolve host name",
+        12017 => "request cancelled",
+        12029 => "could not connect",
+        12030 => "connection error",
+        12031 => "connection reset",
+        12152 => "invalid server response",
+        12175 => "TLS/certificate error",
+        _ => return format!("network error {code}"),
+    };
+    format!("{words} (winhttp error {code})")
+}
+
+/// The list-download GET with a bytes-so-far progress callback
+/// (called as body chunks land), so a multi-megabyte list
+/// on a ~300 kbps link shows movement instead of looking
+/// stuck for minutes.
 #[cfg(windows)]
-fn winhttp_get(url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+fn winhttp_get_progress(
+    url: &str,
+    max_bytes: usize,
+    on_progress: &dyn Fn(u64),
+) -> Result<Vec<u8>, String> {
     use windows_sys::Win32::Foundation::GetLastError;
     use windows_sys::Win32::Networking::WinHttp::*;
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
-    fn last_err(what: &str) -> String {
-        // SAFETY: GetLastError is a thread-local read with no
-        // preconditions; it is called immediately after the
-        // failed WinHTTP call, before anything can reset it.
-        let code = unsafe { GetLastError() };
-        format!("{what} (winhttp error {code})")
     }
 
     let mut current = url.to_string();
@@ -1558,6 +2980,16 @@ fn winhttp_get(url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
     loop {
         let (host, port, path) =
             split_https_url(&current).ok_or_else(|| format!("not an https URL: {current}"))?;
+        // Stage + host + plain words: "receiving from
+        // raw.githubusercontent.com: timed out (winhttp
+        // error 12002)" — the exact failure, readable in
+        // pico.log and the Shield tooltip. GetLastError is
+        // a thread-local read with no preconditions; it is
+        // called immediately after the failed WinHTTP call.
+        let last_err = |stage: &str| -> String {
+            let code = unsafe { GetLastError() };
+            format!("{stage} {host}: {}", winhttp_error_words(code))
+        };
         let host_w = wide(&host);
         let path_w = wide(&path);
         let ua_w = wide(&format!("Pico/{DISPLAY_VERSION}"));
@@ -1568,19 +3000,50 @@ fn winhttp_get(url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
         // iteration; null optional parameters are the documented
         // "none/default" values.
         let (status, location, body) = unsafe {
-            let session = WinHttpHandle(WinHttpOpen(
+            // AUTOMATIC_PROXY (WinHTTP on Windows 8.1+)
+            // honors the user's Windows Settings (WinINET)
+            // proxy + WPAD — the proxy a VPN/filtering app
+            // actually sets. DEFAULT_PROXY reads only the
+            // separate WinHTTP registry config, so a user
+            // behind a system proxy got direct connections
+            // that simply failed. Fall back to
+            // DEFAULT_PROXY if AUTOMATIC will not open.
+            let mut session = WinHttpHandle(WinHttpOpen(
                 ua_w.as_ptr(),
-                WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                 std::ptr::null(),
                 std::ptr::null(),
                 0,
             ));
             if session.0.is_null() {
-                return Err(last_err("WinHttpOpen failed"));
+                session = WinHttpHandle(WinHttpOpen(
+                    ua_w.as_ptr(),
+                    WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    0,
+                ));
             }
-            if WinHttpSetTimeouts(session.0, 10_000, 10_000, 15_000, 15_000) == 0 {
-                return Err(last_err("WinHttpSetTimeouts failed"));
+            if session.0.is_null() {
+                return Err(last_err("opening session for"));
             }
+            // Stall-based timeouts, generous on purpose:
+            // the lists are multi-megabyte and a ~300 kbps
+            // or filtered connection delivers them slowly
+            // but alive. WinHTTP's receive timeout is a
+            // per-wait stall limit, not a total budget, so
+            // 60 s only kills a transfer that has truly
+            // stopped; resolve/connect get 30 s for slow
+            // DNS and filtered routes. (The old 10/10/15/15
+            // killed slow-but-alive downloads.)
+            if WinHttpSetTimeouts(session.0, 30_000, 30_000, 30_000, 60_000) == 0 {
+                return Err(last_err("setting timeouts for"));
+            }
+            // Setting the decompression option makes
+            // WinHTTP send Accept-Encoding: gzip, deflate
+            // and transparently inflate — on a slow link
+            // the lists arrive at a fraction of raw size.
+            // TLS is SChannel's defaults, left alone.
             let decomp: u32 = WINHTTP_DECOMPRESSION_FLAG_GZIP | WINHTTP_DECOMPRESSION_FLAG_DEFLATE;
             if WinHttpSetOption(
                 session.0,
@@ -1589,11 +3052,11 @@ fn winhttp_get(url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
                 4,
             ) == 0
             {
-                return Err(last_err("WinHttpSetOption(decompression) failed"));
+                return Err(last_err("setting decompression for"));
             }
             let connect = WinHttpHandle(WinHttpConnect(session.0, host_w.as_ptr(), port, 0));
             if connect.0.is_null() {
-                return Err(last_err("WinHttpConnect failed"));
+                return Err(last_err("connecting to"));
             }
             let verb_w = wide("GET");
             let request = WinHttpHandle(WinHttpOpenRequest(
@@ -1606,7 +3069,7 @@ fn winhttp_get(url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
                 WINHTTP_FLAG_SECURE,
             ));
             if request.0.is_null() {
-                return Err(last_err("WinHttpOpenRequest failed"));
+                return Err(last_err("opening request to"));
             }
             // Redirects are followed manually (see the doc
             // comment): switch WinHTTP's own following off.
@@ -1618,13 +3081,13 @@ fn winhttp_get(url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
                 4,
             ) == 0
             {
-                return Err(last_err("WinHttpSetOption(redirect policy) failed"));
+                return Err(last_err("setting redirect policy for"));
             }
             if WinHttpSendRequest(request.0, std::ptr::null(), 0, std::ptr::null(), 0, 0, 0) == 0 {
-                return Err(last_err("WinHttpSendRequest failed"));
+                return Err(last_err("sending request to"));
             }
             if WinHttpReceiveResponse(request.0, std::ptr::null_mut()) == 0 {
-                return Err(last_err("WinHttpReceiveResponse failed"));
+                return Err(last_err("waiting for response from"));
             }
             let mut status: u32 = 0;
             let mut status_len: u32 = 4;
@@ -1637,7 +3100,7 @@ fn winhttp_get(url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
                 std::ptr::null_mut(),
             ) == 0
             {
-                return Err(last_err("WinHttpQueryHeaders(status) failed"));
+                return Err(last_err("reading status from"));
             }
             if (300..400).contains(&status) {
                 // Two-call sizing for the Location string.
@@ -1665,7 +3128,7 @@ fn winhttp_get(url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
                     std::ptr::null_mut(),
                 ) == 0
                 {
-                    return Err(last_err("WinHttpQueryHeaders(location) failed"));
+                    return Err(last_err("reading redirect from"));
                 }
                 let loc = String::from_utf16_lossy(&buf)
                     .trim_end_matches('\0')
@@ -1677,7 +3140,7 @@ fn winhttp_get(url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
                 loop {
                     let mut avail: u32 = 0;
                     if WinHttpQueryDataAvailable(request.0, &mut avail) == 0 {
-                        return Err(last_err("WinHttpQueryDataAvailable failed"));
+                        return Err(last_err("receiving from"));
                     }
                     if avail == 0 {
                         break;
@@ -1691,12 +3154,13 @@ fn winhttp_get(url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
                         &mut read,
                     ) == 0
                     {
-                        return Err(last_err("WinHttpReadData failed"));
+                        return Err(last_err("receiving from"));
                     }
                     if read == 0 {
                         break;
                     }
                     body.extend_from_slice(&chunk[..read as usize]);
+                    on_progress(body.len() as u64);
                     if body.len() > max_bytes {
                         return Err("response exceeds the size cap".to_string());
                     }
@@ -1741,8 +3205,8 @@ fn winhttp_get(url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
     }
 }
 
-/// Enumerate this PC's unicast IPv4 addresses for Teleport
-/// (RESEARCH_v25.md §b): `GetAdaptersAddresses` with the two-call
+/// Enumerate this PC's unicast IPv4 addresses for Teleport:
+/// `GetAdaptersAddresses` with the two-call
 /// sizing pattern. Only each address and its adapter's up/down
 /// state are read — names/descriptions are never touched, and
 /// nothing here is logged. The pure choice among candidates is
@@ -1947,6 +3411,7 @@ enum UserEvent {
     NewWindow {
         tab: u64,
         url: String,
+        user_initiated: bool,
     },
     /// Decided centrally by `pico_core::core::action::dispatch`
     /// in `on_start_action` — the handlers that produce this
@@ -2117,6 +3582,14 @@ enum UserEvent {
     DownloadNoticeExpired {
         seq: u64,
     },
+    /// A coalesced state.json save is due: the one-shot timer
+    /// armed by `App::save_state` fired, so the pending write
+    /// lands even if the user went idle and no further shell
+    /// beat arrives. Carries the arm's sequence so a superseded
+    /// timer is a no-op.
+    StateSaveDue {
+        seq: u64,
+    },
     DroppedPaths(Vec<PathBuf>),
     ServicesUpdated(ScanOutcome),
     /// A view's presentation proof arrived: the
@@ -2227,6 +3700,65 @@ enum UserEvent {
     /// and selects the address input — the same end state
     /// as the chrome document's own Ctrl+L handler.
     FocusAddressShortcut,
+    /// Find-in-page counts changed on a tab (native Find
+    /// events): the arm mirrors them into the find bar when
+    /// the tab is active and the bar is open.
+    FindCounts {
+        tab: u64,
+        count: i64,
+        active: i64,
+    },
+    /// A permission request arrived (camera/microphone/
+    /// geolocation/notifications): the deferral is held in
+    /// the shared pending slot; the arm shows the prompt.
+    PermissionRequested {
+        tab: u64,
+        origin: String,
+        kind: String,
+        token: u64,
+    },
+    /// HTML5 element fullscreen changed on a tab.
+    ElementFullscreen {
+        tab: u64,
+        on: bool,
+    },
+    /// Screenshot capture finished: the arm shows the
+    /// notice (name only, never a full path in the log).
+    ScreenshotDone {
+        name: Option<String>,
+    },
+    /// Shell chords forwarded from content focus (the chrome
+    /// document handles the same chords when it has focus).
+    FindShortcut,
+    ZoomShortcut {
+        dir: i32,
+    },
+    FullscreenShortcut,
+    TabSearchShortcut,
+    PrintShortcut,
+    ScreenshotShortcut,
+    SwitchTabIndex {
+        index: usize,
+    },
+    CycleTabPage {
+        dir: i32,
+    },
+    NewWindowShortcut,
+    CloseWindowShortcut,
+    ReaderShortcut,
+    /// Ctrl+U was pressed while a CONTENT webview held
+    /// focus: the accelerator registration forwards it;
+    /// the arm opens the active page's source in a new
+    /// tab, the context menu's View Page Source action.
+    ViewSourceShortcut,
+    OpenFileShortcut,
+    BookmarksShortcut,
+    /// Context-menu Search Selection: the selected text
+    /// arrived from the page; the arm searches it in a new
+    /// tab.
+    SearchSelection {
+        text: String,
+    },
     /// Chrome handshake watchdog: fired ~2.5 s after a
     /// chrome WebView of generation `gen` was created. If that
     /// generation never sent its `ready` command, the chrome is
@@ -2245,6 +3777,10 @@ enum UserEvent {
     /// event only lets the app push the cosmetic script into
     /// pages that loaded before it existed and refresh the shell.
     ShieldReady,
+    /// The acquire thread moved the shieldLists status
+    /// (downloading progress, partial install, per-list
+    /// failure): refresh the shell snapshot.
+    ShieldListsChanged,
     /// One request was blocked: the counters already
     /// moved in the shared runtime; this only refreshes the
     /// shell's chip (signature-gated, so floods cost nothing).
@@ -2357,6 +3893,22 @@ struct Tab {
     /// lists finished compiling (or while the Shield was off)
     /// get the script pushed per load instead.
     doc_start_script: bool,
+    /// The Shield document-script generation this view
+    /// carries at document start (0 = none). Registration is
+    /// permanent and async, so this is the dedupe record:
+    /// when a newer generation installs (partial lists
+    /// completing), views still on an older one get the new
+    /// script registered too, and its generation wrapper
+    /// disarms the older payload in each future document.
+    /// `doc_start_script` keeps governing the load-finish
+    /// push, which stays as the belt to registration's braces.
+    shield_doc_start_gen: u64,
+    /// True when this view carries the Lite play gate as a
+    /// document-start script — built with Lite on, or
+    /// registered late when Lite was toggled on. Dedupes the
+    /// permanent registration; the load-finish gate push runs
+    /// regardless (it is the re-arm/heal path).
+    lite_doc_start_script: bool,
     /// Whether a CommitStart has been applied for the document
     /// currently loading.
     commit_started: bool,
@@ -2440,6 +3992,12 @@ struct Tab {
     /// delayed real hide arms with the sequence at hide
     /// time; any later show or hide supersedes the arm.
     vis_seq: u64,
+    /// Pinned tabs sit at the strip's left, compact, and
+    /// survive close-others; they restore with the session.
+    pinned: bool,
+    /// This tab's audio is muted (the tab menu's toggle,
+    /// applied through the WebView2 mute control).
+    muted: bool,
 }
 
 impl Tab {
@@ -2633,13 +4191,16 @@ struct App {
     /// `close_tab` under the new-Pico credential screen
     /// (`core::tabcmd`), and consumed by the reopen paths
     /// (Ctrl+Shift+T, the tab menu's Reopen Closed Tab row).
-    /// /F11: the shell notice — a one-line user message
-    /// riding the snapshot to the chrome's existing toast
-    /// pill (the downloads toast element), for refusals that
-    /// otherwise change nothing visible (tab cap, bookmark
-    /// cap). (seq, kind, text): kind distinguishes the
-    /// refusal ("tab-cap" / "bookmark-cap").
-    shell_notice: Option<(u64, String, String)>,
+    /// The shell notice — a one-line user message riding
+    /// the snapshot to the chrome's existing toast pill
+    /// (the downloads toast element), for refusals and
+    /// confirmations that otherwise change nothing visible
+    /// (tab cap, bookmark cap, an answer copied).
+    /// (seq, kind, text, success): kind distinguishes the
+    /// message ("tab-cap" / "bookmark-cap" / …) and
+    /// `success` keeps confirmations from wearing the
+    /// warning face refusals get.
+    shell_notice: Option<(u64, String, String, bool)>,
     shell_notice_seq: u64,
     /// Whether a Shield engine is actually installed (lists
     /// compiled). The snapshot carries it so the chrome can
@@ -2648,7 +4209,24 @@ struct App {
     /// ShieldReady events (sent only on an actual install —
     /// and re-sent by the retry loop when one lands).
     shield_available: bool,
+    /// Shared shieldLists status cell (acquire thread
+    /// writes, snapshot reads).
+    shield_lists: ShieldListsCell,
     closed_tabs: tabcmd::ClosedTabStack,
+    /// Stable ids for the closed-tab stack's entries,
+    /// oldest first — parallel to the stack (same length,
+    /// same order). Tab search's rows name an entry by id,
+    /// so a click reopens the row that was clicked, never
+    /// whatever sits on top of the stack by then.
+    closed_tab_ids: Vec<u64>,
+    next_closed_tab_id: u64,
+    /// The Shield document script currently installed: a
+    /// content hash + the generation counter that bumps
+    /// whenever the hash changes (a partial engine's script
+    /// giving way to the full set's). Views record the
+    /// generation they carry (`Tab::shield_doc_start_gen`).
+    shield_script_hash: u64,
+    shield_script_gen: u64,
     /// One-shot suppression of the closed-tab record:
     /// set by `open_tab_in_new_pico`
     /// immediately before its MoveAndClose `close_tab` —
@@ -2804,6 +4382,59 @@ struct App {
     /// it equals the marker; a load without userinfo clears
     /// the tab's marker.
     userinfo_adopt: std::sync::Arc<Mutex<std::collections::HashMap<u64, String>>>,
+    /// Find-in-page state: the bar's open flag, the current
+    /// query, and the last match count the engine reported
+    /// (-1 = unknown yet). The bar is a chrome overlay like
+    /// the panels; closing it stops the find session.
+    find_open: bool,
+    find_query: String,
+    find_count: i64,
+    find_active: i64,
+    /// Per-origin zoom factors (origin → factor), persisted
+    /// in state.json; 1.0 entries are never stored.
+    zoom_by_origin: std::collections::HashMap<String, f64>,
+    /// Tab search overlay (Ctrl+Shift+A) open flag.
+    tab_search_open: bool,
+    /// Site panel (the address-bar site indicator's popover)
+    /// open flag.
+    site_panel_open: bool,
+    /// A pending permission prompt: (tab, origin, kind
+    /// label, deferral token). One at a time; a second
+    /// request while one shows is denied by default.
+    permission_prompt: Option<(u64, String, String, u64)>,
+    /// The window is in F11 fullscreen: geometry capture is
+    /// suspended so the fullscreen rect never becomes the
+    /// restored window size.
+    fullscreen: bool,
+    /// Session snapshot save coalescing: dirty flag + last
+    /// write time (the nav store's pattern).
+    session_dirty: bool,
+    session_last_save_ms: u64,
+    /// Coalesced state.json saves: `save_state` marks the
+    /// store dirty and writes at most once per
+    /// [`STATE_SAVE_COALESCE_MS`]; `state_dirty` is the
+    /// pending-write flag and `state_last_save_ms` the wall
+    /// time of the last completed write. A full state save is
+    /// a load-merge-write with an fsync and a durable replace,
+    /// so calling it on every keystroke of a zoom ladder (or
+    /// every recents push) was a disk round-trip per step.
+    /// Flush points: the coalesce window expiring on any later
+    /// shell beat, and the clean-exit paths (which force
+    /// the write via `flush_state_save_forced`, so mutations
+    /// that never mark dirty — geometry, permission answers,
+    /// stats — still reach disk).
+    state_dirty: bool,
+    state_last_save_ms: u64,
+    /// The sequence of the armed `StateSaveDue` one-shot timer
+    /// (0 = none armed). A timer whose sequence no longer
+    /// matches is a superseded arm and does nothing.
+    state_save_arm_seq: u64,
+    /// The last blocked popup's URL, openable from the
+    /// notice click.
+    blocked_popup_url: Option<String>,
+    /// Window fullscreen is owned by an HTML5 element
+    /// (video), not F11.
+    element_fullscreen: bool,
 }
 
 /// The Teleport payload as the chrome consumes it: the
@@ -2833,6 +4464,8 @@ struct TabSnap {
     /// `Tab::proc_failed`); the chrome reuses the failed-tab
     /// visual language for it.
     proc_failed: bool,
+    pinned: bool,
+    muted: bool,
 }
 
 /// One palette as the chrome's picker consumes it: the
@@ -2931,14 +4564,17 @@ fn ctx_menu_h_for(items: &[pico_core::core::ctxmenu::CtxItem]) -> f64 {
     layout::ctx_menu_h(rows, seps)
 }
 
-/// /F11: one shell notice as the chrome consumes it —
-/// rendered into the existing downloads toast pill.
+/// One shell notice as the chrome consumes it — rendered
+/// into the existing downloads toast pill. `success`
+/// confirmations render with a check, never the warning
+/// triangle refusals get.
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 struct ShellNoticeSnap {
     seq: u64,
     kind: String,
     text: String,
+    success: bool,
 }
 
 #[derive(Serialize)]
@@ -2947,6 +4583,11 @@ struct Snap {
     tabs: Vec<TabSnap>,
     active: u64,
     theme: String,
+    /// The stored theme preference ("light" / "dark" /
+    /// "system"), beside the effective `theme`: the theme
+    /// button's tooltip names the state a click actually
+    /// moves to, which the effective mode alone cannot say.
+    theme_pref: String,
     /// The active palette id + the picker catalogue and
     /// the picker's open state.
     palette: String,
@@ -2982,9 +4623,12 @@ struct Snap {
     /// Shield state: on/off, requests blocked this
     /// session, and the active tab's own count.
     shield_on: bool,
-    /// A Shield engine is actually installed.
+    /// A Shield engine is actually installed (partial
+    /// coverage included).
     shield_available: bool,
-    /// /F11: the shell notice (see `App::shell_notice`), when one
+    /// Filter-list coverage: {state, have, total, detail}.
+    shield_lists: ShieldListsSnap,
+    /// The shell notice (see `App::shell_notice`), when one
     /// is showing.
     shell_notice: Option<ShellNoticeSnap>,
     blocked_total: u64,
@@ -2999,6 +4643,59 @@ struct Snap {
     /// chrome focuses the address input and selects its text.
     focus_addr: bool,
     version: &'static str,
+    /// Find bar state.
+    find_open: bool,
+    find_count: i64,
+    find_active: i64,
+    /// Active tab zoom factor (1.0 = 100%).
+    zoom: f64,
+    tab_search_open: bool,
+    /// Recently closed tabs for tab search (title + url).
+    closed_tabs: Vec<ClosedTabSnap>,
+    site_panel_open: bool,
+    /// Site panel facts for the active origin.
+    site: Option<SiteSnap>,
+    /// Pending permission prompt (origin + kind label).
+    permission: Option<PermissionSnap>,
+    /// Address-bar security state: "secure" | "insecure" |
+    /// "local" | "internal".
+    security: &'static str,
+    fullscreen: bool,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct ClosedTabSnap {
+    /// The entry's stable id: a tab-search row click sends
+    /// it back (`reopen_closed_at`) and reopens THIS entry.
+    id: u64,
+    title: String,
+    url: String,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct SiteSnap {
+    origin: String,
+    shield_off: bool,
+    lite_off: bool,
+    /// Honest Lite video state for the active tab, in plain
+    /// words ("" = Lite off/exempt here, the static hint
+    /// stands): the site panel shows whether this page's
+    /// video bytes are allowed or previews are blocked.
+    lite_video: &'static str,
+    zoom: f64,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct PermissionSnap {
+    origin: String,
+    kind: String,
+    /// The prompt's token: the chrome echoes it with its
+    /// answer, and only a matching token completes the
+    /// pending request.
+    token: u64,
 }
 
 /// Convert a core device-pixel rect into a wry bounds rect. Physical
@@ -3016,20 +4713,96 @@ fn phys_to_rect(r: layout::PhysRect) -> Rect {
 /// the search is by flag, not position, so a broken
 /// invariant degrades to "no spare" instead of corrupting
 /// a real tab.
+/// FNV-1a over the Shield document script: the identity a
+/// generation is keyed on. (Not a security hash — it only
+/// has to notice that a newly installed engine's script
+/// differs from the one views already carry.)
+fn shield_script_hash(script: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in script.bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Wrap one generation of the Shield document script. A
+/// view can carry several generations at document start
+/// (registration is permanent; a partial engine's script
+/// cannot be unregistered when the full set installs), and
+/// they run in registration order — oldest first. The
+/// wrapper makes the newest win: an older generation
+/// arriving after a newer one has run stands down, and a
+/// newer generation resets the cosmetic/scriptlet install
+/// guards the older payload set, so its own (fuller) data
+/// installs instead of no-oping behind them. The collapse
+/// layer's guard is deliberately NOT reset — that runtime
+/// is the same constant in every generation. Same
+/// generation re-runs pass through: the inner guards
+/// decide, which is what the Shield toggle's re-arm
+/// (cosmetic flag reset by the off path) relies on.
+fn wrapped_shield_script(gen: u64, script: &str) -> String {
+    format!(
+        "(function(){{var g=window.__picoShieldGen||0;if(g>{gen})return;         if(g<{gen}){{window.__picoShieldGen={gen};         window.__picoShieldCosmetic=0;window.__picoShieldScriptlets=0;}}\n{script}\n}})();"
+    )
+}
+
+/// The generation of `script` against the stored hash:
+/// a changed script bumps the generation, an identical one
+/// keeps it. Free-standing so callers holding a disjoint
+/// field borrow (the web-context builder, a tab) can still
+/// ask.
+fn shield_generation(stored_hash: &mut u64, stored_gen: &mut u64, script: &str) -> u64 {
+    let hash = shield_script_hash(script);
+    if hash != *stored_hash {
+        *stored_hash = hash;
+        *stored_gen += 1;
+    }
+    *stored_gen
+}
+
 fn parked_index(tabs: &[Tab]) -> Option<usize> {
     tabs.iter().position(|t| t.parked)
 }
 
 impl App {
-    /// /F11: show a one-line shell notice through the
-    /// chrome's existing toast pill and force the push (a
-    /// refusal changes nothing else in the snapshot, so an
-    /// unforced push would be signature-gated away — the
-    /// stale-gate mechanism itself).
+    /// Show a one-line shell notice through the chrome's
+    /// existing toast pill and force the push (a refusal
+    /// changes nothing else in the snapshot, so an unforced
+    /// push would be signature-gated away — the stale-gate
+    /// mechanism itself).
     fn set_shell_notice(&mut self, kind: &str, text: &str) {
+        self.set_shell_notice_toned(kind, text, false);
+    }
+
+    /// The confirmation twin: same pill, success face (a
+    /// check, no warning triangle).
+    fn set_shell_notice_success(&mut self, kind: &str, text: &str) {
+        self.set_shell_notice_toned(kind, text, true);
+    }
+
+    fn set_shell_notice_toned(&mut self, kind: &str, text: &str, success: bool) {
         self.shell_notice_seq += 1;
-        self.shell_notice = Some((self.shell_notice_seq, kind.to_string(), text.to_string()));
+        self.shell_notice = Some((
+            self.shell_notice_seq,
+            kind.to_string(),
+            text.to_string(),
+            success,
+        ));
         self.push_state(true);
+    }
+
+    /// The generation of `script`, bumping the counter when
+    /// its content differs from the last script seen: a
+    /// partial engine's document script and the full set's
+    /// are different generations, and views still carrying
+    /// the older one are owed the newer registration.
+    fn shield_generation(&mut self, script: &str) -> u64 {
+        shield_generation(
+            &mut self.shield_script_hash,
+            &mut self.shield_script_gen,
+            script,
+        )
     }
 
     /// The dismiss verb's handler; the kind-scoped variant
@@ -3170,6 +4943,18 @@ impl App {
         if self.tab_menu.take().is_some() {
             changed = true;
         }
+        if self.tab_search_open {
+            self.tab_search_open = false;
+            changed = true;
+        }
+        if self.site_panel_open {
+            self.site_panel_open = false;
+            changed = true;
+        }
+        // The find bar and permission prompt do NOT ride
+        // the funnel: find survives page clicks (the user
+        // steps matches while reading), and a permission
+        // prompt must be answered, not clicked away.
         let notice_open = self.dl_notice_open();
         if changed {
             self.layout();
@@ -3178,6 +4963,311 @@ impl App {
         if changed || notice_open {
             self.push_state(false);
         }
+    }
+
+    // -----------------------------------------------------------------
+    // Shell verbs: find, zoom, fullscreen, print, screenshot,
+    // reader, permissions, site data, address answers.
+    // -----------------------------------------------------------------
+
+    fn open_find(&mut self) {
+        self.close_all_panels();
+        self.find_open = true;
+        // Reopening with a retained query re-runs it: the
+        // bar must never show a query whose search was
+        // stopped when the bar last closed (or whose counts
+        // belong to another tab or page).
+        if !self.find_query.is_empty() {
+            self.find_count = -1;
+            self.find_active = -1;
+            let query = self.find_query.clone();
+            start_find_in_active(self, &query);
+        }
+        self.layout();
+        self.push_state(true);
+        let _ = self.chrome.focus();
+    }
+
+    /// Reset the find counts and, when the bar is open with
+    /// a retained query, re-run it against the now-active
+    /// page: counts from another tab or document must never
+    /// sit beside the query as if they were current.
+    fn refresh_find_for_active(&mut self) {
+        self.find_count = -1;
+        self.find_active = -1;
+        if self.find_open && !self.find_query.is_empty() {
+            let query = self.find_query.clone();
+            start_find_in_active(self, &query);
+        }
+    }
+
+    fn close_find(&mut self) {
+        if self.find_open {
+            self.find_open = false;
+            self.find_count = -1;
+            self.find_active = -1;
+            stop_find_in_active(self);
+            self.layout();
+            self.push_state(true);
+            self.focus_active_view();
+        }
+    }
+
+    fn run_find(&mut self, text: &str) {
+        let query: String = text.chars().take(512).collect();
+        if query != self.find_query {
+            // A new query starts with no counts: the old
+            // query's matches are not this query's.
+            self.find_count = -1;
+            self.find_active = -1;
+        }
+        self.find_query = query;
+        if self.find_query.is_empty() {
+            self.find_count = -1;
+            self.find_active = -1;
+            stop_find_in_active(self);
+            self.push_state(true);
+            return;
+        }
+        start_find_in_active(self, &self.find_query.clone());
+        self.push_state(true);
+    }
+
+    fn step_find(&mut self, dir: i32) {
+        if self.find_query.is_empty() {
+            return;
+        }
+        step_find_in_active(self, dir);
+    }
+
+    fn zoom_active(&mut self, dir: i32) {
+        let Some(tab) = self.active_tab() else { return };
+        // Zoom is recorded per origin; a page with no origin
+        // (internal, file) has nowhere to record it, and
+        // zooming the view anyway left it zoomed forever
+        // while the indicator read 100%. Refuse, visibly.
+        let Some(origin) = origin_of(&tab.url) else {
+            self.set_shell_notice("zoom", "Zoom works on web pages");
+            return;
+        };
+        let current = self.zoom_by_origin.get(&origin).copied().unwrap_or(1.0);
+        let next = zoom_step(current, dir);
+        if (next - 1.0).abs() < f64::EPSILON {
+            self.zoom_by_origin.remove(&origin);
+        } else {
+            self.zoom_by_origin.insert(origin, next);
+        }
+        self.persist_zoom();
+        if let Some(view) = self.active_tab().and_then(|t| t.view()) {
+            let _ = view.zoom(next);
+        }
+        self.push_state(true);
+    }
+
+    /// The active tab's effective zoom (for the indicator).
+    fn active_zoom(&self) -> f64 {
+        self.active_tab()
+            .and_then(|t| origin_of(&t.url))
+            .and_then(|o| self.zoom_by_origin.get(&o).copied())
+            .unwrap_or(1.0)
+    }
+
+    /// Apply the stored zoom for a tab's current origin.
+    /// Called on activation and after commits, so a tab
+    /// navigating to a zoomed origin lands zoomed.
+    fn apply_zoom_for_tab(&self, tab_id: u64) {
+        let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) else {
+            return;
+        };
+        let factor = origin_of(&tab.url)
+            .and_then(|o| self.zoom_by_origin.get(&o).copied())
+            .unwrap_or(1.0);
+        if let Some(view) = tab.view() {
+            let _ = view.zoom(factor);
+        }
+    }
+
+    fn persist_zoom(&mut self) {
+        self.save_state();
+    }
+
+    fn toggle_fullscreen(&mut self) {
+        use tao::window::Fullscreen;
+        if self.fullscreen {
+            self.window.set_fullscreen(None);
+            self.fullscreen = false;
+        } else {
+            // Capture the windowed geometry first; while
+            // fullscreen, capture_geometry is suspended so
+            // the fullscreen rect never becomes the restore
+            // size.
+            self.capture_geometry();
+            self.window
+                .set_fullscreen(Some(Fullscreen::Borderless(None)));
+            self.fullscreen = true;
+        }
+        self.layout();
+        self.push_state(true);
+    }
+
+    fn print_active(&mut self) {
+        print_active_view(self);
+    }
+
+    fn screenshot_active(&mut self) {
+        screenshot_active_view(self);
+    }
+
+    fn toggle_site_shield(&mut self) {
+        toggle_site_exemption(self, true);
+    }
+
+    fn toggle_site_lite(&mut self) {
+        toggle_site_exemption(self, false);
+    }
+
+    fn toggle_reader(&mut self) {
+        reader_toggle_active(self);
+    }
+
+    fn answer_permission(&mut self, allow: bool, token: Option<u64>) {
+        answer_pending_permission(self, allow, token);
+    }
+
+    /// View Page Source for the active tab (Ctrl+U in both
+    /// focus worlds, the context menu's row): the source
+    /// opens in a new tab, web pages only.
+    fn view_source_active(&mut self) {
+        let Some(tab) = self.active_tab() else { return };
+        let url = tab.url.clone();
+        if is_web_url(&url) {
+            self.open_new_tab(Some(&format!("view-source:{url}")));
+        } else {
+            self.set_shell_notice("source", "View source works on web pages");
+        }
+    }
+
+    /// The one clean-exit flush every exit arm runs (the
+    /// window close button, Ctrl+Shift+W, the OS close
+    /// request): pause downloads and persist their progress,
+    /// capture geometry, record visits still pending their
+    /// verdict, then write session, state and nav — nothing
+    /// a clean exit can lose, in one place so the arms
+    /// cannot drift apart again.
+    fn exit_flush(&mut self) {
+        self.dl.backend().0.pause_all_and_persist();
+        self.capture_geometry();
+        for idx in 0..self.tabs.len() {
+            for rec in self.tabs[idx].pending_visit.flush_all() {
+                self.record_visit_and_title(idx, &rec.url, rec.typed, None);
+            }
+        }
+        self.save_session_now();
+        self.flush_state_save_forced();
+        self.flush_nav_save();
+    }
+
+    fn clear_site_data(&mut self) {
+        clear_active_site_data(self);
+    }
+
+    fn copy_answer(&mut self, query: &str) {
+        // Recompute from the query: the chrome names the
+        // question, never the clipboard text.
+        if let Some(answer) = pico_core::core::answer::local_answer(query) {
+            match clipboard_set_text(&answer.text) {
+                Ok(()) => self.set_shell_notice_success("answer", "Answer copied"),
+                Err(why) => {
+                    log::error(&format!("answer copy failed: {why}"));
+                    self.set_shell_notice("answer", "Could not copy the answer");
+                }
+            }
+        }
+    }
+
+    fn focus_active_view(&self) {
+        if let Some(view) = self.active_tab().and_then(|t| t.view()) {
+            let _ = view.focus();
+        }
+    }
+
+    /// Ctrl+1..8 jump to that tab; Ctrl+9 is the last tab
+    /// (the standard convention).
+    fn switch_tab_index(&mut self, index: usize) {
+        let ids = self.real_tab_ids();
+        if ids.is_empty() {
+            return;
+        }
+        let pos = if index >= 8 {
+            ids.len() - 1
+        } else {
+            index.min(ids.len() - 1)
+        };
+        let id = ids[pos];
+        self.activate(id, true);
+    }
+
+    /// Ctrl+N: a new Pico window (a new process, like Move
+    /// to New Window — one window per process by design).
+    fn open_new_window(&mut self) {
+        match std::env::current_exe() {
+            Ok(exe) => match std::process::Command::new(&exe).spawn() {
+                Ok(_child) => log::info("new window spawned"),
+                Err(e) => {
+                    log::error(&format!("new window spawn failed: {e}"));
+                    self.set_shell_notice("window", "Could not open a new window");
+                }
+            },
+            Err(e) => log::error(&format!("new window: current_exe failed: {e}")),
+        }
+    }
+
+    /// Ctrl+Shift+O: bookmarks live on the start page; open
+    /// (or focus) a start tab.
+    fn open_bookmarks(&mut self) {
+        self.go_home();
+    }
+
+    /// Persist the open-tab session snapshot now (clean
+    /// exit + coalesced saves). Secret-screened by the
+    /// session model; atomic write.
+    fn save_session_now(&mut self) {
+        let tabs: Vec<(String, String, bool)> = self
+            .tabs
+            .iter()
+            .filter(|t| !t.parked)
+            .map(|t| {
+                (
+                    if t.is_start {
+                        START_URL.to_string()
+                    } else {
+                        t.url.clone()
+                    },
+                    t.title.clone(),
+                    t.pinned,
+                )
+            })
+            .collect();
+        let active_pos = self
+            .tabs
+            .iter()
+            .filter(|t| !t.parked)
+            .position(|t| t.id == self.active)
+            .unwrap_or(0);
+        let snapshot =
+            pico_core::core::session::screened_snapshot(&tabs, active_pos, wall_now_ms());
+        let path = pico_core::core::session::session_path();
+        if let Err(e) = pico_core::core::session::save_session(&path, &snapshot) {
+            log::error(&format!("session save failed: {e}"));
+        }
+        self.session_dirty = false;
+        self.session_last_save_ms = wall_now_ms();
+    }
+
+    /// Mark the session dirty; push_state's cadence writes
+    /// it (the nav store's coalescing pattern).
+    fn mark_session_dirty(&mut self) {
+        self.session_dirty = true;
     }
 
     /// A content page's context-menu request arrived:
@@ -3349,6 +5439,79 @@ impl App {
                     }
                 }
             }
+            "open_link_background" => {
+                if let Some(u) = &state.target.link_url {
+                    if is_web_url(u) {
+                        let u = u.clone();
+                        self.open_new_tab_mode(Some(&u), true);
+                    }
+                }
+            }
+            "bookmark_link" => {
+                if let Some(u) = state.target.link_url.clone() {
+                    if is_web_url(&u) && !self.nav.is_bookmarked(&u) {
+                        self.nav.toggle_bookmark(&u, "", wall_now_ms());
+                        self.nav_rev += 1;
+                        self.save_nav();
+                        self.push_nav_to_start_tabs(false);
+                        self.set_shell_notice_success("bookmark", "Link bookmarked");
+                    }
+                }
+            }
+            "search_selection" => {
+                if let Some(v) = find_view(&self.tabs, stored_tab) {
+                    let proxy = self.proxy.clone();
+                    let _ = v.evaluate_script_with_callback(
+                        "String(window.getSelection ? window.getSelection().toString() : '').slice(0, 512)",
+                        move |result| {
+                            if let Ok(text) = serde_json::from_str::<String>(&result) {
+                                let text = text.trim().to_string();
+                                if !text.is_empty() {
+                                    let _ = proxy.send_event(UserEvent::SearchSelection { text });
+                                }
+                            }
+                        },
+                    );
+                }
+            }
+            "media_play_pause" | "media_mute" | "media_loop" | "media_pip" => {
+                if let Some(v) = find_view(&self.tabs, stored_tab) {
+                    let script = match id {
+                        "media_play_pause" => {
+                            "(function(){var m=document.querySelector('video,audio');if(m){m.paused?m.play():m.pause();}})()"
+                        }
+                        "media_mute" => {
+                            "(function(){var m=document.querySelector('video,audio');if(m){m.muted=!m.muted;}})()"
+                        }
+                        "media_loop" => {
+                            "(function(){var m=document.querySelector('video,audio');if(m){m.loop=!m.loop;}})()"
+                        }
+                        _ => {
+                            "(function(){var m=document.querySelector('video');if(m&&m.requestPictureInPicture){m.requestPictureInPicture().catch(function(){});}})()"
+                        }
+                    };
+                    let _ = v.evaluate_script(script);
+                }
+            }
+            "save_media" => {
+                if let Some(u) = state.target.source_url.clone() {
+                    self.on_download_starting(state.tab, u, String::new(), true);
+                }
+            }
+            "copy_page_url" => {
+                let _ = clipboard_set_text(&state.target.page_url);
+            }
+            "view_source" => {
+                let url = state.target.page_url.clone();
+                if is_web_url(&url) {
+                    self.open_new_tab(Some(&format!("view-source:{url}")));
+                }
+            }
+            // (Ctrl+U reaches the same open through
+            // `view_source_active`.)
+            "print_page" => self.print_active(),
+            "screenshot_page" => self.screenshot_active(),
+            "reader_mode" => self.toggle_reader(),
             "inspect" => {
                 if let Some(v) = find_view(&self.tabs, stored_tab) {
                     v.open_devtools();
@@ -3400,6 +5563,14 @@ impl App {
                 scale,
                 layout::ctx_menu_extra(state.y, menu_h),
             )
+        } else if self.permission_prompt.is_some() {
+            layout::chrome_rect_with_extra(size.width, size.height, scale, layout::permission_h())
+        } else if self.tab_search_open {
+            layout::chrome_rect_with_extra(size.width, size.height, scale, layout::tab_search_h())
+        } else if self.site_panel_open {
+            layout::chrome_rect_with_extra(size.width, size.height, scale, layout::site_panel_h())
+        } else if self.find_open {
+            layout::chrome_rect_with_extra(size.width, size.height, scale, layout::find_bar_h())
         } else if self.downloads_panel_open {
             layout::chrome_rect_with_extra(size.width, size.height, scale, self.dl_popover_h())
         } else if self.suggest_open {
@@ -3569,7 +5740,6 @@ impl App {
         let load_proxy = proxy.clone();
         let title_proxy = proxy.clone();
         let drop_proxy = proxy.clone();
-        let win_proxy = proxy.clone();
         let note_proxy = proxy.clone();
         let action_proxy = proxy.clone();
         let download_proxy = proxy;
@@ -3601,7 +5771,10 @@ impl App {
             // Explicit themed background: before the
             // page paints — and if it ever fails to — the surface is
             // the theme color, never unpainted black.
-            .with_background_color(theme_bg_rgba(&self.persist.theme_id, &self.persist.theme))
+            .with_background_color(theme_bg_rgba(
+                &self.persist.theme_id,
+                effective_theme(&self.persist.theme),
+            ))
             .with_custom_protocol("pico".to_string(), protocol)
             .with_initialization_script_for_main_only(NAV_OBSERVER_SCRIPT, true)
             .with_ipc_handler(move |request: Request<String>| {
@@ -3886,19 +6059,11 @@ impl App {
                 // dropped file:// itself.
                 true
             })
-            // Sign-in flows and window.open: the
-            // handler forwards the target undecided; the event
-            // loop takes the pure routing decision in
-            // `core::addr::route_new_window`. Deny here only stops
-            // WebView2 from spawning its own window — the tab, when
-            // the decision allows one, is created by the event arm.
-            .with_new_window_req_handler(move |url, _features| {
-                let _ = win_proxy.send_event(UserEvent::NewWindow {
-                    tab: id,
-                    url: normalize_pico_url(&url),
-                });
-                NewWindowResponse::Deny
-            })
+            // Sign-in flows and window.open ride the raw
+            // NewWindowRequested registration
+            // (attach_new_window), which also reads
+            // IsUserInitiated for the popup policy. No wry
+            // handler here: two handlers would race.
             .with_devtools(true)
             .with_bounds(rect)
             .with_visible(false);
@@ -3909,7 +6074,7 @@ impl App {
         #[cfg(windows)]
         let builder = {
             use wry::WebViewBuilderExtWindows;
-            builder.with_additional_browser_args(pico_core::core::media::PICO_BROWSER_ARGS)
+            builder.with_additional_browser_args(browser_args())
         };
         // Share ONE WebView2 environment across all views:
         // without this, wry mints a fresh
@@ -3936,7 +6101,15 @@ impl App {
         let builder = if self.shield.on.load(std::sync::atomic::Ordering::Relaxed) {
             match self.shield.document_script() {
                 Some(script) => {
-                    builder.with_initialization_script_for_main_only(script.as_str(), false)
+                    let gen = shield_generation(
+                        &mut self.shield_script_hash,
+                        &mut self.shield_script_gen,
+                        &script,
+                    );
+                    builder.with_initialization_script_for_main_only(
+                        wrapped_shield_script(gen, &script),
+                        false,
+                    )
                 }
                 None => builder,
             }
@@ -3972,6 +6145,10 @@ impl App {
         attach_nav_candidate(&view, id, self.proxy.clone());
         attach_favicon(&view, id, self.proxy.clone());
         attach_context_menu(&view, id, self.proxy.clone());
+        attach_new_window(&view, id, self.proxy.clone());
+        attach_find_counts(&view, id, self.proxy.clone());
+        attach_permissions(&view, id, self.proxy.clone());
+        attach_element_fullscreen(&view, id, self.proxy.clone());
         attach_media_probe(&view, id, self.probe_budget.clone(), self.stats.clone());
         attach_shield(
             &view,
@@ -4031,6 +6208,17 @@ impl App {
         // build_content_view applies;
         let doc_start_script = self.shield.on.load(std::sync::atomic::Ordering::Relaxed)
             && self.shield.document_script().is_some();
+        let shield_doc_start_gen = if doc_start_script {
+            match self.shield.document_script() {
+                Some(script) => self.shield_generation(&script),
+                None => 0,
+            }
+        } else {
+            0
+        };
+        // Same build-time fact for the Lite gate (same
+        // predicate build_content_view applies).
+        let lite_doc_start_script = self.lite.on.load(std::sync::atomic::Ordering::Relaxed);
         // A new tab's initial load is
         // shell-initiated — record the expectation BEFORE the
         // view is built (the navigation handler fires for the
@@ -4090,6 +6278,8 @@ impl App {
             hist: TabHistory::new(),
             last_load_start: Some(Instant::now()),
             doc_start_script,
+            shield_doc_start_gen,
+            lite_doc_start_script,
             commit_started: false,
             adopted: false,
             pending_visit: navstore::PendingVisit::new(),
@@ -4102,6 +6292,8 @@ impl App {
             hwnd_shown: false,
             presented_once: false,
             vis_seq: 0,
+            pinned: false,
+            muted: false,
         };
         match self.tabs.iter().position(|t| t.parked) {
             Some(parked_at) => self.tabs.insert(parked_at, new_tab),
@@ -4141,6 +6333,15 @@ impl App {
         let is_start = self.tabs[idx].is_start;
         match self.build_content_view(id, &url, is_start) {
             Ok(v) => {
+                // Computed before the tab borrow below.
+                let shield_gen = if self.shield.on.load(std::sync::atomic::Ordering::Relaxed) {
+                    match self.shield.document_script() {
+                        Some(script) => self.shield_generation(&script),
+                        None => 0,
+                    }
+                } else {
+                    0
+                };
                 let tab = &mut self.tabs[idx];
                 tab.view = Some(v);
                 tab.failed = None;
@@ -4163,6 +6364,11 @@ impl App {
                 tab.last_load_start = Some(Instant::now());
                 tab.doc_start_script = self.shield.on.load(std::sync::atomic::Ordering::Relaxed)
                     && self.shield.document_script().is_some();
+                // A rebuilt view is a new registration
+                // surface: its document-start facts are the
+                // build-time predicates, nothing carried over.
+                tab.shield_doc_start_gen = if tab.doc_start_script { shield_gen } else { 0 };
+                tab.lite_doc_start_script = self.lite.on.load(std::sync::atomic::Ordering::Relaxed);
                 log::info(&format!("tab {id} webview created on retry"));
             }
             Err(why) => {
@@ -4172,6 +6378,15 @@ impl App {
                     self.retire_others_for_viewless_active();
                 }
             }
+        }
+        // A rebuilt view starts unmuted at 100%: the tab's
+        // recorded mute and its origin's zoom reapply, or
+        // the rebuild silently un-mutes a muted tab and
+        // drops its zoom while the strip still claims both.
+        if self.tabs[idx].view.is_some() {
+            let muted = self.tabs[idx].muted;
+            set_tab_muted(self, id, muted);
+            self.apply_zoom_for_tab(id);
         }
         let is_active = self.active == id;
         if is_active {
@@ -4252,6 +6467,8 @@ impl App {
         if !self.tabs.iter().any(|t| t.id == id) {
             return;
         }
+        self.mark_session_dirty();
+        self.apply_zoom_for_tab(id);
         // A Teleport payload belongs to the tab it was computed
         // for: switching tabs invalidates it, and the
         // chrome closes the panel on the active-tab change.
@@ -4289,7 +6506,13 @@ impl App {
                 t.reveal_pending = false;
             }
         }
+        let switched = id != self.active;
         self.active = id;
+        if switched {
+            // The find bar's counts belong to the tab being
+            // left; the retained query re-runs on this one.
+            self.refresh_find_for_active();
+        }
         // Layout FIRST: the active view's bounds are
         // correct before anything is shown, so the frame the
         // compositor presents is already at its final rect.
@@ -4376,6 +6599,14 @@ impl App {
                 None
             }
         };
+        // A permission prompt raised by the dying tab dies
+        // with it, denied: leaving it up would let an Allow
+        // answer a request whose page no longer exists.
+        if self.permission_prompt.as_ref().map(|p| p.0) == Some(id) {
+            self.permission_prompt = None;
+            complete_pending_permission(false);
+            self.layout();
+        }
         let was_active = self.active == id;
         self.shield.forget_tab(id);
         self.lite.clear_chosen(id);
@@ -4448,6 +6679,13 @@ impl App {
         let removed = self.tabs.remove(idx);
         if let Some(entry) = closed_entry {
             self.closed_tabs.push(entry);
+            self.closed_tab_ids.push(self.next_closed_tab_id);
+            self.next_closed_tab_id += 1;
+            // The stack evicts its oldest past the cap; the
+            // id list evicts in step, staying parallel.
+            while self.closed_tab_ids.len() > self.closed_tabs.len() {
+                self.closed_tab_ids.remove(0);
+            }
         }
         if removed.root_held {
             if let Some(r) = removed.root_id {
@@ -4764,11 +7002,13 @@ impl App {
         };
         self.close_all_panels();
         let plan = tabcmd::new_pico_plan(&self.new_pico_facts(&self.tabs[idx]));
-        let items = tabcmd::tab_menu_items(
+        let items = tabcmd::tab_menu_items_full(
             idx,
             self.tabs.iter().filter(|t| !t.parked).count(),
             plan,
             !self.closed_tabs.is_empty(),
+            self.tabs[idx].pinned,
+            self.tabs[idx].muted,
         );
         let menu_h = ctx_menu_h_for(&items);
         let scale = self.window.scale_factor();
@@ -4845,7 +7085,7 @@ impl App {
             Ok(_child) => {
                 log::info(&format!(
                     "tab new-pico: tab={tab_id} plan={plan:?} spawned {}",
-                    exe.display()
+                    leaf_name(&exe)
                 ));
                 if plan == tabcmd::NewPicoPlan::MoveAndClose {
                     // The handoff landed: the original closes
@@ -4882,23 +7122,140 @@ impl App {
             tabcmd::TabCommand::MoveStep { tab, dir } => self.move_tab_step(*tab, *dir),
             tabcmd::TabCommand::OpenInNewPico { tab } => self.open_tab_in_new_pico(*tab),
             tabcmd::TabCommand::ReopenClosed => self.reopen_closed_tab(),
+            tabcmd::TabCommand::CloseOthers { tab } => {
+                let keep = *tab;
+                let ids: Vec<u64> = self
+                    .tabs
+                    .iter()
+                    .filter(|t| !t.parked && t.id != keep && !t.pinned)
+                    .map(|t| t.id)
+                    .collect();
+                for id in ids {
+                    self.close_tab(id);
+                }
+            }
+            tabcmd::TabCommand::CloseRight { tab } => {
+                if let Some(idx) = self.tab_index(*tab) {
+                    let ids: Vec<u64> = self.tabs[idx + 1..]
+                        .iter()
+                        .filter(|t| !t.parked && !t.pinned)
+                        .map(|t| t.id)
+                        .collect();
+                    for id in ids {
+                        self.close_tab(id);
+                    }
+                }
+            }
+            tabcmd::TabCommand::Duplicate { tab } => {
+                if let Some(t) = self.tabs.iter().find(|t| t.id == *tab) {
+                    let url = t.url.clone();
+                    let is_start = t.is_start;
+                    if is_start {
+                        self.open_new_tab(None);
+                    } else {
+                        self.open_new_tab(Some(&url));
+                    }
+                }
+            }
+            tabcmd::TabCommand::ReloadTab { tab } => {
+                if let Some(v) = self
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == *tab)
+                    .and_then(|t| t.view())
+                {
+                    let _ = v.reload();
+                }
+            }
+            tabcmd::TabCommand::PinToggle { tab } => {
+                if let Some(t) = self.tabs.iter_mut().find(|t| t.id == *tab) {
+                    t.pinned = !t.pinned;
+                }
+                // Pinned tabs gather at the strip's left.
+                self.tabs.sort_by_key(|t| (!t.pinned, t.parked));
+                self.mark_session_dirty();
+                self.push_state(true);
+            }
+            tabcmd::TabCommand::MuteToggle { tab } => {
+                let mut muted = false;
+                if let Some(t) = self.tabs.iter_mut().find(|t| t.id == *tab) {
+                    t.muted = !t.muted;
+                    muted = t.muted;
+                }
+                set_tab_muted(self, *tab, muted);
+                self.push_state(true);
+            }
+            tabcmd::TabCommand::BookmarkTab { tab } => {
+                if let Some(t) = self.tabs.iter().find(|t| t.id == *tab) {
+                    let url = t.url.clone();
+                    let title = t.title.clone();
+                    if is_web_url(&url) && !self.nav.is_bookmarked(&url) {
+                        self.nav.toggle_bookmark(&url, &title, wall_now_ms());
+                        self.nav_rev += 1;
+                        self.save_nav();
+                        self.push_nav_to_start_tabs(false);
+                        self.set_shell_notice_success("bookmark", "Tab bookmarked");
+                    }
+                }
+            }
         }
     }
 
-    /// The reopen is an ordinary `add_tab` — fresh-tab reveal
-    /// rules, the tab cap, and the URL allowlist all apply as
-    /// for any new tab; a refusal (the cap, above all) puts the
-    /// entry BACK on the stack rather than losing it. The
-    /// position restore rides the one reorder path
-    /// (`apply_tab_move`), so the record — view, history, root
-    /// — moves as a unit like every other reorder. An empty
-    /// stack is a logged no-op: Ctrl+Shift+T with nothing
-    /// closed does nothing, visibly explainable from the log.
+    /// Reopen the most recently closed tab (Ctrl+Shift+T,
+    /// the tab menu's row). An empty stack is a logged
+    /// no-op: nothing closed, nothing happens, and the log
+    /// says why.
     fn reopen_closed_tab(&mut self) {
         let Some(entry) = self.closed_tabs.pop() else {
             log::info("tab reopen: closed-tab stack empty; nothing to reopen");
             return;
         };
+        self.closed_tab_ids.pop();
+        self.open_closed_entry(entry);
+    }
+
+    /// Reopen ONE closed entry named by its stable id (a
+    /// tab-search row click): the clicked row's entry, not
+    /// the stack top. The stack type only pops, so the
+    /// entries above the target lift off and settle back in
+    /// order (the stack is capped at ten; the lift is
+    /// trivial) and the id list moves in step.
+    fn reopen_closed_at(&mut self, id: u64) {
+        let Some(pos) = self.closed_tab_ids.iter().position(|&x| x == id) else {
+            log::info("tab reopen: closed entry gone; nothing to reopen");
+            return;
+        };
+        let mut lifted: Vec<(u64, tabcmd::ClosedTabEntry)> = Vec::new();
+        while self.closed_tab_ids.len() > pos + 1 {
+            let (Some(entry), Some(entry_id)) = (self.closed_tabs.pop(), self.closed_tab_ids.pop())
+            else {
+                break;
+            };
+            lifted.push((entry_id, entry));
+        }
+        let target = match (self.closed_tabs.pop(), self.closed_tab_ids.pop()) {
+            (Some(entry), Some(_)) => Some(entry),
+            _ => None,
+        };
+        for (entry_id, entry) in lifted.into_iter().rev() {
+            self.closed_tabs.push(entry);
+            self.closed_tab_ids.push(entry_id);
+        }
+        if let Some(entry) = target {
+            self.open_closed_entry(entry);
+        }
+    }
+
+    /// Open one closed entry (the shared tail of both
+    /// reopen paths): an ordinary `add_tab` — fresh-tab
+    /// reveal rules, the tab cap, and the URL allowlist all
+    /// apply as for any new tab; a refusal (the cap, above
+    /// all) puts the entry BACK on the stack rather than
+    /// losing it. The position restore rides the one
+    /// reorder path (`apply_tab_move`), so the record —
+    /// view, history, root — moves as a unit like every
+    /// other reorder.
+    fn open_closed_entry(&mut self, entry: tabcmd::ClosedTabEntry) {
         log::info(&format!(
             "tab reopen: {} (closed at index {})",
             redact_url(&entry.url),
@@ -4915,6 +7272,8 @@ impl App {
         };
         if id == 0 {
             self.closed_tabs.push(entry);
+            self.closed_tab_ids.push(self.next_closed_tab_id);
+            self.next_closed_tab_id += 1;
             log::error("tab reopen: refused (tab cap or allowlist); entry kept on the stack");
             return;
         }
@@ -4989,6 +7348,14 @@ impl App {
         {
             self.flush_nav_save();
         }
+        if self.session_dirty && wall_now_ms().saturating_sub(self.session_last_save_ms) >= 1000 {
+            self.save_session_now();
+        }
+        if self.state_dirty
+            && wall_now_ms().saturating_sub(self.state_last_save_ms) >= STATE_SAVE_COALESCE_MS
+        {
+            self.flush_state_save();
+        }
         use std::hash::{Hash, Hasher};
         let (address, can_back, can_forward, active_error) = match self.active_tab() {
             Some(t) => (
@@ -5029,7 +7396,21 @@ impl App {
             t.failed.is_some().hash(&mut hasher);
             t.proc_failed.hash(&mut hasher);
             t.parked.hash(&mut hasher);
+            t.pinned.hash(&mut hasher);
+            t.muted.hash(&mut hasher);
         }
+        self.find_open.hash(&mut hasher);
+        self.find_count.hash(&mut hasher);
+        self.find_active.hash(&mut hasher);
+        self.active_zoom().to_bits().hash(&mut hasher);
+        self.tab_search_open.hash(&mut hasher);
+        self.site_panel_open.hash(&mut hasher);
+        self.permission_prompt
+            .as_ref()
+            .map(|p| p.3)
+            .hash(&mut hasher);
+        self.fullscreen.hash(&mut hasher);
+        self.closed_tab_ids.hash(&mut hasher);
         self.active.hash(&mut hasher);
         self.persist.theme.hash(&mut hasher);
         self.persist.theme_id.hash(&mut hasher);
@@ -5070,13 +7451,27 @@ impl App {
         active_error.hash(&mut hasher);
         shield_on.hash(&mut hasher);
         self.shield_available.hash(&mut hasher);
-        // /F11: the shell notice's seq — a new notice always
+        {
+            let lists = self
+                .shield_lists
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            lists.state.hash(&mut hasher);
+            lists.have.hash(&mut hasher);
+            lists.detail.hash(&mut hasher);
+        }
+        // The shell notice's seq — a new notice always
         // moves the signature.
         self.shell_notice.as_ref().map(|n| n.0).hash(&mut hasher);
         blocked_total.hash(&mut hasher);
         blocked_tab.hash(&mut hasher);
         lite_on.hash(&mut hasher);
         lite_blocked.hash(&mut hasher);
+        // The site panel's Lite video line (designation /
+        // watch shape of the active tab).
+        self.active_tab()
+            .map(|t| self.lite_video_state(t))
+            .hash(&mut hasher);
         bookmarked.hash(&mut hasher);
         self.suggest_open.hash(&mut hasher);
         let sig = hasher.finish();
@@ -5108,10 +7503,13 @@ impl App {
                     start: t.is_start,
                     failed: t.failed.is_some(),
                     proc_failed: t.proc_failed,
+                    pinned: t.pinned,
+                    muted: t.muted,
                 })
                 .collect(),
             active: self.active,
-            theme: self.persist.theme.clone(),
+            theme: effective_theme(&self.persist.theme).to_string(),
+            theme_pref: self.persist.theme.clone(),
             palette: self.persist.theme_id.clone(),
             themes: if self.themes_sent {
                 None
@@ -5160,13 +7558,19 @@ impl App {
             active_error,
             shield_on,
             shield_available: self.shield_available,
+            shield_lists: self
+                .shield_lists
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
             shell_notice: self
                 .shell_notice
                 .as_ref()
-                .map(|(seq, kind, text)| ShellNoticeSnap {
+                .map(|(seq, kind, text, success)| ShellNoticeSnap {
                     seq: *seq,
                     kind: kind.clone(),
                     text: text.clone(),
+                    success: *success,
                 }),
             blocked_total,
             blocked_tab,
@@ -5175,6 +7579,45 @@ impl App {
             teleport: self.teleport.clone(),
             focus_addr: focus_hint,
             version: DISPLAY_VERSION,
+            find_open: self.find_open,
+            find_count: self.find_count,
+            find_active: self.find_active,
+            zoom: self.active_zoom(),
+            tab_search_open: self.tab_search_open,
+            closed_tabs: self
+                .closed_tabs
+                .entries_newest_first()
+                .into_iter()
+                .zip(self.closed_tab_ids.iter().rev())
+                .map(|(e, id)| ClosedTabSnap {
+                    id: *id,
+                    title: e.title,
+                    url: e.url,
+                })
+                .collect(),
+            site_panel_open: self.site_panel_open,
+            site: self.active_tab().and_then(|t| {
+                origin_of(&t.url).map(|origin| SiteSnap {
+                    shield_off: self.shield.site_exempt(&origin),
+                    lite_off: self.lite.site_exempt(&origin),
+                    lite_video: self.lite_video_state(t),
+                    zoom: self.active_zoom(),
+                    origin,
+                })
+            }),
+            permission: self
+                .permission_prompt
+                .as_ref()
+                .map(|(_, origin, kind, token)| PermissionSnap {
+                    origin: origin.clone(),
+                    kind: kind.clone(),
+                    token: *token,
+                }),
+            security: self
+                .active_tab()
+                .map(|t| security_state(&t.url, t.is_start || t.is_downloads || t.is_history))
+                .unwrap_or("internal"),
+            fullscreen: self.fullscreen || self.element_fullscreen,
         };
         let json = serde_json::to_string(&snap).unwrap_or_else(|_| "{}".to_string());
         if snap.themes.is_some() {
@@ -5244,7 +7687,7 @@ impl App {
             .shared
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        data.theme = self.persist.theme.clone();
+        data.theme = effective_theme(&self.persist.theme).to_string();
         data.palette = self.persist.theme_id.clone();
         data.recents = self.persist.recents.clone();
         data.recents_hidden = self.persist.recents_hidden;
@@ -5354,7 +7797,7 @@ impl App {
     /// `{"v":1,"mode":"dark"|"light","palette":"<id>"}` handed
     /// to `window.__picoTheme`.
     fn push_theme_to_internal_tabs(&mut self) {
-        let theme = self.persist.theme.clone();
+        let theme = effective_theme(&self.persist.theme).to_string();
         let palette = self.persist.theme_id.clone();
         if !matches!(theme.as_str(), "dark" | "light")
             || !pico_core::core::themes::PALETTES
@@ -5478,17 +7921,21 @@ impl App {
         if !self.nav_dirty {
             return;
         }
-        self.nav_dirty = false;
-        self.nav_last_save_ms = wall_now_ms();
         // The adopting save — on success
         // `self.nav` becomes the merged, sanitized store
         // that was written, which is what licenses the
         // stat-guard fast path's direct write next time
         // (see `core::navstore::save_merged_adopt`).
-        if let Err(e) =
-            navstore::save_merged_adopt(&navstore::nav_path(), &mut self.nav, wall_now_ms())
-        {
-            log_nav_save_failure(&e);
+        // The dirty flag clears only on a landed write: a
+        // failed save stays dirty so the next coalesce window
+        // (and the clean-exit flush) retries it instead of
+        // losing the records. The attempt time still stamps,
+        // so a broken disk is retried at coalesce cadence,
+        // never in a hot loop.
+        self.nav_last_save_ms = wall_now_ms();
+        match navstore::save_merged_adopt(&navstore::nav_path(), &mut self.nav, wall_now_ms()) {
+            Ok(()) => self.nav_dirty = false,
+            Err(e) => log_nav_save_failure(&e),
         }
     }
 
@@ -5877,26 +8324,34 @@ impl App {
                 }
             }
             C::HistoryClear => {
-                if !self.nav.history.is_empty() {
+                // The stack and pending-visit clears run even
+                // when stored history is already empty: an
+                // explicit clear must not leave Ctrl+Shift+T
+                // able to resurrect pages the user just cleared.
+                let had_history = !self.nav.history.is_empty();
+                if had_history {
                     self.nav.clear_history(wall_now_ms());
                     self.nav_rev += 1;
-                    // Clear History also clears the closed-tab
-                    // stack — the session's revisitable list of
-                    // closed pages must not survive an explicit
-                    // clear. Per-tab back/forward stacks STAY:
-                    // that is the mainstream convention (a clear
-                    // empties the stored history, not the live
-                    // session's traversal state) — recorded here
-                    // as a deliberate decision.
-                    self.closed_tabs.clear();
-                    // (flow B): visits still pending their verdict
-                    // at the clear belong to the cleared history —
-                    // drop every tab's pending candidates now, so
-                    // a later flush cannot record them past the
-                    // watermark.
-                    for t in &mut self.tabs {
-                        let _ = t.pending_visit.flush_all();
-                    }
+                }
+                // Clear History also clears the closed-tab
+                // stack — the session's revisitable list of
+                // closed pages must not survive an explicit
+                // clear. Per-tab back/forward stacks STAY:
+                // that is the mainstream convention (a clear
+                // empties the stored history, not the live
+                // session's traversal state) — recorded here
+                // as a deliberate decision.
+                self.closed_tabs.clear();
+                self.closed_tab_ids.clear();
+                // Visits still pending their verdict
+                // at the clear belong to the cleared history —
+                // drop every tab's pending candidates now, so
+                // a later flush cannot record them past the
+                // watermark.
+                for t in &mut self.tabs {
+                    let _ = t.pending_visit.flush_all();
+                }
+                if had_history {
                     self.save_nav();
                     self.push_history_page(true);
                     self.push_nav_to_start_tabs(false);
@@ -5910,8 +8365,23 @@ impl App {
                 // its host's cached `data:` URI (or null —
                 // the chrome keeps the kind glyph then).
                 self.icons.preload(items.iter().map(|s| s.url.as_str()));
+                // Local answer (calculator / units) and the
+                // go-row verdict ride the same payload: the
+                // chrome renders the answer row first and
+                // labels the go row truthfully.
+                let answer = pico_core::core::answer::local_answer(query);
+                let go_kind = match parse_input(query) {
+                    Some(Target::Url(_)) => "url",
+                    Some(Target::File(_)) => "file",
+                    None => "search",
+                };
                 let payload = serde_json::json!({
                     "query": query,
+                    "answer": answer.as_ref().map(|a| serde_json::json!({
+                        "text": a.text,
+                        "detail": a.detail,
+                    })),
+                    "goKind": go_kind,
                     "items": items.iter().map(|s| serde_json::json!({
                         "url": s.url,
                         "title": s.title,
@@ -5931,6 +8401,100 @@ impl App {
                     self.suggest_open = true;
                     self.layout();
                 }
+            }
+            C::BookmarksExport => {
+                let marks: Vec<(String, String, u64)> = self
+                    .nav
+                    .bookmarks
+                    .iter()
+                    .map(|b| (b.url.clone(), b.title.clone(), b.added_at))
+                    .collect();
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_title("Export bookmarks")
+                    .set_file_name("pico-bookmarks.html")
+                    .add_filter("Bookmark file", &["html"])
+                    .save_file()
+                {
+                    let html = pico_core::core::bookmarkio::export_bookmarks_html(&marks);
+                    match std::fs::write(&path, html) {
+                        Ok(()) => self.set_shell_notice_success(
+                            "bookmark",
+                            &format!(
+                                "Exported {}",
+                                count_label(marks.len(), "bookmark", "bookmarks")
+                            ),
+                        ),
+                        Err(e) => {
+                            log::error(&format!("bookmark export failed: {e}"));
+                            self.set_shell_notice("bookmark", "Bookmark export failed");
+                        }
+                    }
+                }
+            }
+            C::BookmarksImport => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_title("Import bookmarks")
+                    .add_filter("Bookmark file", &["html", "htm"])
+                    .pick_file()
+                {
+                    let read = std::fs::metadata(&path)
+                        .ok()
+                        .filter(|m| m.len() <= pico_core::core::bookmarkio::MAX_IMPORT_BYTES as u64)
+                        .and_then(|_| std::fs::read_to_string(&path).ok());
+                    match read {
+                        Some(html) => {
+                            let incoming =
+                                pico_core::core::bookmarkio::import_bookmarks_html(&html);
+                            let incoming_len = incoming.len();
+                            // One block import in file order
+                            // (distinct stamps, screening,
+                            // dedupe, cap, tombstone supersede
+                            // inside NavStore); a per-entry
+                            // toggle loop reversed the order.
+                            let added = self.nav.import_bookmarks(&incoming, wall_now_ms());
+                            if added > 0 {
+                                self.nav_rev += 1;
+                                self.save_nav();
+                                self.push_nav_to_start_tabs(true);
+                            }
+                            self.set_shell_notice_success(
+                                "bookmark",
+                                &bookmark_import_notice(added, incoming_len - added),
+                            );
+                        }
+                        None => {
+                            self.set_shell_notice("bookmark", "Could not read that file");
+                        }
+                    }
+                }
+            }
+            C::HistoryClearRange { range } => {
+                let span_ms = match range.as_str() {
+                    "hour" => 3_600_000u64,
+                    "day" => 86_400_000,
+                    "week" => 604_800_000,
+                    _ => 2_592_000_000,
+                };
+                let now = wall_now_ms();
+                let cutoff = now.saturating_sub(span_ms);
+                let removed = self.nav.clear_history_range(cutoff, now);
+                // Save unconditionally: the cleared-interval
+                // record must reach disk even when nothing
+                // was removed locally, or a stale second
+                // window resurrects its copies on merge.
+                self.nav_rev += 1;
+                self.save_nav();
+                if removed > 0 {
+                    self.push_history_page(true);
+                    self.push_nav_to_start_tabs(false);
+                }
+                self.set_shell_notice_success(
+                    "history",
+                    &format!(
+                        "Cleared {}",
+                        count_label(removed, "history entry", "history entries")
+                    ),
+                );
             }
         }
     }
@@ -6335,24 +8899,105 @@ fn clean_display_path(p: &Path) -> String {
 }
 
 impl App {
+    /// Mark the state store dirty and write it at most once
+    /// per [`STATE_SAVE_COALESCE_MS`]. The write itself is
+    /// [`Self::flush_state_save`]; the clean-exit paths
+    /// force that write so nothing is lost.
     fn save_state(&mut self) {
+        self.state_dirty = true;
+        // The in-memory shared mirror (theme, palette, recents,
+        // stats) is cheap and must stay current for the start
+        // page's next serve — only the DISK write is coalesced.
+        // Before, `sync_shared` rode the write, so coalescing
+        // would have delayed a theme or recents change until
+        // the flush.
+        self.sync_shared();
+        if wall_now_ms().saturating_sub(self.state_last_save_ms) >= STATE_SAVE_COALESCE_MS {
+            self.flush_state_save();
+            return;
+        }
+        self.arm_state_save_timer();
+    }
+
+    /// Arm the one-shot `StateSaveDue` timer if none is armed.
+    /// The sequence makes a superseded timer a no-op.
+    fn arm_state_save_timer(&mut self) {
+        if self.state_save_arm_seq != 0 {
+            return;
+        }
+        self.state_save_arm_seq += 1;
+        let seq = self.state_save_arm_seq;
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(STATE_SAVE_COALESCE_MS));
+            let _ = proxy.send_event(UserEvent::StateSaveDue { seq });
+        });
+    }
+
+    /// Write `state.json` NOW whether or not a coalesced
+    /// save is pending. The clean-exit paths call this:
+    /// geometry, permission answers and lifetime stats
+    /// mutate `persist` (or its live owners) without
+    /// marking dirty, and the unconditional exit save is
+    /// their only route to disk — a dirty-gated flush
+    /// silently dropped them on every clean exit that
+    /// followed no recent `save_state` action.
+    fn flush_state_save_forced(&mut self) {
+        self.state_dirty = true;
+        self.flush_state_save();
+    }
+
+    /// Write `state.json` NOW if a coalesced save is pending.
+    /// The full load-merge-write: re-read the on-disk state
+    /// through the checked loader, merge against the startup
+    /// baseline, save the merged value, and adopt it as both
+    /// the in-memory state and the new baseline.
+    fn flush_state_save(&mut self) {
+        if !self.state_dirty {
+            return;
+        }
+        self.state_last_save_ms = wall_now_ms();
         self.persist.shield_on = self.shield.on.load(std::sync::atomic::Ordering::Relaxed);
         self.persist.lite_on = self.lite.on.load(std::sync::atomic::Ordering::Relaxed);
+        // Per-site settings ride every save from their live
+        // owners (zoom map, runtime exemption sets,
+        // permission memory).
+        let mut zoom: Vec<(String, u32)> = self
+            .zoom_by_origin
+            .iter()
+            .map(|(o, f)| (o.clone(), (f * 1000.0).round() as u32))
+            .collect();
+        zoom.sort();
+        self.persist.zoom_by_origin = zoom;
+        self.persist.shield_exempt_origins = self.shield.exempt_origins();
+        self.persist.lite_exempt_origins = self.lite.exempt_origins();
+        self.persist.permission_answers = permission_memory_snapshot();
         self.persist.stats = self.stats.lifetime();
         self.persist.blocked_total = self.persist.stats.shield.blocked;
-        // Two-process merge on save, the state.json
-        // counterpart of the nav store's merge-on-save.
-        // Re-read the on-disk state through the checked
-        // loader, merge against the startup baseline, save the
-        // merged value, and adopt it as both the in-memory
-        // state and the new baseline.
-        let merged = save_state_snapshot_merged(
+        let (merged, landed) = save_state_snapshot_merged(
             &pstore::state_path(),
             &self.persist_baseline,
             &self.persist,
         );
         self.persist = merged.clone();
-        self.persist_baseline = merged;
+        // The baseline advances only on a landed write: a
+        // failed save must not mark unsaved values as the
+        // merge baseline (the next save would then treat
+        // them as already-on-disk and lose them). The dirty
+        // flag clears only on a landed write, so a failed
+        // save is retried at the coalesce cadence instead of
+        // being silently dropped.
+        if landed {
+            self.persist_baseline = merged;
+            self.state_dirty = false;
+            self.state_save_arm_seq = 0;
+        } else {
+            // A failed write stays dirty and re-arms, so the
+            // retry happens at the coalesce cadence instead of
+            // stalling until some unrelated save_state call.
+            self.state_save_arm_seq = 0;
+            self.arm_state_save_timer();
+        }
         self.sync_shared();
     }
 
@@ -6375,14 +9020,25 @@ impl App {
         }
         if self.shield.on.load(std::sync::atomic::Ordering::Relaxed) {
             if let Some(script) = self.shield.document_script() {
+                let gen = self.shield_generation(&script);
+                let wrapped = wrapped_shield_script(gen, &script);
                 for t in &self.tabs {
-                    if t.doc_start_script || t.is_start {
+                    // Tabs with no document script get it now;
+                    // tabs carrying an OLDER generation (a
+                    // partial engine's script) get the newer
+                    // one pushed into the live document too —
+                    // its wrapper disarms the older payload.
+                    // Tabs already current need nothing.
+                    if t.is_start || (t.doc_start_script && t.shield_doc_start_gen == gen) {
                         continue;
                     }
                     if let Some(v) = t.view() {
-                        let _ = v.evaluate_script(&script);
+                        let _ = v.evaluate_script(&wrapped);
                     }
                 }
+                // Future documents of those tabs get the
+                // script at document start, not load finish.
+                self.register_shield_doc_start(&script);
             }
         }
         self.push_state(true);
@@ -6438,6 +9094,29 @@ impl App {
     /// channel this is not), currently on a PUBLIC origin, with
     /// Lite on. The flag's only effect is as a `filterpipe`
     /// fact; the first designation per document logs one line.
+    /// The site panel's Lite video line for one tab: what
+    /// Lite is actually doing to this page's video right now.
+    fn lite_video_state(&self, tab: &Tab) -> &'static str {
+        if !self.lite.on.load(std::sync::atomic::Ordering::Relaxed) {
+            return "";
+        }
+        if let Some(origin) = origin_of(&tab.url) {
+            if self.lite.site_exempt(&origin) {
+                return "";
+            }
+        }
+        if pico_core::core::filterpipe::classify_origin(&tab.url)
+            != pico_core::core::filterpipe::OriginClass::Public
+        {
+            return "";
+        }
+        if self.lite.is_chosen(tab.id) || self.shield.page_watch_shaped(tab.id) {
+            "Video allowed on this page"
+        } else {
+            "Previews blocked — tap a video to play it"
+        }
+    }
+
     fn on_lite_chosen(&mut self, tab: u64) {
         if !self.lite.on.load(std::sync::atomic::Ordering::Relaxed) {
             return;
@@ -6457,6 +9136,8 @@ impl App {
             let host = pico_core::core::shield::host_of(&t.url).unwrap_or_default();
             log::info(&format!("lite chosen: tab={tab} host={host}"));
         }
+        // The site panel's Lite line reads the designation.
+        self.push_state(false);
     }
 
     /// Same sender discipline as `on_lite_chosen`; the effect
@@ -6478,6 +9159,7 @@ impl App {
             return;
         }
         self.lite.clear_chosen(tab);
+        self.push_state(false);
     }
 
     /// A measured prune report. The figures come from
@@ -6618,6 +9300,53 @@ impl App {
     /// atomic in-page flag they all consult (`__picoShieldOff`,
     /// documents get no payload at all. The choice persists via
     /// save_state.
+    /// Register the Shield document script at document
+    /// start on every view that does not carry THIS
+    /// generation yet (built before the lists compiled,
+    /// with the Shield off, or under a partial engine whose
+    /// script the full set has since replaced).
+    /// Registration is permanent — an older generation
+    /// cannot be unregistered — so the script rides its
+    /// generation wrapper, which disarms the older payload
+    /// in every future document. The load-finish push stays
+    /// for tabs whose `doc_start_script` is false.
+    fn register_shield_doc_start(&mut self, script: &str) {
+        let gen = self.shield_generation(script);
+        let wrapped = wrapped_shield_script(gen, script);
+        for t in &mut self.tabs {
+            if t.shield_doc_start_gen == gen {
+                continue;
+            }
+            if let Some(v) = t.view() {
+                attach_doc_start_script(v, t.id, "shield", &wrapped);
+                t.shield_doc_start_gen = gen;
+                t.doc_start_script = true;
+            }
+        }
+    }
+
+    /// Register the Lite play gate at document start on
+    /// every view built without it (Lite off at build), so
+    /// future documents designate before the player's first
+    /// segment fetch instead of at load finish. Once per
+    /// view, like the Shield registration.
+    fn register_lite_doc_start(&mut self) {
+        for t in &mut self.tabs {
+            if t.lite_doc_start_script {
+                continue;
+            }
+            if let Some(v) = t.view() {
+                attach_doc_start_script(
+                    v,
+                    t.id,
+                    "lite-gate",
+                    pico_core::core::filterpipe::LITE_GATE_RUNTIME,
+                );
+                t.lite_doc_start_script = true;
+            }
+        }
+    }
+
     fn toggle_shield(&mut self) {
         let now = !self.shield.on.load(std::sync::atomic::Ordering::Relaxed);
         self.shield
@@ -6646,13 +9375,19 @@ impl App {
             // the document script (idempotent per document; the
             // off path reset the cosmetic guard flag). Future
             // documents of doc-start tabs re-run it automatically.
+            let gen = self.shield_generation(&script);
+            let wrapped = wrapped_shield_script(gen, &script);
             for t in &self.tabs {
                 if let Some(v) = t.view() {
                     let _ = v.evaluate_script("window.__picoShieldOff=0;");
                     let _ = v.evaluate_script("window.__picoCollapseOff=0;");
-                    let _ = v.evaluate_script(&script);
+                    let _ = v.evaluate_script(&wrapped);
                 }
             }
+            // Views built while the Shield was off carry no
+            // document-start script; register it now so their
+            // future documents are covered from the start.
+            self.register_shield_doc_start(&script);
         }
         self.save_state();
     }
@@ -6686,7 +9421,15 @@ impl App {
         };
         let mut synced = 0usize;
         if now {
-            let script = pico_core::core::filterpipe::lite_document_script();
+            // The reset marker is how the gate tells a toggle
+            // re-arm (full designation reset, matching the
+            // host clear above) from a load-finish re-push
+            // (designation preserved). It is consumed by the
+            // runtime on entry, install or re-arm alike.
+            let script = format!(
+                "window.__picoLiteGateReset=1;\n{}",
+                pico_core::core::filterpipe::lite_document_script()
+            );
             for t in &self.tabs {
                 if let Some(v) = t.view() {
                     let _ = v.evaluate_script("window.__picoCollapseOff=0;");
@@ -6696,6 +9439,10 @@ impl App {
                     }
                 }
             }
+            // Views built with Lite off carry no gate at
+            // document start; register it for their future
+            // documents.
+            self.register_lite_doc_start();
         } else {
             for t in &self.tabs {
                 if let Some(v) = t.view() {
@@ -6787,6 +9534,14 @@ impl App {
     /// A maximized window does not overwrite the stored restore size —
     /// only the flag moves.
     fn capture_geometry(&mut self) {
+        // Fullscreen (F11 or an HTML5 element) and minimized
+        // rects are not the windowed geometry: capturing one
+        // would make it the restored size. Resized fires for
+        // all three, so the guard lives here, at the one
+        // capture point.
+        if self.fullscreen || self.element_fullscreen || self.window.is_minimized() {
+            return;
+        }
         if self.window.is_maximized() {
             if let Some(w) = self.persist.window.as_mut() {
                 w.maximized = true;
@@ -6821,33 +9576,33 @@ impl App {
     /// Open a filesystem path (file or directory) in a tab. Directories
     /// resolve to index.html; HTML files are always served through the
     /// static server (never file://), so relative assets and live
-    /// reload work. The opening tab holds the root reference (M2).
+    /// reload work. The opening tab holds the root reference.
     fn open_path(&mut self, path: &Path) {
         let resolved = match resolve_open_target(path) {
             Ok(r) => r,
             Err(OpenResolveError::UnsafePath) => {
                 log::error(&format!(
                     "open_path: refusing network/device path {}",
-                    path.display()
+                    leaf_name(path)
                 ));
                 return;
             }
             Err(OpenResolveError::CannotResolve(why)) => {
                 log::error(&format!(
                     "open_path: cannot resolve {}: {why}",
-                    path.display()
+                    leaf_name(path)
                 ));
                 return;
             }
             Err(OpenResolveError::NoParent) => {
                 log::error(&format!(
                     "open_path: no parent folder for {}",
-                    path.display()
+                    leaf_name(path)
                 ));
                 return;
             }
             Err(OpenResolveError::MissingFile(target)) => {
-                log::error(&format!("open_path: no file at {}", target.display()));
+                log::error(&format!("open_path: no file at {}", leaf_name(&target)));
                 return;
             }
         };
@@ -6857,7 +9612,7 @@ impl App {
         if self.tab_count_for_cap() >= MAX_TABS {
             log::error(&format!(
                 "open_path: tab cap ({MAX_TABS}) reached; refusing to open {}",
-                canonical.display()
+                leaf_name(&canonical)
             ));
             // Same visible refusal as add_tab's.
             self.set_shell_notice(
@@ -6871,7 +9626,7 @@ impl App {
             Err(e) => {
                 log::error(&format!(
                     "open_path: cannot register root {}: {e}",
-                    folder.display()
+                    leaf_name(&folder)
                 ));
                 return;
             }
@@ -6905,7 +9660,7 @@ impl App {
             Err(e) => {
                 log::error(&format!(
                     "open_path_background: cannot resolve {}: {e:?}",
-                    path.display()
+                    leaf_name(path)
                 ));
                 return;
             }
@@ -6925,7 +9680,7 @@ impl App {
             Err(e) => {
                 log::error(&format!(
                     "open_path_background: cannot register root {}: {e}",
-                    folder.display()
+                    leaf_name(&folder)
                 ));
                 return;
             }
@@ -7050,7 +9805,7 @@ impl App {
         let resolved = match resolve_open_target(path) {
             Ok(r) => r,
             Err(e) => {
-                log::error(&format!("convert: cannot open {}: {e:?}", path.display()));
+                log::error(&format!("convert: cannot open {}: {e:?}", leaf_name(path)));
                 return;
             }
         };
@@ -7062,7 +9817,7 @@ impl App {
             Err(e) => {
                 log::error(&format!(
                     "convert: cannot register root {}: {e}",
-                    folder.display()
+                    leaf_name(&folder)
                 ));
                 return;
             }
@@ -7215,7 +9970,14 @@ impl App {
                     "address input rejected: {}",
                     truncate_chars(&redact_url(input), 120)
                 ));
-                self.push_state(true);
+                // The refusal is visible and the typed text
+                // survives: the chrome keeps the draft when
+                // the snapshot address does not change, and
+                // the notice says why nothing happened.
+                self.set_shell_notice(
+                    "address",
+                    "That address can't be opened — check it and try again",
+                );
             }
         }
     }
@@ -7354,8 +10116,8 @@ impl App {
         self.persist.theme_id = id.to_string();
         log::info(&format!("theme: palette set to {id}"));
         self.save_state();
-        set_container_bg(&self.persist.theme_id, &self.persist.theme);
-        let rgba = theme_bg_rgba(&self.persist.theme_id, &self.persist.theme);
+        set_container_bg(&self.persist.theme_id, effective_theme(&self.persist.theme));
+        let rgba = theme_bg_rgba(&self.persist.theme_id, effective_theme(&self.persist.theme));
         self.window.set_background_color(Some(rgba));
         for t in &self.tabs {
             if let Some(v) = t.view() {
@@ -7367,14 +10129,24 @@ impl App {
     }
 
     fn toggle_theme(&mut self) {
-        self.persist.theme = if self.persist.theme == "dark" {
-            "light".to_string()
-        } else {
-            "dark".to_string()
+        // Cycle: light → dark → follow system → light.
+        self.persist.theme = match self.persist.theme.as_str() {
+            "light" => "dark".to_string(),
+            "dark" => "system".to_string(),
+            _ => "light".to_string(),
         };
+        let effective = effective_theme(&self.persist.theme);
         self.save_state();
-        set_container_bg(&self.persist.theme_id, &self.persist.theme);
-        let rgba = theme_bg_rgba(&self.persist.theme_id, &self.persist.theme);
+        set_container_bg(&self.persist.theme_id, effective);
+        let rgba = theme_bg_rgba(&self.persist.theme_id, effective);
+        self.set_shell_notice_success(
+            "theme",
+            match self.persist.theme.as_str() {
+                "dark" => "Dark theme",
+                "system" => "Theme follows Windows",
+                _ => "Light theme",
+            },
+        );
         self.window.set_background_color(Some(rgba));
         // The chrome is deliberately NOT re-backgrounded:
         // its controller background is transparent, and
@@ -7421,20 +10193,108 @@ impl App {
             self.push_state(false);
             return;
         }
-        // Clear the notice and force a push so the chrome
-        // mirrors the clear. Idempotent: a duplicate delivery
-        // finds no notice and does nothing.
+        // Shell-notice verbs, split by intent: the pill's
+        // click is `popup_open` when a blocked popup is
+        // showing (open it) and `shell_notice_dismiss`
+        // otherwise; the auto-expire timer and panel-open
+        // retirement send dismiss ONLY. A dismiss must never
+        // open the popup — expiry opening a page the user
+        // never clicked was the bug this split exists for.
+        // Idempotent: a duplicate delivery finds no notice
+        // and does nothing.
+        {
+            let verb = serde_json::from_str::<serde_json::Value>(raw).ok();
+            let verb_t = verb
+                .as_ref()
+                .and_then(|v| v.get("t"))
+                .and_then(|t| t.as_str())
+                .map(str::to_string);
+            match verb_t.as_deref() {
+                Some("shell_notice_dismiss") => {
+                    if self
+                        .shell_notice
+                        .as_ref()
+                        .is_some_and(|(_, kind, _, _)| kind == "popup")
+                    {
+                        self.blocked_popup_url = None;
+                    }
+                    self.clear_shell_notice();
+                    self.push_state(true);
+                    return;
+                }
+                Some("popup_open") => {
+                    let popup = if self
+                        .shell_notice
+                        .as_ref()
+                        .is_some_and(|(_, kind, _, _)| kind == "popup")
+                    {
+                        self.blocked_popup_url.take()
+                    } else {
+                        None
+                    };
+                    self.clear_shell_notice();
+                    if let Some(url) = popup {
+                        self.open_new_tab_mode(Some(&url), false);
+                    }
+                    self.push_state(true);
+                    return;
+                }
+                // The permission answer carries the prompt's
+                // token (the core command shape has no token
+                // field, so the verb is read here): only a
+                // matching token completes the request.
+                Some("permission_answer") => {
+                    let allow = verb
+                        .as_ref()
+                        .and_then(|v| v.get("allow"))
+                        .and_then(|a| a.as_bool())
+                        .unwrap_or(false);
+                    let token = verb
+                        .as_ref()
+                        .and_then(|v| v.get("token"))
+                        .and_then(|t| t.as_u64());
+                    self.answer_permission(allow, token);
+                    return;
+                }
+                // A tab-search closed row names its entry by
+                // stable id; reopen exactly that entry.
+                Some("reopen_closed_at") => {
+                    if let Some(id) = verb
+                        .as_ref()
+                        .and_then(|v| v.get("id"))
+                        .and_then(|i| i.as_u64())
+                    {
+                        self.reopen_closed_at(id);
+                    }
+                    return;
+                }
+                // Ctrl+U from chrome focus.
+                Some("view_source") => {
+                    self.view_source_active();
+                    return;
+                }
+                _ => {}
+            }
+        }
+        // Manual Shield list retry: wakes the acquire
+        // thread for an immediate attempt (even mid-
+        // backoff). Only while Shield is on — with Shield
+        // off it is ignored, never a stealth turn-on.
         if serde_json::from_str::<serde_json::Value>(raw)
             .ok()
             .and_then(|v| {
                 v.get("t")
                     .and_then(|t| t.as_str())
-                    .map(|t| t == "shell_notice_dismiss")
+                    .map(|t| t == "shield_retry")
             })
             .unwrap_or(false)
         {
-            self.clear_shell_notice();
-            self.push_state(true);
+            if self.shield.on.load(std::sync::atomic::Ordering::Relaxed) {
+                log::info("shield: manual list retry requested");
+                self.shield_wake.signal();
+            } else {
+                log::info("shield: manual list retry ignored (Shield is off)");
+            }
             return;
         }
         let env = match parse_command(raw) {
@@ -7508,9 +10368,8 @@ impl App {
             Command::LiteToggle => self.toggle_lite(),
             Command::Teleport => {
                 // The download toast retires when any panel
-                // opens, Teleport included — guarded
-                // (WS5): an open Failed notice
-                // survives panel gestures.
+                // opens, Teleport included — guarded: an
+                // open Failed notice survives panel gestures.
                 self.retire_notice_unless_failed();
                 self.request_teleport();
             }
@@ -7530,7 +10389,7 @@ impl App {
                 // Downloads: the picker replaces them,
                 // payload and all. The download toast retires
                 // with the other panels' opening —
-                // guarded (WS5), like Teleport's.
+                // guarded, like Teleport's.
                 self.retire_notice_unless_failed();
                 self.teleport = None;
                 self.teleport_version += 1;
@@ -7588,6 +10447,49 @@ impl App {
                 }
             }
             Command::ThemeSet { id } => self.set_palette(&id),
+            Command::FindOpen => self.open_find(),
+            Command::FindQuery { text } => self.run_find(&text),
+            Command::FindStep { dir } => self.step_find(dir),
+            Command::FindClose => self.close_find(),
+            Command::Zoom { dir } => self.zoom_active(dir),
+            Command::FullscreenToggle => self.toggle_fullscreen(),
+            Command::TabSearchOpen => {
+                self.close_all_panels();
+                self.tab_search_open = true;
+                self.layout();
+                self.push_state(true);
+                let _ = self.chrome.focus();
+            }
+            Command::TabSearchClose => {
+                if self.tab_search_open {
+                    self.tab_search_open = false;
+                    self.layout();
+                    self.push_state(true);
+                }
+            }
+            Command::PrintPage => self.print_active(),
+            Command::Screenshot => self.screenshot_active(),
+            Command::SitePanelOpen => {
+                self.close_all_panels();
+                self.site_panel_open = true;
+                self.layout();
+                self.push_state(true);
+                let _ = self.chrome.focus();
+            }
+            Command::SitePanelClose => {
+                if self.site_panel_open {
+                    self.site_panel_open = false;
+                    self.layout();
+                    self.push_state(true);
+                }
+            }
+            Command::SiteShieldToggle => self.toggle_site_shield(),
+            Command::SiteLiteToggle => self.toggle_site_lite(),
+            Command::ReaderToggle => self.toggle_reader(),
+            Command::PermissionAnswer { allow } => self.answer_permission(allow, None),
+            Command::ClearSiteData => self.clear_site_data(),
+            Command::AnswerCopy { text } => self.copy_answer(&text),
+            Command::NewWindow => self.open_new_window(),
             Command::OpenFile => self.open_file_dialog(),
             Command::Social { site } => self.open_social(site),
             Command::WinMin => self.window.set_minimized(true),
@@ -7596,24 +10498,7 @@ impl App {
                 let _ = self.window.drag_window();
             }
             Command::WinClose => {
-                // Downloads: pause every running task and
-                // persist its live progress BEFORE teardown, so
-                // a close never loses downloaded bytes' record.
-                self.dl.backend().0.pause_all_and_persist();
-                self.capture_geometry();
-                // Visits still pending their verdict record
-                // before the final save — those pages
-                // committed and displayed, and no verdict can
-                // arrive after teardown. flush the whole
-                // id-keyed candidate queue per tab, titles
-                // included.
-                for idx in 0..self.tabs.len() {
-                    for rec in self.tabs[idx].pending_visit.flush_all() {
-                        self.record_visit_and_title(idx, &rec.url, rec.typed, None);
-                    }
-                }
-                self.save_state();
-                self.flush_nav_save();
+                self.exit_flush();
                 *control_flow = ControlFlow::Exit;
             }
         }
@@ -7903,7 +10788,10 @@ impl App {
              Please restart Pico.\n\nDetails were written to the log:\n{}",
             crate::log::log_path().display()
         );
-        log::error(&msg);
+        log::error(&format!(
+            "Pico's browser chrome failed to start; details in {}",
+            leaf_name(&crate::log::log_path())
+        ));
         #[cfg(windows)]
         show_native_dialog("Pico — chrome failed to start", &msg);
     }
@@ -8107,6 +10995,22 @@ impl App {
             for rec in self.tabs[idx].pending_visit.flush_all() {
                 self.record_visit_and_title(idx, &rec.url, rec.typed, None);
             }
+            // A permission prompt belongs to the document
+            // that raised it: a new document committing in
+            // that tab retires it, denied — an Allow must
+            // never answer for a page that has navigated away.
+            if self.permission_prompt.as_ref().map(|p| p.0) == Some(self.tabs[idx].id) {
+                self.permission_prompt = None;
+                complete_pending_permission(false);
+                self.layout();
+            }
+            // The find counts belong to the outgoing
+            // document; they reset at commit start and the
+            // retained query re-runs at commit finish.
+            if self.tabs[idx].id == self.active {
+                self.find_count = -1;
+                self.find_active = -1;
+            }
         }
         match &ev {
             UrlEvent::CommitStart(u)
@@ -8264,6 +11168,23 @@ impl App {
             self.shield.set_page_url(id, &new_url);
             let root = self.server.root_id_for_url(&new_url);
             self.set_tab_root(idx, root);
+            // The origin may have changed under this tab
+            // (commit or source change): its stored zoom
+            // reapplies now, not only on activation — a tab
+            // navigating to a zoomed origin lands zoomed, and
+            // one leaving it returns to 100%.
+            if origin_of(&old_url) != origin_of(&new_url) {
+                self.apply_zoom_for_tab(id);
+            }
+            // The find bar's counts belong to the document
+            // they were counted in: a source change (SPA
+            // navigation) or a finished commit in the active
+            // tab re-runs the retained query against the new
+            // page. (Commit START only resets — see the top
+            // of this function; the finish re-runs.)
+            if id == self.active && (is_commit_finish || new_url != old_url) {
+                self.refresh_find_for_active();
+            }
             if id == self.active
                 && (self.teleport_panel_open
                     || self.palette_panel_open
@@ -8296,7 +11217,28 @@ impl App {
         if !is_allowed_navigation_url(&url) {
             return;
         }
+        // SPA navigation: the Source moved without a load —
+        // record it in global history like a real visit
+        // (record_visit screens secrets itself). A loading
+        // tab's Source move is the pending navigation's,
+        // recorded by its verdict instead.
+        let spa_visit = if !self.tabs[idx].loading
+            && self.tabs[idx].url != url
+            && origin_of(&self.tabs[idx].url) == origin_of(&url)
+            && origin_of(&url).is_some()
+        {
+            Some((url.clone(), self.tabs[idx].title.clone()))
+        } else {
+            None
+        };
         self.apply_url_event(idx, UrlEvent::Source(url));
+        if let Some((visit_url, title)) = spa_visit {
+            if self.nav.record_visit(&visit_url, &title, wall_now_ms()) {
+                self.nav_rev += 1;
+                self.save_nav();
+            }
+        }
+        self.mark_session_dirty();
         self.push_state(false);
     }
 
@@ -8358,6 +11300,11 @@ impl App {
         // The coordinator owns the pending-swallow records
         // now; this asks it whether THIS finish is one.
         if finished && self.dl.navigation_finished(tab_id, &url) {
+            // The download target never became the page: its
+            // pending main-frame record stops being live, so
+            // Lite's watch fact keeps reading the page the
+            // tab is actually on.
+            self.shield.settle_pending_main(tab_id);
             let tab = &mut self.tabs[idx];
             tab.loading = false;
             tab.commit_started = false;
@@ -8565,8 +11512,9 @@ impl App {
                 // (lists still compiling, or the Shield was off):
                 // push it per load — it is idempotent per document.
                 if let Some(script) = self.shield.document_script() {
+                    let gen = self.shield_generation(&script);
                     if let Some(v) = self.tabs[idx].view() {
-                        let _ = v.evaluate_script(&script);
+                        let _ = v.evaluate_script(&wrapped_shield_script(gen, &script));
                     }
                 }
             }
@@ -8631,7 +11579,7 @@ fn ensure_watch(
     }) {
         Ok(mut w) => {
             if w.watch(&root, RecursiveMode::Recursive).is_err() {
-                log::error(&format!("watch failed for {}", root.display()));
+                log::error(&format!("watch failed for {}", leaf_name(&root)));
                 return;
             }
             watchers.insert(root_id, w);
@@ -8869,11 +11817,27 @@ fn process_image_name(pid: u32) -> Option<String> {
 fn fatal_webview(context: &str, err: &str) -> ! {
     log::error(&format!("fatal: {context}: {err}"));
     let msg = format!(
-        "Pico could not start: {context}.\n\n{err}\n\nPico needs the Microsoft Edge WebView2 Runtime (it ships with Windows 11 and recent Windows 10). Details were written to pico.log in Pico's data folder (%LOCALAPPDATA%\\Pico)."
+        "Pico could not start: {context}.\n\n{err}\n\nPico needs the Microsoft Edge WebView2 Runtime (it ships with Windows 11 and recent Windows 10; the free installer is at microsoft.com/edge/webview2). Details were written to pico.log in Pico's data folder (%LOCALAPPDATA%\\Pico)."
     );
     #[cfg(windows)]
     {
         show_native_dialog("Pico — cannot start", &msg);
+    }
+    #[cfg(not(windows))]
+    {
+        eprintln!("{msg}");
+    }
+    std::process::exit(1);
+}
+
+/// Fatal startup failure with a fully caller-written message
+/// (missing runtime, unwritable data folder): the real cause
+/// named, never a generic WebView2 blame.
+fn fatal_startup(msg: &str) -> ! {
+    log::error(&format!("fatal: {msg}"));
+    #[cfg(windows)]
+    {
+        show_native_dialog("Pico — cannot start", msg);
     }
     #[cfg(not(windows))]
     {
@@ -8969,7 +11933,7 @@ fn build_chrome(
     #[cfg(windows)]
     let builder = {
         use wry::WebViewBuilderExtWindows;
-        builder.with_additional_browser_args(pico_core::core::media::PICO_BROWSER_ARGS)
+        builder.with_additional_browser_args(browser_args())
     };
     let view = builder
         .build_as_child(&**window)
@@ -9028,15 +11992,43 @@ pub fn run() {
     // every WebView. The outcome is logged below, once
     // the log is open (the dpi outcome's pattern).
     let aumid_outcome = set_app_user_model_id();
+    // Startup preflight, before anything can fail silently:
+    // the WebView2 Runtime must exist (a missing runtime gets
+    // an honest message with the installer address, not a
+    // migration followed by a dead window), and the data
+    // folder must be writable (an unwritable profile would
+    // otherwise lose history, bookmarks, settings and
+    // download state without a word).
+    let home_dir = pstore::pico_dir();
+    if webview2_runtime_present() == Some(false) {
+        fatal_startup(
+            "Pico needs the Microsoft Edge WebView2 Runtime, which is not installed on this PC.\n\nIt ships with Windows 11 and recent Windows 10. The free installer is at microsoft.com/edge/webview2 — install it, then start Pico again.",
+        );
+    }
+    if let Err(why) = probe_data_dir_writable(&home_dir) {
+        fatal_startup(&format!(
+            "Pico cannot write to its data folder:\n{}\n\n{why}\n\nHistory, bookmarks, settings and downloads would not be saved, so Pico will not start until the folder is writable. Check the folder's permissions and any security software blocking it.",
+            home_dir.display()
+        ));
+    }
+    // The log and panic hook come up BEFORE migration, so a
+    // slow or failing carry is visible in pico.log while it
+    // happens (the legacy log, if any, carries to an alternate
+    // name when the new one already exists).
+    log::init();
+    log::install_panic_hook();
+    log::info(&format!(
+        "Pico {DISPLAY_VERSION} starting (pid {})",
+        std::process::id()
+    ));
     // Data relocation: ALL persistent state lives in
     // %LOCALAPPDATA%\Pico now — nothing beside the exe. The
-    // migration is silent while it runs; every step is logged
-    // immediately after init, from the outcome records. The
     // beside-exe tree is removed after a VERIFIED copy; the
-    // Roaming tree stays as the standing backup, as in the
-    // move.
+    // Roaming tree stays as the standing backup. The
+    // migration lock keeps two simultaneous first launches
+    // from carrying (and deleting) the same folder twice.
+    let _migration_lock = acquire_migration_lock(&home_dir);
     let exe = pstore::exe_dir();
-    let home_dir = pstore::pico_dir();
     let legacy_exe = pstore::legacy_exe_data_dir(&exe);
     // The source choice is a fall-through, not an if/else on
     // existence. Now: the beside-exe tree goes first; if it
@@ -9067,13 +12059,8 @@ pub fn run() {
     // migrates into the new WebView2 dir here too, before
     // any WebView exists. Best-effort; never removes.
     let (wv_attempted, wv_report) = pstore::migrate_beside_exe_webview(&exe, &home_dir);
+    drop(_migration_lock);
 
-    log::init();
-    log::install_panic_hook();
-    log::info(&format!(
-        "Pico {DISPLAY_VERSION} starting (pid {})",
-        std::process::id()
-    ));
     log::info(&format!("dpi awareness: {}", crate::dpi::outcome()));
     log::info(&format!("app user model id: {aumid_outcome}"));
     // Say where everything lives: the AppData home,
@@ -9083,7 +12070,7 @@ pub fn run() {
         log::info(&format!(
             "data: appdata ({}) {}",
             choice.reason,
-            choice.dir.display()
+            leaf_name(&choice.dir)
         ));
         // Say plainly when the home
         // lives on a network path (a UNC-pointed profile) —
@@ -9097,9 +12084,7 @@ pub fn run() {
         }
     }
     if migration.attempted {
-        let source = migration_source
-            .as_ref()
-            .map_or_default(|p| p.display().to_string());
+        let source = migration_source.as_ref().map_or_default(|p| leaf_name(p));
         let report = &migration.report;
         // The itemized failures and pure skips log BEFORE
         // the summary line — relative paths only, never
@@ -9147,7 +12132,7 @@ pub fn run() {
                 match &migration.remove_leftover {
                     Some(leftover) => log::error(&format!(
                         "data: migration verified but the legacy folder could not be fully removed; its remains are at {}",
-                        leftover.display()
+                        leaf_name(leftover)
                     )),
                     None => log::error(
                         "data: migration verified but the legacy folder could not be removed; it is left in place",
@@ -9166,7 +12151,7 @@ pub fn run() {
     if let Some(shadowed) = &shadowed_source {
         log::info(&format!(
             "data: note — a second legacy home at {} also holds data; the beside-exe tree was migrated, this one is left in place untouched",
-            shadowed.display()
+            leaf_name(shadowed)
         ));
     }
     if migration.attempted && !home_dir.join("pico.log").exists() {
@@ -9268,7 +12253,7 @@ fn run_with_server(server: FileServer) {
             log::info(
                 "theme: older state migrated to the forest palette (violet is in the theme picker)",
             );
-            persist = save_state_snapshot_merged(&pstore::state_path(), &baseline, &persist);
+            persist = save_state_snapshot_merged(&pstore::state_path(), &baseline, &persist).0;
         }
     }
     log::info(&format!(
@@ -9285,10 +12270,16 @@ fn run_with_server(server: FileServer) {
     // suspender: it covers any surface the explicit set cannot
     // reach. Format per Microsoft's doc: 8 hex digits, alpha
     // first (AARRGGBB).
-    set_container_bg(&persist.theme_id, &persist.theme);
+    // The EFFECTIVE mode everywhere at startup: a "system"
+    // preference must paint the erase/container/window
+    // colors in the mode Windows is actually in, not the
+    // light default the raw preference string falls to.
+    set_container_bg(&persist.theme_id, effective_theme(&persist.theme));
     {
-        let (r, g, b, a) =
-            pico_core::core::themes::surface_rgba(&persist.theme_id, persist.theme == "dark");
+        let (r, g, b, a) = pico_core::core::themes::surface_rgba(
+            &persist.theme_id,
+            effective_theme(&persist.theme) == "dark",
+        );
         // SAFETY: single-threaded process start — no
         // environment or view exists yet, and nothing in
         // the process reads env concurrently.
@@ -9373,7 +12364,7 @@ fn run_with_server(server: FileServer) {
     log::info(&format!(
         "favicon cache: {} host icons loaded from {}",
         startup_icon_map.len(),
-        icons_cache.dir().display()
+        leaf_name(icons_cache.dir())
     ));
     startup_mark(2, startup_t0);
 
@@ -9382,7 +12373,7 @@ fn run_with_server(server: FileServer) {
         other_listeners: 0,
         recents: persist.recents.clone(),
         recents_hidden: persist.recents_hidden,
-        theme: persist.theme.clone(),
+        theme: effective_theme(&persist.theme).to_string(),
         palette: persist.theme_id.clone(),
         stats: stats_book.view(),
         nav_bookmarks: nav_store.bookmarks.clone(),
@@ -9447,7 +12438,33 @@ fn run_with_server(server: FileServer) {
 
     // Restore the previous window geometry when we have a valid one;
     // tao clamps nothing itself, and WindowRect validation
-    // at load keeps the values sane.
+    // at load keeps the values sane. The rect is also clamped
+    // against the monitors that exist NOW: a window whose
+    // monitor was unplugged must not restore off-screen.
+    if let Some(rect) = &mut persist.window {
+        let monitors: Vec<(i32, i32, u32, u32)> = event_loop
+            .available_monitors()
+            .map(|m| {
+                let sf = m.scale_factor().max(0.25);
+                let pos = m.position();
+                let size = m.size();
+                (
+                    (f64::from(pos.x) / sf).round() as i32,
+                    (f64::from(pos.y) / sf).round() as i32,
+                    (f64::from(size.width) / sf).round() as u32,
+                    (f64::from(size.height) / sf).round() as u32,
+                )
+            })
+            .collect();
+        let clamped = pico_core::core::layout::clamp_window_to_monitors(
+            (rect.x, rect.y, rect.w, rect.h),
+            &monitors,
+        );
+        if clamped != (rect.x, rect.y, rect.w, rect.h) {
+            log::info("window: restored geometry was off-screen; recentered on a live monitor");
+            (rect.x, rect.y, rect.w, rect.h) = clamped;
+        }
+    }
     let mut builder = WindowBuilder::new()
         .with_title("Pico")
         .with_window_icon(window_icon)
@@ -9483,7 +12500,10 @@ fn run_with_server(server: FileServer) {
     // The window's own background is the theme surface too:
     // any pixel no webview covers — during the first layout,
     // a resize, a DPI change — shows the theme, not black.
-    window.set_background_color(Some(theme_bg_rgba(&persist.theme_id, &persist.theme)));
+    window.set_background_color(Some(theme_bg_rgba(
+        &persist.theme_id,
+        effective_theme(&persist.theme),
+    )));
     if restore_maximized {
         window.set_maximized(true);
     }
@@ -9506,11 +12526,11 @@ fn run_with_server(server: FileServer) {
     // The profile folder: derived once in core,
     // the same on every launch, never deleted by anything in Pico.
     let data_dir = pstore::webview_data_dir();
-    log::info(&format!("webview data dir: {}", data_dir.display()));
+    log::info(&format!("webview data dir: {}", leaf_name(&data_dir)));
     if let Err(e) = std::fs::create_dir_all(&data_dir) {
         log::error(&format!(
             "cannot create WebView2 data dir {}: {e}",
-            data_dir.display()
+            leaf_name(&data_dir)
         ));
     }
     // The remember-me witness: the profile above is
@@ -9531,10 +12551,10 @@ fn run_with_server(server: FileServer) {
     // `Pico.exe.WebView2` / `EBWebView` folder can appear
     // beside the exe. Pinned by a source-scan test in
     // tests/portable_data.rs.
-    let mut web_ctx = WebContext::new(Some(data_dir));
+    let mut web_ctx = WebContext::new(Some(data_dir.clone()));
 
     // The chrome is the app's only control surface; if it cannot be
-    // created there is no app — per-tab resilience (M6) starts below
+    // created there is no app — per-tab resilience starts below
     // this line, and the handshake watchdog guards the
     // softer failure where creation succeeds but the page never
     // comes up.
@@ -9550,10 +12570,34 @@ fn run_with_server(server: FileServer) {
         phys_to_rect(chrome_phys),
     ) {
         Ok(v) => v,
-        Err(e) => fatal_webview(
-            "create the browser chrome (WebView2 runtime may be missing or damaged)",
-            &e,
-        ),
+        Err(first_err) => {
+            // One retry with GPU acceleration disabled: a
+            // broken GPU driver must not be a dead browser.
+            // Fresh context, because the failed environment
+            // may be poisoned; every later WebView reads the
+            // same flag through browser_args().
+            log::error(&format!(
+                "chrome creation failed ({first_err}); retrying with software rendering"
+            ));
+            SOFTWARE_RENDERING.store(true, std::sync::atomic::Ordering::Relaxed);
+            web_ctx = WebContext::new(Some(data_dir.clone()));
+            match build_chrome(
+                &window,
+                &mut web_ctx,
+                &shared,
+                &proxy,
+                phys_to_rect(chrome_phys),
+            ) {
+                Ok(v) => {
+                    log::info("chrome created with software rendering (GPU disabled)");
+                    v
+                }
+                Err(e) => fatal_webview(
+                    "create the browser chrome (WebView2 runtime may be missing or damaged)",
+                    &e,
+                ),
+            }
+        }
     };
     harden_webview_profile(&chrome, "chrome");
     attach_process_failed(&chrome, None, proxy.clone());
@@ -9576,50 +12620,128 @@ fn run_with_server(server: FileServer) {
         if persist.shield_on { "on" } else { "off" }
     ));
     let shield_wake = Arc::new(ShieldWake::new());
+    let shield_lists: ShieldListsCell = Arc::new(Mutex::new(ShieldListsSnap::default()));
     {
         let shield_bg = shield.clone();
         let shield_wake_bg = shield_wake.clone();
+        let shield_lists_bg = shield_lists.clone();
         let proxy_bg = proxy.clone();
         std::thread::spawn(move || {
             let t0 = Instant::now();
             // Public build: no list content ships in the
-            // binary. The lists come from the data/lists cache
-            // or a first-run download of the four canonical
-            // sources (core::lists owns the policy; winhttp_get
-            // is the transport). Acquisition retries in-session
-            // on a backoff (60 s, 2 m, 5 m, then every 10 m)
-            // until an engine installs — the fail-open law
-            // throughout, so a listless Pico is a working Pico.
-            // No fetch attempt starts while Shield is off — the
-            // thread parks on the wake Condvar until it is
-            // toggled on. Backoff waits are interruptible the
-            // same way: toggling ON during a wait wakes the
-            // thread for an immediate attempt, toggling OFF
-            // returns it to waiting-for-on. An in-flight fetch
-            // may finish and install (harmless — the
-            // per-request decide() reads the toggle), but no
+            // binary. Lists come from the data/lists cache
+            // or a download (core::lists owns the policy —
+            // per-list independence, mirrors, validation;
+            // winhttp_get_progress is the transport). Each list is
+            // cached as soon as it validates and partial
+            // coverage installs immediately; missing lists
+            // keep retrying on a backoff (60 s, 2 m, 5 m,
+            // then every 10 m, ladder reset whenever a list
+            // newly caches) until the set is complete. The
+            // fail-open law throughout. No fetch attempt
+            // starts while Shield is off — the thread parks
+            // on the wake Condvar; toggling ON or a manual
+            // shield_retry wakes it for an immediate attempt.
+            // An in-flight fetch may finish and install
+            // (harmless — decide() reads the toggle), but no
             // NEW attempt starts while off.
+            use pico_core::core::lists::{AcquireEvent, AcquireOutcome};
             let cache_dir = pico_core::core::lists::lists_dir(&pstore::pico_dir());
-            let fetch = |url: &str, max_bytes: usize| winhttp_get(url, max_bytes);
-            // The full acquire's result replaces it when
-            // Ready.
-            if let Some(engine) = pico_core::core::lists::compile_from_cache(&cache_dir) {
-                let (script, _info) = engine.build_document_script(
-                    engine.derived_cosmetic_budget().max(COSMETIC_SCRIPT_BUDGET),
-                    engine
-                        .derived_scriptlet_budget()
-                        .max(SCRIPTLET_SCRIPT_BUDGET),
+            // Coverage of the engine currently installed by
+            // this thread; never replace it with a thinner
+            // one (e.g. cache files corrupted mid-session).
+            let installed_have = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let install_engine =
+                |engine: pico_core::core::shield::ShieldEngine,
+                 have: usize,
+                 total: usize,
+                 shield_bg: &Arc<ShieldRuntime>,
+                 proxy_bg: &EventLoopProxy<UserEvent>| {
+                    if have < installed_have.load(std::sync::atomic::Ordering::Relaxed) {
+                        return;
+                    }
+                    installed_have.store(have, std::sync::atomic::Ordering::Relaxed);
+                    let report = engine.report().clone();
+                    let (script, info) = engine.build_document_script(
+                        engine.derived_cosmetic_budget().max(COSMETIC_SCRIPT_BUDGET),
+                        engine
+                            .derived_scriptlet_budget()
+                            .max(SCRIPTLET_SCRIPT_BUDGET),
+                    );
+                    log::info(&format!(
+                    "shield: lists compiled ({have}/{total} lists) — {} network, {} cosmetic ({} generic + {} specific on {} hosts), {} scriptlets ({} entries on {} hosts), {} skipped — in {}ms; document script {} bytes ({} cosmetic hosts, {} scriptlet hosts)",
+                    report.network_rules + report.network_exceptions,
+                    report.cosmetic_generic + report.cosmetic_specific_rules,
+                    report.cosmetic_generic,
+                    report.cosmetic_specific_rules,
+                    report.cosmetic_specific_hosts,
+                    report.scriptlet_entries,
+                    report.scriptlet_entries,
+                    report.scriptlet_hosts,
+                    report.skipped_total(),
+                    t0.elapsed().as_millis(),
+                    info.bytes,
+                    info.cosmetic_hosts,
+                    info.scriptlet_hosts,
+                ));
+                    shield_bg.install(engine, script);
+                    let _ = proxy_bg.send_event(UserEvent::ShieldReady);
+                };
+            // Whatever is already cached protects from the
+            // first second, partial included; the acquire
+            // loop below refreshes/completes it.
+            if let Some((engine, have)) = pico_core::core::lists::compile_from_cache(&cache_dir) {
+                let total = pico_core::core::lists::LIST_SOURCES.len();
+                set_shield_lists(
+                    &shield_lists_bg,
+                    if have >= total { "ready" } else { "partial" },
+                    have,
+                    total,
+                    format!("{have} of {total} filter lists ready (from cache)"),
                 );
-                log::info("shield: engine installed from standing cache (refresh follows)");
-                shield_bg.install(engine, script);
-                let _ = proxy_bg.send_event(UserEvent::ShieldReady);
+                log::info(&format!(
+                    "shield: engine installed from standing cache ({have}/{total} lists; refresh follows)"
+                ));
+                install_engine(engine, have, total, &shield_bg, &proxy_bg);
             }
-            let mut attempt = 0usize;
-            // A first-run offline launch must not stay
-            // unprotected all session — keep retrying list
-            // acquisition on a backoff (60s, 2m, 5m, then
-            // every 10m) until an engine installs.
-            let backoff_secs = [60u64, 120, 300, 600];
+            // Transport with byte progress into the status
+            // cell (throttled to 128 KiB steps): a slow
+            // multi-megabyte download shows movement.
+            let fetch = {
+                let cell = shield_lists_bg.clone();
+                let proxy = proxy_bg.clone();
+                let last_kb = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                move |url: &str, max_bytes: usize| {
+                    let host = pico_core::core::lists::url_host(url).to_string();
+                    let file = url.rsplit('/').next().unwrap_or("list").to_string();
+                    let cell2 = cell.clone();
+                    let proxy2 = proxy.clone();
+                    let last_kb2 = last_kb.clone();
+                    last_kb.store(0, std::sync::atomic::Ordering::Relaxed);
+                    winhttp_get_progress(url, max_bytes, &move |bytes| {
+                        let kb = bytes / 1024;
+                        let prev = last_kb2.load(std::sync::atomic::Ordering::Relaxed);
+                        if kb >= prev + 128 {
+                            last_kb2.store(kb, std::sync::atomic::Ordering::Relaxed);
+                            let (have, total) = {
+                                let g = cell2
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                (g.have, g.total)
+                            };
+                            set_shield_lists(
+                                &cell2,
+                                "downloading",
+                                have,
+                                total,
+                                format!("Downloading {file} from {host} — {kb} KB so far"),
+                            );
+                            let _ = proxy2.send_event(UserEvent::ShieldListsChanged);
+                        }
+                    })
+                }
+            };
+            let mut ladder = 0usize;
             'acquire: loop {
                 // Park until Shield is toggled on.
                 loop {
@@ -9632,69 +12754,118 @@ fn run_with_server(server: FileServer) {
                     }
                     shield_wake_bg.wait_change(seen, None);
                 }
-                attempt += 1;
-                match pico_core::core::lists::acquire_lists(&cache_dir, &fetch) {
-                    pico_core::core::lists::AcquireOutcome::Ready(engine) => {
-                        let engine = *engine;
-                        let report = engine.report().clone();
-                        let (script, info) = engine.build_document_script(
-                            engine.derived_cosmetic_budget().max(COSMETIC_SCRIPT_BUDGET),
-                            engine
-                                .derived_scriptlet_budget()
-                                .max(SCRIPTLET_SCRIPT_BUDGET),
-                        );
-                        log::info(&format!(
-                            "shield: lists compiled — {} network, {} cosmetic ({} generic + {} specific on {} hosts), {} scriptlets ({} entries on {} hosts), {} skipped — in {}ms; document script {} bytes ({} cosmetic hosts, {} scriptlet hosts)",
-                            report.network_rules + report.network_exceptions,
-                            report.cosmetic_generic + report.cosmetic_specific_rules,
-                            report.cosmetic_generic,
-                            report.cosmetic_specific_rules,
-                            report.cosmetic_specific_hosts,
-                            report.scriptlet_entries,
-                            report.scriptlet_entries,
-                            report.scriptlet_hosts,
-                            report.skipped_total(),
-                            t0.elapsed().as_millis(),
-                            info.bytes,
-                            info.cosmetic_hosts,
-                            info.scriptlet_hosts,
-                        ));
-                        shield_bg.install(engine, script);
-                        break 'acquire;
-                    }
-                    pico_core::core::lists::AcquireOutcome::Unavailable(why) => {
-                        let wait = backoff_secs[(attempt - 1).min(backoff_secs.len() - 1)];
-                        log::error(&format!(
-                            "shield: lists unavailable ({why}); retrying in {wait}s"
-                        ));
-                        // Interruptible backoff —
-                        // park on the wake Condvar until the
-                        // deadline, a toggle signal, or the
-                        // toggle going off. A signal with the
-                        // toggle ON retries immediately; the
-                        // toggle OFF falls back to the
-                        // waiting-for-on park at the loop head.
-                        let seen = shield_wake_bg.generation();
-                        let deadline = Instant::now() + Duration::from_secs(wait);
-                        loop {
-                            if !shield_bg.on.load(std::sync::atomic::Ordering::Relaxed) {
-                                break;
-                            }
-                            let remaining = deadline.saturating_duration_since(Instant::now());
-                            if remaining.is_zero() {
-                                break;
-                            }
-                            if shield_wake_bg.wait_change(seen, Some(remaining)) != seen {
-                                break;
+                let observer = {
+                    let cell = shield_lists_bg.clone();
+                    let proxy = proxy_bg.clone();
+                    let shield_bg2 = shield_bg.clone();
+                    let installed_have2 = installed_have.clone();
+                    move |ev: AcquireEvent| match ev {
+                        AcquireEvent::Fetching {
+                            label,
+                            host,
+                            index,
+                            total,
+                        } => {
+                            let (have, lists_total) = {
+                                let g = cell
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                (g.have, g.total)
+                            };
+                            set_shield_lists(
+                                &cell,
+                                "downloading",
+                                have,
+                                lists_total,
+                                format!(
+                                    "Downloading {label} from {host} ({index} of {total} to fetch)"
+                                ),
+                            );
+                            let _ = proxy.send_event(UserEvent::ShieldListsChanged);
+                        }
+                        AcquireEvent::Installed {
+                            engine,
+                            have,
+                            total,
+                        } => {
+                            // Partial coverage goes live the
+                            // moment it compiles.
+                            if have >= installed_have2.load(std::sync::atomic::Ordering::Relaxed) {
+                                installed_have2.store(have, std::sync::atomic::Ordering::Relaxed);
+                                let (script, _info) = engine.build_document_script(
+                                    engine.derived_cosmetic_budget().max(COSMETIC_SCRIPT_BUDGET),
+                                    engine
+                                        .derived_scriptlet_budget()
+                                        .max(SCRIPTLET_SCRIPT_BUDGET),
+                                );
+                                log::info(&format!(
+                                    "shield: partial engine installed ({have}/{total} lists)"
+                                ));
+                                shield_bg2.install(*engine, script);
+                                let _ = proxy.send_event(UserEvent::ShieldReady);
                             }
                         }
                     }
+                };
+                let report =
+                    pico_core::core::lists::acquire_lists_observed(&cache_dir, &fetch, &observer);
+                for w in &report.warnings {
+                    log::info(w);
+                }
+                let complete = report.complete();
+                let detail = report.detail();
+                match report.outcome {
+                    AcquireOutcome::Ready(engine) => {
+                        set_shield_lists(
+                            &shield_lists_bg,
+                            if complete { "ready" } else { "partial" },
+                            report.have,
+                            report.total,
+                            detail.clone(),
+                        );
+                        let _ = proxy_bg.send_event(UserEvent::ShieldListsChanged);
+                        install_engine(*engine, report.have, report.total, &shield_bg, &proxy_bg);
+                        if complete {
+                            log::info(&format!("shield: filter lists complete — {detail}"));
+                            break 'acquire;
+                        }
+                        log::error(&format!(
+                            "shield: partial coverage ({}/{} lists) — {detail}; retrying missing lists",
+                            report.have, report.total
+                        ));
+                    }
+                    AcquireOutcome::Unavailable(why) => {
+                        set_shield_lists(
+                            &shield_lists_bg,
+                            "missing",
+                            report.have,
+                            report.total,
+                            detail.clone(),
+                        );
+                        let _ = proxy_bg.send_event(UserEvent::ShieldListsChanged);
+                        log::error(&format!(
+                            "shield: lists unavailable — {why}; Shield is NOT protecting yet"
+                        ));
+                    }
+                }
+                let (wait, next) = shield_backoff_wait(ladder, report.newly_cached > 0);
+                ladder = next;
+                log::info(&format!("shield: retrying list download in {wait}s"));
+                let seen = shield_wake_bg.generation();
+                let deadline = Instant::now() + Duration::from_secs(wait);
+                loop {
+                    if !shield_bg.on.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    if shield_wake_bg.wait_change(seen, Some(remaining)) != seen {
+                        break;
+                    }
                 }
             }
-            // ShieldReady means an engine actually installed
-            // — it is sent only on the Ready path above (the
-            // loop breaks only there).
-            let _ = proxy_bg.send_event(UserEvent::ShieldReady);
         });
     }
 
@@ -9716,12 +12887,13 @@ fn run_with_server(server: FileServer) {
             if persist.legacy_downloads_dir.as_deref() != Some(candidate_text.as_str()) {
                 let baseline = persist.clone();
                 persist.legacy_downloads_dir = Some(candidate_text);
-                persist = save_state_snapshot_merged(&pstore::state_path(), &baseline, &persist);
+                persist = save_state_snapshot_merged(&pstore::state_path(), &baseline, &persist).0;
             }
         }
         if let Some(legacy) = &persist.legacy_downloads_dir {
             log::info(&format!(
-                "downloads: legacy folder {legacy} (fallback for older task files)"
+                "downloads: legacy folder {} (fallback for older task files)",
+                leaf_name(Path::new(legacy))
             ));
         }
     }
@@ -9735,16 +12907,15 @@ fn run_with_server(server: FileServer) {
         if user_downloads.is_none() {
             log::info(&format!(
                 "downloads: folder {} (fallback: AppData home — user Downloads folder unknown)",
-                dir.display()
+                leaf_name(&dir)
             ));
         } else {
-            log::info(&format!("downloads: folder {}", dir.display()));
+            log::info(&format!("downloads: folder {}", leaf_name(&dir)));
         }
-        // W2's constructor note: `UserEvent` is private to this
-        // module, so the manager takes the proxy through its
-        // generic `new_with_proxy` adapter with the event
-        // factory — the brief's `new(proxy, …)` shape, one
-        // indirection removed from app types.
+        // `UserEvent` is private to this module, so the
+        // manager takes the proxy through its generic
+        // `new_with_proxy` adapter with the event factory —
+        // one indirection removed from app types.
         let manager = crate::downloads::DownloadManager::new_with_proxy(
             proxy.clone(),
             || UserEvent::DownloadsChanged,
@@ -9825,7 +12996,12 @@ fn run_with_server(server: FileServer) {
         shell_notice: None,
         shell_notice_seq: 0,
         shield_available: false,
+        shield_lists,
         closed_tabs: tabcmd::ClosedTabStack::new(),
+        closed_tab_ids: Vec::new(),
+        next_closed_tab_id: 1,
+        shield_script_hash: 0,
+        shield_script_gen: 0,
         suppress_closed_record: false,
         reveal_watchdog_seq: 0,
         pending_gate: None,
@@ -9855,7 +13031,38 @@ fn run_with_server(server: FileServer) {
         last_layout_sig: String::new(),
         expected_nav: std::sync::Arc::new(Mutex::new(std::collections::HashMap::new())),
         userinfo_adopt: std::sync::Arc::new(Mutex::new(std::collections::HashMap::new())),
+        find_open: false,
+        find_query: String::new(),
+        find_count: -1,
+        find_active: -1,
+        zoom_by_origin: std::collections::HashMap::new(),
+        tab_search_open: false,
+        site_panel_open: false,
+        permission_prompt: None,
+        fullscreen: false,
+        session_dirty: false,
+        session_last_save_ms: 0,
+        state_dirty: false,
+        state_last_save_ms: 0,
+        state_save_arm_seq: 0,
+        blocked_popup_url: None,
+        element_fullscreen: false,
     };
+
+    // Per-site settings from state.json into their live
+    // owners: zoom map, Shield/Lite exemptions, remembered
+    // permission answers.
+    app.zoom_by_origin = app
+        .persist
+        .zoom_by_origin
+        .iter()
+        .map(|(o, permille)| (o.clone(), f64::from(*permille) / 1000.0))
+        .collect();
+    app.shield
+        .set_exempt_origins(app.persist.shield_exempt_origins.clone());
+    app.lite
+        .set_exempt_origins(app.persist.lite_exempt_origins.clone());
+    permission_memory_load(&app.persist.permission_answers.clone());
 
     // Also registers the environment's BrowserProcessExited
     // log observer.
@@ -9865,8 +13072,8 @@ fn run_with_server(server: FileServer) {
     // coordinator's REAL snapshot (restored tasks included)
     // before any tab can render the page.
     app.push_downloads_page(true);
-    // History init data is NOT seeded here
-    // §5.5): the payload is deferred until the history
+    // History init data is NOT seeded here: the payload
+    // is deferred until the history
     // surface is actually opened — `open_history_page`
     // forces the push, and `render_history` builds from
     // the mirror on a first serve that beats it.
@@ -9895,11 +13102,76 @@ fn run_with_server(server: FileServer) {
         }
     }
     if !opened_any {
-        app.add_tab(START_URL, true, true);
-        // Startup lands on a fresh start tab —
-        // the address bar takes focus for immediate typing.
-        app.pending_focus_addr = true;
-        log::info("no openable startup arguments; start tab opened");
+        // Session restore: reopen the tabs the last session
+        // held (crash or clean exit alike). Startup
+        // arguments win over restore — an explicit open
+        // request is the user's intent for this launch.
+        let restored =
+            pico_core::core::session::load_session(&pico_core::core::session::session_path())
+                .filter(|s| !s.tabs.is_empty());
+        match restored {
+            Some(snapshot) => {
+                let count = snapshot.tabs.len();
+                let mut active_id = 0u64;
+                let mut opened = 0usize;
+                for (i, tab) in snapshot.tabs.iter().enumerate() {
+                    let is_start = tab.url == START_URL;
+                    let id = app.add_tab(&tab.url, is_start, false);
+                    if id == 0 {
+                        // The tab was refused (a `file://` URL the
+                        // navigation allowlist does not admit, or
+                        // the tab cap). Skip it rather than
+                        // counting a tab that never opened.
+                        continue;
+                    }
+                    opened += 1;
+                    if let Some(record) = app.tabs.iter_mut().find(|t| t.id == id) {
+                        record.pinned = tab.pinned;
+                        if !tab.title.is_empty() {
+                            record.title = tab.title.clone();
+                        }
+                    }
+                    if i == snapshot.active {
+                        active_id = id;
+                    }
+                }
+                if opened == 0 {
+                    // Every restored tab was refused — never leave
+                    // the window with no tab at all.
+                    app.add_tab(START_URL, true, true);
+                    app.pending_focus_addr = true;
+                    log::info(&format!(
+                        "session restore opened no tabs of {count}; start tab opened"
+                    ));
+                } else {
+                    if active_id == 0 {
+                        // The active tab itself was refused; land on
+                        // the first tab that did open.
+                        active_id = app
+                            .tabs
+                            .iter()
+                            .find(|t| !t.parked)
+                            .map(|t| t.id)
+                            .unwrap_or(0);
+                    }
+                    if active_id != 0 {
+                        app.activate(active_id, true);
+                    }
+                    log::info(&format!("session restored: {opened} tabs"));
+                    app.set_shell_notice_success(
+                        "session",
+                        &format!("Restored {opened} tabs from your last session"),
+                    );
+                }
+            }
+            None => {
+                app.add_tab(START_URL, true, true);
+                // Startup lands on a fresh start tab —
+                // the address bar takes focus for immediate typing.
+                app.pending_focus_addr = true;
+                log::info("no openable startup arguments; start tab opened");
+            }
+        }
     }
     app.layout();
 
@@ -10026,12 +13298,38 @@ fn run_with_server(server: FileServer) {
                         app.drain_graveyard();
                     }
                 }
-                UserEvent::NewWindow { tab, url: raw_url } => {
-                    // The event is keyed by its
-                    // source tab like every other URL event — a
-                    // popup queued by a tab that has since closed
-                    // is dropped, not opened.
-                    if app.tab_index(tab).is_none() {
+                UserEvent::NewWindow {
+                    tab,
+                    url: raw_url,
+                    user_initiated,
+                } => {
+                    // Popup policy: a request without a user
+                    // gesture is blocked with a notice (one
+                    // click opens it); gesture popups and
+                    // target=_blank clicks open normally.
+                    // External protocols (mailto:/tel:) hand
+                    // off to the OS instead of dying silently.
+                    if !user_initiated
+                        && (raw_url.starts_with("http://") || raw_url.starts_with("https://"))
+                    {
+                        log::info(&format!(
+                            "new-window: popup blocked (no gesture): {}",
+                            redact_url(&raw_url)
+                        ));
+                        app.blocked_popup_url = Some(raw_url.clone());
+                        // The pill names where the popup came
+                        // from: "Popup blocked" alone does not
+                        // say what a click would open.
+                        let popup_origin = origin_of(&raw_url)
+                            .and_then(|o| pico_core::core::shield::host_of(&o))
+                            .unwrap_or_else(|| "this page".to_string());
+                        app.set_shell_notice(
+                            "popup",
+                            &format!("Popup blocked from {popup_origin} — click to open it"),
+                        );
+                    } else if is_external_protocol(&raw_url) {
+                        open_external_protocol(&raw_url);
+                    } else if app.tab_index(tab).is_none() {
                         log::info(&format!(
                             "new-window: dropped (source tab {tab} closed): {}",
                             redact_url(&raw_url)
@@ -10173,6 +13471,18 @@ fn run_with_server(server: FileServer) {
                     // visible under its own tab strip entry
                     // forever.
                     app.reveal_pending_tab(tab);
+                    if !success {
+                        // A failed/refused navigation never
+                        // committed: its pending target stops
+                        // being live (Lite's watch fact must
+                        // not exempt the page that stayed).
+                        // Only the live flag settles — the
+                        // target URL remains for the
+                        // main-frame determination, and a
+                        // superseding navigation re-arms
+                        // liveness at its own start.
+                        app.shield.settle_pending_main(tab);
+                    }
                     if let Some(idx) = app.tab_index(tab) {
                         use navstore::VerdictOutcome;
                         match app.tabs[idx]
@@ -10320,6 +13630,12 @@ fn run_with_server(server: FileServer) {
                     let effects = app.dl.notice_expired(seq);
                     app.exec_dl_effects(effects);
                 }
+                UserEvent::StateSaveDue { seq } => {
+                    if seq == app.state_save_arm_seq {
+                        app.state_save_arm_seq = 0;
+                        app.flush_state_save();
+                    }
+                }
                 UserEvent::DroppedPaths(paths) => {
                     for p in &paths {
                         app.open_path(p);
@@ -10400,8 +13716,87 @@ fn run_with_server(server: FileServer) {
                     app.push_state(true);
                     let _ = app.chrome.focus();
                 }
+                UserEvent::FindCounts { tab, count, active } => {
+                    if app.find_open && tab == app.active {
+                        app.find_count = count;
+                        app.find_active = active;
+                        app.push_state(true);
+                    }
+                }
+                UserEvent::PermissionRequested {
+                    tab,
+                    origin,
+                    kind,
+                    token,
+                } => {
+                    app.permission_prompt = Some((tab, origin, kind, token));
+                    app.layout();
+                    app.push_state(true);
+                    let _ = app.chrome.focus();
+                }
+                UserEvent::ElementFullscreen { tab, on } => {
+                    if tab == app.active {
+                        use tao::window::Fullscreen;
+                        if on && !app.fullscreen {
+                            app.capture_geometry();
+                            app.window
+                                .set_fullscreen(Some(Fullscreen::Borderless(None)));
+                            app.element_fullscreen = true;
+                        } else if !on && app.element_fullscreen {
+                            app.window.set_fullscreen(None);
+                            app.element_fullscreen = false;
+                        }
+                        app.layout();
+                    }
+                }
+                UserEvent::FindShortcut => app.open_find(),
+                UserEvent::ZoomShortcut { dir } => app.zoom_active(dir),
+                UserEvent::FullscreenShortcut => app.toggle_fullscreen(),
+                UserEvent::TabSearchShortcut => {
+                    app.close_all_panels();
+                    app.tab_search_open = true;
+                    app.layout();
+                    app.push_state(true);
+                    let _ = app.chrome.focus();
+                }
+                UserEvent::PrintShortcut => app.print_active(),
+                UserEvent::ScreenshotShortcut => app.screenshot_active(),
+                UserEvent::SwitchTabIndex { index } => app.switch_tab_index(index),
+                UserEvent::CycleTabPage { dir } => app.cycle_tab(dir),
+                UserEvent::NewWindowShortcut => app.open_new_window(),
+                UserEvent::CloseWindowShortcut => {
+                    app.exit_flush();
+                    *control_flow = ControlFlow::Exit;
+                }
+                UserEvent::ReaderShortcut => app.toggle_reader(),
+                UserEvent::ViewSourceShortcut => app.view_source_active(),
+                UserEvent::OpenFileShortcut => app.open_file_dialog(),
+                UserEvent::BookmarksShortcut => app.open_bookmarks(),
+                UserEvent::SearchSelection { text } => {
+                    let id = app.open_new_tab(None);
+                    if id > 0 {
+                        app.navigate_active(&text);
+                    }
+                }
+                UserEvent::ScreenshotDone { name } => match name {
+                    Some(name) => {
+                        log::info("screenshot saved to Downloads");
+                        app.set_shell_notice_success(
+                            "screenshot",
+                            &format!("Screenshot saved: {name}"),
+                        );
+                    }
+                    None => {
+                        log::error("screenshot failed");
+                        app.set_shell_notice("screenshot", "Screenshot failed");
+                    }
+                },
                 UserEvent::ShieldReady => {
                     app.on_shield_ready();
+                }
+                UserEvent::ShieldListsChanged => {
+                    app.shield_available = app.shield.engine_snapshot().is_some();
+                    app.push_state(false);
                 }
                 UserEvent::ShieldBlocked => {
                     app.push_state(false);
@@ -10456,24 +13851,15 @@ fn run_with_server(server: FileServer) {
                     app.push_state(false);
                 }
                 WindowEvent::ScaleFactorChanged { .. } => {
+                    // Re-capture geometry at the new scale so a
+                    // crash after a DPI change does not restore
+                    // stale-scale coordinates.
+                    app.capture_geometry();
                     app.layout();
                     app.push_state(false);
                 }
                 WindowEvent::CloseRequested => {
-                    // Same pre-teardown download pause as the
-                    // WinClose command arm.
-                    app.dl.backend().0.pause_all_and_persist();
-                    app.capture_geometry();
-                    // Pending visits record before the final save,
-                    // as in the WinClose arm. the whole id-keyed
-                    // candidate queue, titles included.
-                    for idx in 0..app.tabs.len() {
-                        for rec in app.tabs[idx].pending_visit.flush_all() {
-                            app.record_visit_and_title(idx, &rec.url, rec.typed, None);
-                        }
-                    }
-                    app.save_state();
-                    app.flush_nav_save();
+                    app.exit_flush();
                     *control_flow = ControlFlow::Exit;
                 }
                 WindowEvent::Focused(false) => {
@@ -10487,4 +13873,131 @@ fn run_with_server(server: FileServer) {
             _ => {}
         }
     });
+}
+
+#[cfg(test)]
+mod shield_fetch_tests {
+    use super::{shield_backoff_wait, winhttp_error_words};
+
+    #[test]
+    fn winhttp_errors_read_as_plain_words() {
+        assert!(winhttp_error_words(12002).contains("timed out"));
+        assert!(winhttp_error_words(12007).contains("could not resolve host name"));
+        assert!(winhttp_error_words(12029).contains("could not connect"));
+        assert!(winhttp_error_words(12175).contains("TLS/certificate error"));
+        assert!(winhttp_error_words(12030).contains("connection error"));
+        assert!(winhttp_error_words(12152).contains("invalid server response"));
+        // Unmapped codes keep their number for diagnosis.
+        assert_eq!(winhttp_error_words(99999), "network error 99999");
+    }
+
+    #[test]
+    fn migration_lock_verdict_covers_fresh_dead_and_recycled_holders() {
+        use super::{migration_lock_verdict, MigrationLockVerdict as V};
+        // Empty/unreadable but fresh: a holder mid-write.
+        assert_eq!(
+            migration_lock_verdict(Some(""), 100, 10, Some(5), false, None),
+            V::Held
+        );
+        assert_eq!(
+            migration_lock_verdict(None, 100, 10, Some(5), false, None),
+            V::Held
+        );
+        // Empty and stale: a crashed holder's leftover.
+        assert_eq!(
+            migration_lock_verdict(Some(""), 60_000, 10, Some(5), false, None),
+            V::Break
+        );
+        // Dead holder.
+        assert_eq!(
+            migration_lock_verdict(Some("42 7"), 60_000, 10, Some(5), false, None),
+            V::Break
+        );
+        // Alive holder, start times agree: held.
+        assert_eq!(
+            migration_lock_verdict(Some("42 7"), 60_000, 10, Some(5), true, Some(7)),
+            V::Held
+        );
+        // Alive pid, different start: recycled, real holder gone.
+        assert_eq!(
+            migration_lock_verdict(Some("42 7"), 60_000, 10, Some(5), true, Some(9)),
+            V::Break
+        );
+        // Our own lock, and a pid recycled to us.
+        assert_eq!(
+            migration_lock_verdict(Some("10 5"), 100, 10, Some(5), true, Some(5)),
+            V::AlreadyOurs
+        );
+        assert_eq!(
+            migration_lock_verdict(Some("10 3"), 60_000, 10, Some(5), true, Some(5)),
+            V::Break
+        );
+    }
+
+    #[test]
+    fn count_labels_and_import_notice_use_singular_forms() {
+        use super::{bookmark_import_notice, count_label};
+        assert_eq!(count_label(1, "bookmark", "bookmarks"), "1 bookmark");
+        assert_eq!(count_label(2, "bookmark", "bookmarks"), "2 bookmarks");
+        assert_eq!(count_label(0, "entry", "entries"), "0 entries");
+        assert_eq!(bookmark_import_notice(1, 0), "Imported 1 bookmark");
+        assert_eq!(
+            bookmark_import_notice(1, 1),
+            "Imported 1 bookmark, 1 entry skipped (duplicate, screened, or over the limit)"
+        );
+        assert_eq!(
+            bookmark_import_notice(3, 2),
+            "Imported 3 bookmarks, 2 entries skipped (duplicate, screened, or over the limit)"
+        );
+    }
+
+    #[test]
+    fn leaf_name_redacts_parent_paths() {
+        use super::leaf_name;
+        use std::path::Path;
+        assert_eq!(leaf_name(Path::new("/home/someone/AppData/Pico")), "Pico");
+        assert_eq!(leaf_name(Path::new("pico.log")), "pico.log");
+        assert_eq!(leaf_name(Path::new("/")), "(root)");
+    }
+
+    #[test]
+    fn shield_generations_hash_apart_and_wrap_with_the_guard() {
+        use super::{shield_script_hash, wrapped_shield_script};
+        assert_ne!(shield_script_hash("partial"), shield_script_hash("full"));
+        assert_eq!(shield_script_hash("same"), shield_script_hash("same"));
+        let wrapped = wrapped_shield_script(3, "PAYLOAD");
+        assert!(wrapped.contains("__picoShieldGen"));
+        assert!(wrapped.contains("if(g>3)return;"));
+        assert!(wrapped.contains("__picoShieldCosmetic=0"));
+        assert!(wrapped.contains("__picoShieldScriptlets=0"));
+        assert!(!wrapped.contains("__picoCollapse=0"));
+        assert!(wrapped.contains("PAYLOAD"));
+    }
+
+    #[test]
+    fn forgetting_permissions_only_drops_the_named_origin() {
+        use super::{forget_permissions_for_origin, remember_permission};
+        remember_permission("https://forget-me.example", "camera", true);
+        remember_permission("https://forget-me.example", "microphone", false);
+        remember_permission("https://keep-me.example", "camera", true);
+        assert_eq!(
+            forget_permissions_for_origin("https://forget-me.example"),
+            2
+        );
+        assert_eq!(
+            forget_permissions_for_origin("https://forget-me.example"),
+            0
+        );
+        assert_eq!(forget_permissions_for_origin("https://keep-me.example"), 1);
+    }
+
+    #[test]
+    fn backoff_ladder_climbs_caps_and_resets_on_progress() {
+        assert_eq!(shield_backoff_wait(0, false), (60, 1));
+        assert_eq!(shield_backoff_wait(1, false), (120, 2));
+        assert_eq!(shield_backoff_wait(2, false), (300, 3));
+        assert_eq!(shield_backoff_wait(3, false), (600, 3));
+        assert_eq!(shield_backoff_wait(99, false), (600, 3));
+        assert_eq!(shield_backoff_wait(3, true), (60, 1));
+    }
 }

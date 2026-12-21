@@ -65,11 +65,18 @@ pub fn classify_origin(url: &str) -> OriginClass {
 
 /// The toggle states, snapshotted once per request by the
 /// handler (a decision must describe one real
-/// instant of the two flags, never a blend of two reads).
+/// instant of the flags, never a blend of two reads). The
+/// `*_site_off` flags are the page origin's per-site
+/// exemptions: an exempt site gets no Shield block or
+/// rewrite (`shield_site_off`) and no Lite block
+/// (`lite_site_off`), whatever the global toggles say; the
+/// two layers exempt independently.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FilterState {
     pub shield_on: bool,
     pub lite_on: bool,
+    pub shield_site_off: bool,
+    pub lite_site_off: bool,
 }
 
 /// The facts of one resource request, prepared by the handler:
@@ -84,6 +91,13 @@ pub struct RequestFacts {
     pub page_url: String,
     pub rtype: ResourceType,
     pub method: Option<String>,
+    /// The page is watch-shaped (committed or live pending
+    /// main-frame URL — see
+    /// `core::lite::effective_page_watch_shaped`). Opening a
+    /// watch-shaped page IS the watch intent, so this grants
+    /// the provisional Media/stream exemption on its own,
+    /// before any designation report can land; the document
+    /// gate still guarantees exactly one element plays.
     pub page_watch_shaped: bool,
     pub tab_chosen: bool,
 }
@@ -111,12 +125,18 @@ pub fn decide(facts: &RequestFacts, state: FilterState, engine: Option<&ShieldEn
     {
         return Verdict::Allow;
     }
-    // An unnamed method proceeds.
-    let method_allows = facts
-        .method
-        .as_deref()
-        .is_none_or(|m| m.eq_ignore_ascii_case("GET") || m.eq_ignore_ascii_case("HEAD"));
-    if state.shield_on && method_allows {
+    let shield_active = state.shield_on && !state.shield_site_off;
+    let lite_active = state.lite_on && !state.lite_site_off;
+    // Every method is the Shield's to judge: POST beacons and
+    // form posts to tracker endpoints are consulted like any
+    // other request, and `$method=` semantics in the engine
+    // decide which rules apply to which method. The
+    // main-frame document law is unchanged and lives in the
+    // engine's type classification: a form-post navigation is
+    // a Document, and only an anchored `$document` rule can
+    // block a Document — generic rules never block it,
+    // whatever the method.
+    if shield_active {
         if let Some(engine) = engine {
             if engine
                 .decide_with_method(
@@ -131,18 +151,27 @@ pub fn decide(facts: &RequestFacts, state: FilterState, engine: Option<&ShieldEn
             }
         }
     }
-    if state.lite_on {
-        // The chosen video's exemption: the page
-        // being watch-shaped, or the tab having designated a
-        // chosen video, means Media-class bytes and stream
-        // shapes are presumed to be the video the user picked
-        // until the play gate says otherwise — the gate, not
-        // the network, is what can tell the chosen element
-        // from a sidebar preview, so the network's job here is
-        // only to not starve it. Images and fonts get no
-        // exemption: thumbnails and posters stay dead even on
-        // watch pages (and a poster is not needed to play).
-        let chosen_context = facts.page_watch_shaped || facts.tab_chosen;
+    if lite_active {
+        // The chosen video's exemption, provisional form:
+        // a designated chosen video OR a watch-shaped page
+        // means Media-class bytes and stream shapes are
+        // presumed to be the video the user came to watch.
+        // Opening a watch-shaped page IS the intent signal —
+        // the old law ("watch shape alone grants nothing")
+        // made the exemption wait on an asynchronous
+        // designation report, and MSE players fetch their
+        // init segments before/independent of play() and
+        // immediately after it, so the first segments met a
+        // synthesized empty 200 the player could treat as
+        // terminal (the refresh-until-it-plays bug). The
+        // document gate remains the guarantee that exactly
+        // one element actually plays; this exemption only
+        // stops poisoning its bytes. Images and fonts get no
+        // exemption either way: thumbnails and posters stay
+        // dead even on a watch page (and a poster is not
+        // needed to play). Default-deny stands on every
+        // non-watch page without a designation.
+        let chosen_context = facts.tab_chosen || facts.page_watch_shaped;
         if crate::core::lite::is_lite_class(facts.rtype)
             && !(facts.rtype == ResourceType::Media && chosen_context)
         {
@@ -153,9 +182,10 @@ pub fn decide(facts: &RequestFacts, state: FilterState, engine: Option<&ShieldEn
         // the step-4 `$removeparam` pass below, exactly like a
         // stream shape in a chosen context, so tracking
         // parameters on the chosen video's own media URLs are
-        // still stripped. Default-deny stands on
-        // home/channel/search pages (their stream fetches are
-        // previews). The matcher is deliberately narrow
+        // still stripped. Default-deny stands everywhere else
+        // — home/channel/search pages without a designation
+        // (their stream fetches are previews until a tap
+        // designates one). The matcher is deliberately narrow
         // (core::lite::is_media_stream_url): API JSON —
         // including the innertube player responses the Shield
         // prunes — is not a stream shape and never matches.
@@ -167,11 +197,12 @@ pub fn decide(facts: &RequestFacts, state: FilterState, engine: Option<&ShieldEn
         }
     }
     // The `$removeparam` pass runs last: only
-    // a request both layers allowed can be rewritten, under
-    // the same GET/HEAD gate as the Shield block step. A
-    // rewrite never rescues a blocked request and never blocks
-    // an allowed one.
-    if state.shield_on && method_allows {
+    // a request both layers allowed can be rewritten, for
+    // every method like the Shield block step (`$method=`
+    // scoping inside the engine still applies). A rewrite
+    // never rescues a blocked request and never blocks an
+    // allowed one.
+    if shield_active {
         if let Some(engine) = engine {
             if let Some(new_url) = engine.rewritten_url(
                 &facts.url,
@@ -284,28 +315,45 @@ pub const LITE_GATE_RUNTIME: &str = r#"(function () {
     if (!host || host === "localhost" || host === "localhost." || host === "::1" || host === "[::1]" || host === "0.0.0.0" ||
         host.endsWith(".localhost") || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)) return;
     if (window.__picoLiteGate && window.__picoLiteGate.installed) {
-      // Re-arm (Lite toggled back on for a live document):
-      // clear the disarm flag, reset the designation (the
-      // toggle law) and stop anything unchosen that is
-      // playing right now.
+      // Re-arm. Two callers share this entry: the load-finish
+      // re-push (same document, designation PRESERVED — the
+      // old reset here could pause the main video and drop
+      // its host flag mid-load) and a Lite toggle back on
+      // (full reset, the toggle law). The toggle path sets
+      // __picoLiteGateReset before evaluating; anything else
+      // is a re-push and preserves.
+      var doReset = window.__picoLiteGateReset === 1;
+      window.__picoLiteGateReset = 0;
       window.__picoLiteGateOff = 0;
-      try { window.__picoLiteGate.reset(); } catch (e) {}
-      try { window.__picoLiteGate.sweep(); } catch (e) {}
+      try {
+        if (typeof window.__picoLiteGate.rearm === "function") {
+          window.__picoLiteGate.rearm(doReset);
+        } else {
+          window.__picoLiteGate.reset();
+          window.__picoLiteGate.sweep();
+        }
+      } catch (e) {}
       return;
     }
+    window.__picoLiteGateReset = 0;
     var proto = window.HTMLMediaElement && window.HTMLMediaElement.prototype;
     if (!proto || typeof proto.play !== "function") return;
     var original = proto.play;
     var marks = new WeakMap();
     var INTENT_WINDOW_MS = 2000;
     var ROUTE_INTENT_TTL_MS = 30000;
+    var RE_REPORT_MS = 5000;
     var WATCH_SEGMENTS = { watch: 1, video: 1, view: 1, play: 1, episode: 1, clip: 1 };
     var chosen = null;
     var reported = false;
+    var lastReportAt = 0;
     var lastGestureAt = 0;
     var routeIntentUntil = 0;
     var routeHref = "";
     var freshWatch = false;
+    var observer = null;
+    var observerTimer = 0;
+    var earlyQueued = false;
     function watchShaped() {
       try {
         var parts = (location.pathname || "").split("/");
@@ -318,6 +366,7 @@ pub const LITE_GATE_RUNTIME: &str = r#"(function () {
     function resetChoice() {
       chosen = null;
       reported = false;
+      lastReportAt = 0;
       routeIntentUntil = 0;
       freshWatch = watchShaped();
     }
@@ -351,10 +400,23 @@ pub const LITE_GATE_RUNTIME: &str = r#"(function () {
         if (prevId !== null && newId !== null && prevId === newId) return;
         var followedGesture = lastGestureAt > 0 && (Date.now() - lastGestureAt) <= INTENT_WINDOW_MS;
         var viaPopstate = !!(ev && ev.type === "popstate");
+        // Watch-to-watch continuation (autoplay-next, the
+        // next-episode hop): the user is already watching,
+        // so the route itself is the intent — no fresh
+        // gesture exists to read, and without this the next
+        // video could never designate.
+        var continuation = prevId !== null && newId !== null;
         chosen = null;
         reported = false;
+        lastReportAt = 0;
         freshWatch = false;
-        routeIntentUntil = followedGesture ? Date.now() + ROUTE_INTENT_TTL_MS : (viaPopstate ? Date.now() + 2000 : 0);
+        routeIntentUntil = (followedGesture || continuation) ? Date.now() + ROUTE_INTENT_TTL_MS : (viaPopstate ? Date.now() + 2000 : 0);
+        if (routeIntentUntil) {
+          startObserver();
+          earlyDesignate();
+        } else {
+          stopObserver();
+        }
       } catch (e) {}
     }
     function wrapHistory(name) {
@@ -437,33 +499,115 @@ pub const LITE_GATE_RUNTIME: &str = r#"(function () {
     function isFirstVideo(el) {
       try { return el.tagName === "VIDEO" && document.querySelector("video") === el; } catch (e) { return false; }
     }
+    function hasLargeVideo() {
+      try {
+        var vs = document.querySelectorAll("video");
+        for (var i = 0; i < vs.length; i++) {
+          if (isLarge(vs[i])) return true;
+        }
+      } catch (e) {}
+      return false;
+    }
     function canChoose(el) {
       // (i) A direct tap on the element or its controls
       // container chooses it, on any page, at any size.
       if (marked(el)) return true;
       try { if (!el || el.tagName !== "VIDEO") return false; } catch (e) { return false; }
-      // (ii) A route change that followed a tap anywhere:
-      // the next LARGE video to ask becomes chosen.
+      // (ii) A route change that followed a tap anywhere —
+      // or a watch-to-watch continuation: the next LARGE
+      // video to ask becomes chosen.
       if (routeIntentUntil && Date.now() <= routeIntentUntil && isLarge(el)) return true;
       // (iii) A fresh watch-shaped load: the first LARGE
       // video to ask becomes chosen with no gesture at all;
       // if it has no layout size yet, the first video in DOM
-      // order stands in for it.
-      if (freshWatch && (isLarge(el) || (renderedWidth(el) === 0 && isFirstVideo(el)))) return true;
+      // order stands in for it — but only while NO large
+      // video exists, so a hidden/preview element can never
+      // steal the designation from the real player.
+      if (freshWatch && (isLarge(el) || (renderedWidth(el) === 0 && isFirstVideo(el) && !hasLargeVideo()))) return true;
       return false;
     }
-    function designate(el) {
+    function reportChosen() {
+      reported = true;
+      lastReportAt = Date.now();
+      try {
+        if (window.ipc && typeof window.ipc.postMessage === "function") {
+          window.ipc.postMessage(JSON.stringify({ kind: "lite_chosen" }));
+        }
+      } catch (e) {}
+    }
+    function designate(el, alwaysReport) {
+      var prev = chosen;
       chosen = el;
       freshWatch = false;
       routeIntentUntil = 0;
-      if (!reported) {
-        reported = true;
-        try {
-          if (window.ipc && typeof window.ipc.postMessage === "function") {
-            window.ipc.postMessage(JSON.stringify({ kind: "lite_chosen" }));
-          }
-        } catch (e) {}
+      stopObserver();
+      // A transfer pauses the element it replaces: exactly
+      // one element plays, even when the designation moves.
+      if (prev && prev !== el) {
+        try { if (!prev.paused) prev.pause(); } catch (e) {}
       }
+      if (!reported || alwaysReport) reportChosen();
+    }
+    function intentActive() {
+      return freshWatch || (routeIntentUntil && Date.now() <= routeIntentUntil);
+    }
+    // Early designation: MSE players fetch init segments
+    // before/independent of play(), so waiting for play()
+    // to designate is the race that poisoned first loads.
+    // While watch/route intent is active and nothing is
+    // chosen, watch the DOM and designate the qualifying
+    // video the moment it appears — before its segments.
+    function earlyDesignate() {
+      try {
+        if (window.__picoLiteGateOff === 1) return;
+        if (chosenStale()) releaseStaleChosen();
+        if (chosen || !intentActive()) return;
+        var vs = document.querySelectorAll("video");
+        var i;
+        for (i = 0; i < vs.length; i++) {
+          if (isLarge(vs[i])) { designate(vs[i]); return; }
+        }
+        // No large video yet: the zero-width first-in-DOM
+        // stand-in, under the same steal guard as canChoose.
+        if (freshWatch && vs.length > 0 && renderedWidth(vs[0]) === 0) {
+          designate(vs[0]);
+        }
+      } catch (e) {}
+    }
+    function queueEarly() {
+      if (earlyQueued) return;
+      earlyQueued = true;
+      try {
+        setTimeout(function () {
+          earlyQueued = false;
+          earlyDesignate();
+        }, 0);
+      } catch (e) { earlyQueued = false; }
+    }
+    function startObserver() {
+      try {
+        if (observer || typeof window.MutationObserver !== "function") return;
+        if (!intentActive() || chosen) return;
+        observer = new window.MutationObserver(function () {
+          try {
+            if (window.__picoLiteGateOff === 1) return;
+            if (chosen || !intentActive()) { stopObserver(); return; }
+            queueEarly();
+          } catch (e) {}
+        });
+        var root = document.documentElement || document;
+        observer.observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ["class", "style"] });
+        // Bounded watch: a player that has not appeared in
+        // 30s designates through play() as before; the
+        // observer never lives for the whole page.
+        observerTimer = setTimeout(stopObserver, ROUTE_INTENT_TTL_MS);
+      } catch (e) { observer = null; }
+    }
+    function stopObserver() {
+      try { if (observer) observer.disconnect(); } catch (e) {}
+      observer = null;
+      try { if (observerTimer) clearTimeout(observerTimer); } catch (e) {}
+      observerTimer = 0;
     }
     function refusal() {
       try {
@@ -477,6 +621,7 @@ pub const LITE_GATE_RUNTIME: &str = r#"(function () {
     function releaseStaleChosen() {
       chosen = null;
       reported = false;
+      lastReportAt = 0;
       try {
         if (window.ipc && typeof window.ipc.postMessage === "function") {
           window.ipc.postMessage(JSON.stringify({ kind: "lite_unchosen" }));
@@ -486,13 +631,28 @@ pub const LITE_GATE_RUNTIME: &str = r#"(function () {
     function chosenStale() {
       return !!(chosen && !chosen.isConnected);
     }
+    // The designation report is one-shot IPC; if it was
+    // lost or the host cleared its mirror, the chosen
+    // element's own play() re-reports it, throttled.
+    function healReport() {
+      try {
+        if (!reported || (Date.now() - lastReportAt) >= RE_REPORT_MS) reportChosen();
+      } catch (e) {}
+    }
     function gatedPlay() {
       try {
         if (window.__picoLiteGateOff === 1) return original.apply(this, arguments);
         if (chosenStale()) releaseStaleChosen();
-        if (this === chosen) return original.apply(this, arguments);
+        if (this === chosen) { healReport(); return original.apply(this, arguments); }
         if (!chosen && canChoose(this)) {
           designate(this);
+          return original.apply(this, arguments);
+        }
+        // Gesture transfer: a direct tap on a different
+        // element is the user's intent and overrides any
+        // earlier designation (including a stolen one).
+        if (chosen && marked(this)) {
+          designate(this, true);
           return original.apply(this, arguments);
         }
         try { this.pause(); } catch (e) {}
@@ -507,8 +667,9 @@ pub const LITE_GATE_RUNTIME: &str = r#"(function () {
         var el = ev && ev.target;
         if (!el || !(el instanceof window.HTMLMediaElement)) return;
         if (chosenStale()) releaseStaleChosen();
-        if (el === chosen) return;
+        if (el === chosen) { healReport(); return; }
         if (!chosen && canChoose(el)) { designate(el); return; }
+        if (chosen && marked(el)) { designate(el, true); return; }
         try { el.pause(); } catch (e) {}
       } catch (e) {}
     }
@@ -526,7 +687,31 @@ pub const LITE_GATE_RUNTIME: &str = r#"(function () {
         }
       } catch (e) {}
     }
+    function rearm(doReset) {
+      try {
+        if (doReset) {
+          // Lite toggled back on: full reset both sides
+          // (the host cleared its flags at the toggle).
+          try { routeHref = location.href; } catch (e) {}
+          resetChoice();
+        } else if (chosenStale()) {
+          // Load-finish re-push, chosen element gone: release
+          // it and let a watch-shaped page re-designate.
+          releaseStaleChosen();
+          freshWatch = watchShaped();
+        } else if (chosen) {
+          // Load-finish re-push, chosen element alive:
+          // preserve it and re-report, healing any host-side
+          // desync. The sweep below touches only unchosen.
+          reportChosen();
+        }
+        startObserver();
+        earlyDesignate();
+        sweep();
+      } catch (e) {}
+    }
     function restore() {
+      stopObserver();
       try { proto.play = original; } catch (e) {}
       try {
         if (history.pushState && history.pushState.__picoLiteWrapped) history.pushState = history.pushState.__picoLiteOriginal;
@@ -554,10 +739,14 @@ pub const LITE_GATE_RUNTIME: &str = r#"(function () {
     window.addEventListener("popstate", onRoute);
     window.addEventListener("hashchange", onRoute);
     window.__picoLiteGateOff = 0;
-    window.__picoLiteGate = { installed: true, sweep: sweep, restore: restore, reset: function () {
+    window.__picoLiteGate = { installed: true, sweep: sweep, restore: restore, rearm: rearm, reset: function () {
       try { routeHref = location.href; } catch (e) {}
       resetChoice();
+      startObserver();
+      earlyDesignate();
     } };
+    startObserver();
+    earlyDesignate();
     sweep();
   } catch (e) { /* never break the page */ }
 })();
@@ -598,6 +787,8 @@ mod tests {
     const ON_ON: FilterState = FilterState {
         shield_on: true,
         lite_on: true,
+        shield_site_off: false,
+        lite_site_off: false,
     };
 
     #[test]
@@ -640,7 +831,9 @@ mod tests {
                 &f2,
                 FilterState {
                     shield_on: false,
-                    lite_on: true
+                    lite_on: true,
+                    shield_site_off: false,
+                    lite_site_off: false
                 },
                 Some(&e)
             ),
@@ -675,7 +868,9 @@ mod tests {
                 &f,
                 FilterState {
                     shield_on: false,
-                    lite_on: false
+                    lite_on: false,
+                    shield_site_off: false,
+                    lite_site_off: false
                 },
                 Some(&e)
             ),
@@ -802,6 +997,36 @@ mod tests {
         assert!(LITE_GATE_RUNTIME.contains("proto.play = gatedPlay"));
         assert!(!LITE_GATE_RUNTIME.contains("window.fetch"));
         assert!(!LITE_GATE_RUNTIME.contains("XMLHttpRequest"));
+        // Early designation: a bounded MutationObserver
+        // designates the qualifying video when it appears,
+        // before play()/segments, and disconnects once
+        // designated.
+        assert!(LITE_GATE_RUNTIME.contains("MutationObserver"));
+        assert!(LITE_GATE_RUNTIME.contains("earlyDesignate"));
+        assert!(LITE_GATE_RUNTIME.contains("observer.disconnect()"));
+        assert!(LITE_GATE_RUNTIME.contains("startObserver"));
+        assert!(LITE_GATE_RUNTIME.contains("stopObserver"));
+        // Steal guard: the zero-width first-DOM fallback only
+        // fires while no large video exists.
+        assert!(LITE_GATE_RUNTIME.contains("hasLargeVideo"));
+        assert!(LITE_GATE_RUNTIME.contains("!hasLargeVideo()"));
+        // Gesture transfer: a marked play() on another
+        // element takes the designation (and re-reports).
+        assert!(LITE_GATE_RUNTIME.contains("designate(this, true)"));
+        assert!(LITE_GATE_RUNTIME.contains("designate(el, true)"));
+        // Watch-to-watch continuation intent (autoplay-next).
+        assert!(LITE_GATE_RUNTIME.contains("continuation"));
+        assert!(LITE_GATE_RUNTIME.contains("prevId !== null && newId !== null"));
+        // Re-report healing, throttled to once per 5s.
+        assert!(LITE_GATE_RUNTIME.contains("RE_REPORT_MS = 5000"));
+        assert!(LITE_GATE_RUNTIME.contains("healReport"));
+        assert!(LITE_GATE_RUNTIME.contains("lastReportAt"));
+        // Re-arm preserve: the toggle reset marker is the
+        // only full reset; a load-finish re-push preserves a
+        // connected chosen element and re-reports it.
+        assert!(LITE_GATE_RUNTIME.contains("__picoLiteGateReset"));
+        assert!(LITE_GATE_RUNTIME.contains("rearm"));
+        assert!(LITE_GATE_RUNTIME.contains("rearm(doReset)"));
     }
 
     #[test]
@@ -820,6 +1045,8 @@ mod tests {
         let lite_only = FilterState {
             shield_on: false,
             lite_on: true,
+            shield_site_off: false,
+            lite_site_off: false,
         };
         // MSE segment shapes through fetch/XHR: Lite's now.
         for url in [
@@ -860,7 +1087,9 @@ mod tests {
                 &f,
                 FilterState {
                     shield_on: false,
-                    lite_on: false
+                    lite_on: false,
+                    shield_site_off: false,
+                    lite_site_off: false
                 },
                 Some(&e)
             ),
@@ -877,11 +1106,21 @@ mod tests {
 
     #[test]
     fn regression_watch_page_main_video_lives_under_lite() {
+        // The provisional law: opening a watch-shaped page IS
+        // the watch intent, so media and stream shapes pass
+        // BEFORE any designation report can land — MSE
+        // players fetch init segments ahead of play(), and
+        // the old designation-first law answered those with
+        // an empty 200 the player could treat as terminal
+        // (refresh-until-it-plays). The document gate still
+        // guarantees exactly one element actually plays.
         let e = engine();
         let page = "https://www.youtube.com/watch?v=fixture1";
         let lite_only = FilterState {
             shield_on: false,
             lite_on: true,
+            shield_site_off: false,
+            lite_site_off: false,
         };
         for (url, rt) in [
             (
@@ -897,19 +1136,35 @@ mod tests {
             ("https://cdn.example/media/movie.mp4", Other),
         ] {
             let f = facts(url, page, rt);
+            assert!(f.page_watch_shaped, "fixture page is watch-shaped");
+            assert!(!f.tab_chosen, "no designation has landed yet");
             assert_eq!(
                 decide(&f, lite_only, Some(&e)),
                 Verdict::Allow,
-                "{url} {rt:?}"
+                "watch page pre-designation: {url} {rt:?}"
+            );
+            let mut chosen = f.clone();
+            chosen.tab_chosen = true;
+            assert_eq!(
+                decide(&chosen, lite_only, Some(&e)),
+                Verdict::Allow,
+                "designated: {url} {rt:?}"
             );
         }
-        // Thumbnails/posters/fonts on the same page: still dead.
+        // Thumbnails/posters/fonts on the same page: still
+        // dead, designated or not.
         for rt in [Image, Font] {
-            let f = facts("https://i.ytimg.com/vi/abc/hqdefault.jpg", page, rt);
+            let mut f = facts("https://i.ytimg.com/vi/abc/hqdefault.jpg", page, rt);
             assert_eq!(
                 decide(&f, lite_only, Some(&e)),
                 Verdict::LiteBlock(rt),
                 "{rt:?}"
+            );
+            f.tab_chosen = true;
+            assert_eq!(
+                decide(&f, lite_only, Some(&e)),
+                Verdict::LiteBlock(rt),
+                "chosen context never covers {rt:?}"
             );
         }
         // The innertube player response still passes (the
@@ -920,6 +1175,67 @@ mod tests {
             Xhr,
         );
         assert_eq!(decide(&f, lite_only, Some(&e)), Verdict::Allow);
+    }
+
+    #[test]
+    fn recorded_watch_load_sequence_verdicts_in_order() {
+        // A recorded watch-page load, request by request, with
+        // BOTH layers on and no designation landed yet (the
+        // race window): document, player API, the first MSE
+        // segments, a thumbnail, and an ad endpoint a hand-fed
+        // rule hits. The segments must pass pre-designation;
+        // the thumbnail is Lite's; the ad endpoint is the
+        // Shield's. No host is whitelisted — the page's watch
+        // shape is the whole exemption.
+        let e = ShieldEngine::compile(&["||ads.example.com^"]);
+        let page = "https://www.youtube.com/watch?v=fixture1";
+        let sequence: [(&str, ResourceType, Verdict); 7] = [
+            (page, Document, Verdict::Allow),
+            (
+                "https://www.youtube.com/youtubei/v1/player?key=abc",
+                Xhr,
+                Verdict::Allow,
+            ),
+            (
+                "https://rr1.googlevideo.com/videoplayback?id=abc&itag=137&range=0-1023",
+                Xhr,
+                Verdict::Allow,
+            ),
+            (
+                "https://rr1.googlevideo.com/videoplayback?id=abc&itag=140&range=0-1023",
+                Other,
+                Verdict::Allow,
+            ),
+            (
+                "https://rr1.googlevideo.com/videoplayback?id=abc&itag=137",
+                Media,
+                Verdict::Allow,
+            ),
+            (
+                "https://i.ytimg.com/vi/abc/hqdefault.jpg",
+                Image,
+                Verdict::LiteBlock(Image),
+            ),
+            (
+                "https://ads.example.com/pagead/interaction",
+                Xhr,
+                Verdict::ShieldBlock(Xhr),
+            ),
+        ];
+        for (i, (url, rt, want)) in sequence.iter().enumerate() {
+            let f = facts(url, page, *rt);
+            assert!(!f.tab_chosen, "step {i}: pre-designation");
+            assert_eq!(decide(&f, ON_ON, Some(&e)), *want, "step {i}: {url} {rt:?}");
+        }
+        // The same segment on the home page, still
+        // undesignated, is a preview fetch: Lite-blocked.
+        // Default-deny off watch pages is untouched.
+        let f = facts(
+            "https://rr1.googlevideo.com/videoplayback?id=abc&itag=137",
+            "https://www.youtube.com/",
+            Xhr,
+        );
+        assert_eq!(decide(&f, ON_ON, Some(&e)), Verdict::LiteBlock(Xhr));
     }
 
     #[test]
@@ -934,6 +1250,8 @@ mod tests {
         let lite_only = FilterState {
             shield_on: false,
             lite_on: true,
+            shield_site_off: false,
+            lite_site_off: false,
         };
         let mut chosen = facts("https://cdn.example/media/movie.mp4", page, Media);
         chosen.tab_chosen = true;
@@ -961,12 +1279,37 @@ mod tests {
             Xhr,
         );
         assert_eq!(decide(&f, lite_only, Some(&e)), Verdict::LiteBlock(Xhr));
+        // The provisional half: a watch-shaped page with NO
+        // designation yet passes media/stream shapes (the
+        // intent is the page itself)…
+        let watch = "https://www.youtube.com/watch?v=fixture1";
+        for (url, rt) in [
+            ("https://cdn.example/media/movie.mp4", Media),
+            ("https://cdn.example/hls/master.m3u8", Xhr),
+        ] {
+            let f = facts(url, watch, rt);
+            assert!(!f.tab_chosen && f.page_watch_shaped);
+            assert_eq!(
+                decide(&f, lite_only, Some(&e)),
+                Verdict::Allow,
+                "provisional watch exemption: {url} {rt:?}"
+            );
+        }
+        // …but never images/fonts, designated or not.
+        let f = facts("https://cdn.example/pic.png", watch, Image);
+        assert_eq!(decide(&f, lite_only, Some(&e)), Verdict::LiteBlock(Image));
         // Shield still wins inside a chosen context: a
-        // rule-hit stream is the Shield's, not Lite's pass.
+        // rule-hit stream is the Shield's, not Lite's pass —
+        // designated and provisional alike.
         let mut ad = facts(
             "https://ads.example.com/banner-ad.mp4",
             "https://www.youtube.com/watch?v=fixture1",
             Media,
+        );
+        assert_eq!(
+            decide(&ad, ON_ON, Some(&e)),
+            Verdict::ShieldBlock(Media),
+            "provisional context: the Shield rule still hits first"
         );
         ad.tab_chosen = true;
         assert_eq!(
@@ -977,24 +1320,60 @@ mod tests {
     }
 
     #[test]
-    fn matrix_method_gate_head_and_post_law() {
-        // HEAD stands with GET; POST is never the Shield's —
-        // not even for a $method=post rule (those rules
-        // compile into the engine but the pipeline's gate is
-        // the law the browser actually lives by).
-        let e = ShieldEngine::compile(&["||ads.example.com^", "||post.example^$method=post"]);
+    fn matrix_every_method_is_the_shields_to_judge() {
+        // The new posture, replacing the old GET/HEAD gate:
+        // the pipeline consults the engine for every method
+        // and `$method=` semantics decide. A `$method=post`
+        // rule blocks a POST beacon, a plain rule blocks a
+        // POST tracker, and `$method=` scoping still spares
+        // the methods it does not name.
+        let e = ShieldEngine::compile(&[
+            "||ads.example.com^",
+            "||post.example^$method=post",
+            "/banner-ad.",
+            "||docblock.example^$document",
+        ]);
         let page = "https://news.example/";
         let mut f = facts("https://ads.example.com/x.js", page, Script);
         f.method = Some("HEAD".to_string());
         assert_eq!(decide(&f, ON_ON, Some(&e)), Verdict::ShieldBlock(Script));
-        let mut f = facts("https://post.example/x", page, Script);
+        // $method=post blocks the POST beacon…
+        let mut f = facts("https://post.example/collect", page, Ping);
+        f.method = Some("POST".to_string());
+        assert_eq!(decide(&f, ON_ON, Some(&e)), Verdict::ShieldBlock(Ping));
+        // …and spares a GET to the same host.
+        let f = facts("https://post.example/collect", page, Ping);
+        assert_eq!(decide(&f, ON_ON, Some(&e)), Verdict::Allow);
+        // A plain rule blocks a POST tracker (no $method=
+        // needed — unscoped rules apply to every method).
+        let mut f = facts("https://ads.example.com/collect", page, Xhr);
+        f.method = Some("POST".to_string());
+        assert_eq!(decide(&f, ON_ON, Some(&e)), Verdict::ShieldBlock(Xhr));
+        let mut f = facts("https://cdn.example/banner-ad.js", page, Xhr);
+        f.method = Some("POST".to_string());
+        assert_eq!(decide(&f, ON_ON, Some(&e)), Verdict::ShieldBlock(Xhr));
+        // The main-frame document law is unchanged: a
+        // form-post navigation (Document) to a host a plain
+        // or generic rule matches is NOT blocked — only an
+        // anchored $document rule blocks a document, by POST
+        // exactly as by GET.
+        let mut f = facts("https://ads.example.com/submit", page, Document);
+        f.method = Some("POST".to_string());
+        assert_eq!(
+            decide(&f, ON_ON, Some(&e)),
+            Verdict::Allow,
+            "form-post navigation survives generic rules"
+        );
+        let mut f = facts("https://cdn.example/banner-ad.js", page, Document);
         f.method = Some("POST".to_string());
         assert_eq!(decide(&f, ON_ON, Some(&e)), Verdict::Allow);
-        // The engine itself still honors $method= (the seam the
-        // pipeline gates): with the method threaded, POST hits.
-        assert!(e
-            .decide_with_method("https://post.example/x", page, Script, Some("POST"))
-            .is_block());
+        let mut f = facts("https://docblock.example/submit", page, Document);
+        f.method = Some("POST".to_string());
+        assert_eq!(
+            decide(&f, ON_ON, Some(&e)),
+            Verdict::ShieldBlock(Document),
+            "$document still blocks a document"
+        );
     }
     #[test]
     fn matrix_origin_dimension() {
@@ -1033,27 +1412,31 @@ mod tests {
                 &f,
                 FilterState {
                     shield_on: true,
-                    lite_on: false
+                    lite_on: false,
+                    shield_site_off: false,
+                    lite_site_off: false
                 },
                 Some(&e)
             ),
             Verdict::Allow
         );
+        // A POST is the Shield's like any method: the rule
+        // hit is the Shield's, not Lite's.
         let mut f = facts(
             "https://ads.example.com/banner.png",
             "https://news.example/",
             Image,
         );
         f.method = Some("POST".to_string());
-        assert_eq!(decide(&f, ON_ON, Some(&e)), Verdict::LiteBlock(Image));
+        assert_eq!(decide(&f, ON_ON, Some(&e)), Verdict::ShieldBlock(Image));
     }
 
     #[test]
     fn removeparam_rewrite_is_the_last_step() {
         // G3 composition: a $removeparam hit rewrites only a
-        // request both layers allowed, under the same GET/HEAD
-        // gate as Shield blocking; a Shield block still wins
-        // over a rewrite, and Lite's classes are untouched.
+        // request both layers allowed, for every method like
+        // Shield blocking; a Shield block still wins over a
+        // rewrite, and Lite's classes are untouched.
         let e = ShieldEngine::compile(&[
             "||tracker.example^$removeparam=utm_source",
             "||ads.example.com^",
@@ -1075,20 +1458,26 @@ mod tests {
                 &f,
                 FilterState {
                     shield_on: false,
-                    lite_on: true
+                    lite_on: true,
+                    shield_site_off: false,
+                    lite_site_off: false
                 },
                 Some(&e)
             ),
             Verdict::Allow
         );
-        // POST: outside the Shield method gate — no rewrite.
+        // POST: consulted like any method — the rewrite
+        // applies to a form-post target too.
         let mut post = facts(
             "https://tracker.example/p?utm_source=x&id=7",
             page,
             ResourceType::Document,
         );
         post.method = Some("POST".to_string());
-        assert_eq!(decide(&post, ON_ON, Some(&e)), Verdict::Allow);
+        assert_eq!(
+            decide(&post, ON_ON, Some(&e)),
+            Verdict::Rewrite("https://tracker.example/p?id=7".to_string())
+        );
         // A blocked URL is blocked, never rewritten first.
         let f = facts(
             "https://ads.example.com/banner.png?utm_source=x",
@@ -1117,7 +1506,9 @@ mod tests {
             Verdict::Rewrite("https://media.example/movie.mp4?id=7".to_string()),
             "chosen tab: the rewrite applies"
         );
-        // Same on a watch-shaped page with no tab designation.
+        // A watch-shaped page with no tab designation yet is
+        // a provisional chosen context: Lite allows, and the
+        // rewrite pass still applies to its media URLs.
         let f = facts(
             "https://media.example/movie.mp4?utm_source=x&id=7",
             "https://www.youtube.com/watch?v=fixture1",
@@ -1126,7 +1517,7 @@ mod tests {
         assert_eq!(
             decide(&f, ON_ON, Some(&e)),
             Verdict::Rewrite("https://media.example/movie.mp4?id=7".to_string()),
-            "watch page: the rewrite applies"
+            "provisional watch context: allowed and rewritten"
         );
         // Without a matching rule the chosen media request is
         // a plain Allow, and without a chosen context the same
@@ -1149,5 +1540,52 @@ mod tests {
             Verdict::LiteBlock(Media),
             "no chosen context: Lite still blocks, rewrite never rescues"
         );
+    }
+
+    #[test]
+    fn matrix_per_site_exemptions_are_independent() {
+        // shield_site_off: no ShieldBlock and no Rewrite for
+        // the page, Lite still blocks its classes.
+        // lite_site_off: no LiteBlock, the Shield still
+        // blocks. Both off: everything passes.
+        let e = ShieldEngine::compile(&[
+            "||ads.example.com^",
+            "||tracker.example^$removeparam=utm_source",
+        ]);
+        let page = "https://news.example/";
+        let ad_img = facts("https://ads.example.com/banner.png", page, Image);
+        let plain_img = facts("https://cdn.example/pic.png", page, Image);
+        let rewrite = facts(
+            "https://tracker.example/p?utm_source=x&id=7",
+            page,
+            Document,
+        );
+        let shield_off = FilterState {
+            shield_site_off: true,
+            ..ON_ON
+        };
+        assert_eq!(
+            decide(&ad_img, shield_off, Some(&e)),
+            Verdict::LiteBlock(Image),
+            "exempt from Shield, still Lite's image"
+        );
+        assert_eq!(decide(&rewrite, shield_off, Some(&e)), Verdict::Allow);
+        let lite_off = FilterState {
+            lite_site_off: true,
+            ..ON_ON
+        };
+        assert_eq!(
+            decide(&ad_img, lite_off, Some(&e)),
+            Verdict::ShieldBlock(Image),
+            "exempt from Lite, still the Shield's ad"
+        );
+        assert_eq!(decide(&plain_img, lite_off, Some(&e)), Verdict::Allow);
+        let both_off = FilterState {
+            shield_site_off: true,
+            lite_site_off: true,
+            ..ON_ON
+        };
+        assert_eq!(decide(&ad_img, both_off, Some(&e)), Verdict::Allow);
+        assert_eq!(decide(&rewrite, both_off, Some(&e)), Verdict::Allow);
     }
 }

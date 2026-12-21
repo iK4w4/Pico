@@ -1,6 +1,6 @@
 [package]
 name = "pico"
-version = "0.43.0"
+version = "0.44.0"
 edition = "2021"
 description = "A tiny single-file Windows browser for local development: finds running dev servers, blocks ads and trackers, and manages downloads."
 license = "MIT"
@@ -42,6 +42,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Com",
     "Win32_System_DataExchange",
     "Win32_System_Memory",
+    "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",

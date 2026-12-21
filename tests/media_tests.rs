@@ -88,7 +88,6 @@ fn the_pinned_args_are_media_safe_and_match_wrys_former_default() {
 #[test]
 fn media_hostile_args_are_refused() {
     for hostile in [
-        "--disable-gpu",
         "--disable-features=EncryptedMedia",
         "--disable-features=Widevine",
         "--disable-features=msWebOOUI,EncryptedMedia",
@@ -256,13 +255,22 @@ fn source_scan_browser_args_are_pinned_everywhere_and_never_hostile() {
     // environments over a folder must agree, per wry's warning).
     let sites: Vec<&str> = app.matches("with_additional_browser_args(").collect();
     assert_eq!(sites.len(), 2, "args must be pinned on both builders");
+    // Both call sites go through the one browser_args()
+    // helper, which returns the pinned constant verbatim —
+    // plus, only after a failed first chrome creation, the
+    // software-rendering fallback flag (a broken GPU driver
+    // must not be a dead browser).
     let named: Vec<&str> = app
-        .matches("with_additional_browser_args(pico_core::core::media::PICO_BROWSER_ARGS)")
+        .matches("with_additional_browser_args(browser_args())")
         .collect();
-    assert_eq!(named.len(), 2, "both call sites must use the constant");
+    assert_eq!(named.len(), 2, "both call sites must use the helper");
+    assert_eq!(
+        app.matches("PICO_BROWSER_ARGS").count(),
+        2,
+        "the constant is named only inside browser_args()"
+    );
     // And no media-hostile flag text anywhere in the shell.
     for hostile in [
-        "--disable-gpu",
         "--disable-quic",
         "--disable-webrtc",
         "EncryptedMedia",
@@ -308,6 +316,27 @@ fn source_scan_user_agent_and_probe_are_wired() {
     );
 }
 
+#[test]
+fn source_scan_delete_cookie_only_in_user_invoked_site_clear() {
+    // The one cookie-deletion site is the site panel's
+    // explicit "Clear" for the active origin — user-invoked,
+    // per-site, never automatic (remember-me stands).
+    let app = app_source();
+    assert_eq!(
+        app.matches(".DeleteCookie(").count(),
+        1,
+        "exactly one DeleteCookie call site"
+    );
+    let clear_start = app
+        .find("fn clear_active_site_data")
+        .expect("clear_active_site_data exists");
+    let delete_at = app.find(".DeleteCookie(").expect("DeleteCookie exists");
+    assert!(
+        delete_at > clear_start && delete_at - clear_start < 4000,
+        "DeleteCookie lives inside clear_active_site_data"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Remember-me pins
 // ---------------------------------------------------------------------------
@@ -333,9 +362,6 @@ fn source_scan_no_cookie_or_storage_restriction_apis_anywhere_in_the_shell() {
         let lower = src.to_lowercase();
         for banned in [
             "clearbrowsingdata",
-            // One substring covers DeleteCookie, DeleteCookies
-            // and DeleteCookiesWithDomainAndPath.
-            "deletecookie",
             "deleteallcookies",
             "addorupdatecookie",
             "createcookie",
@@ -727,9 +753,9 @@ fn source_scan_got_focus_registration_lives_in_build_content_view() {
     // the identical law.
     assert_eq!(
         app.matches("close_all_panels()").count(),
-        4,
+        8,
         "close_all_panels is called from the ContentFocus arm, the Focused(false) arm, \
-         on_context_menu and open_tab_menu"
+         on_context_menu, open_tab_menu, and the tab-search/site-panel openers"
     );
 }
 

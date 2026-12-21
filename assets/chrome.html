@@ -13,10 +13,13 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
 
 /* Row 1 (40): brand block · tab strip · window controls. The
    brand block is fixed-size (flex: none, nowrap — it never
-   shrinks); the strip is shrink-to-fit and scrolls internally,
-   and the window controls carry margin-left: auto, so the
-   brand and the window controls can never be pushed
-   off-screen. Non-interactive parts of this row (brand text,
+   shrinks); the strip owns the middle space (flex: 1 1 auto)
+   and scrolls internally, and the window controls carry
+   margin-left: auto, so the brand and the window controls
+   can never be pushed off-screen. The strip must NOT be
+   shrink-to-fit: a shrink-to-fit flex container sizes from
+   tab CONTENT, not the tabs' 200px flex-basis, which squeezed
+   every tab to ~129px with dead space beside the strip. Non-interactive parts of this row (brand text,
    empty strip) are the window-drag region — see the pointerdown
    handler. The row's content starts on the shared 12 DIP page
    inset — the brand mark's left edge and the navbar's back
@@ -72,13 +75,13 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
 
 #tabstrip {
   position: relative;
-  flex: 0 1 auto; min-width: 0; height: 40px;
+  flex: 1 1 auto; min-width: 0; height: 40px;
   display: flex; align-items: flex-end; gap: 6px;
   padding: 0 12px; overflow-x: auto; overflow-y: hidden; scrollbar-width: none;
 }
 #tabstrip::-webkit-scrollbar { display: none; }
 .tab {
-  position: relative; z-index: 0; display: flex; align-items: center; gap: 8px;
+  position: relative; z-index: 0; display: flex; align-items: center; gap: 6px;
   min-width: 100px; max-width: 200px; height: 34px; flex: 0 1 200px;
   padding: 0 4px 0 12px; border-radius: var(--r-lg) var(--r-lg) 0 0;
   color: var(--muted); font-size: 12px; text-align: left;
@@ -126,7 +129,10 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
 .tab.start .favicon { background: var(--accent); }
 .tab.failed .favicon { background: var(--warn); }
 .tab .tt {
-  flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  /* min-width forces the mute/close slots to give way first
+     when a tab shrinks toward its 100px floor, so the title
+     keeps a few characters instead of collapsing to one. */
+  flex: 1; min-width: 24px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   pointer-events: none; line-height: 16px;
 }
 .tab .spin {
@@ -138,7 +144,7 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
 .tab.loading .favicon { display: none; }
 @keyframes spin { to { transform: rotate(360deg); } }
 .tab .x {
-  width: 30px; height: 30px; border-radius: var(--r-sm); flex: none;
+  width: 30px; height: 30px; border-radius: var(--r-sm); flex: 0 2 30px; min-width: 18px;
   display: grid; place-items: center; color: var(--faint);
   /* An inactive, unhovered tab hides its close button (the
      browser convention) — always-visible x's compete with the
@@ -151,16 +157,33 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
 .tab .x:hover { box-shadow: var(--neu-raised-sm); color: var(--text); }
 .tab .x:active { box-shadow: var(--neu-pressed); color: var(--text); }
 .tab.dragging { opacity: 0.5; }
+/* Muted glyph: the slot is always reserved (16px, opacity
+   only) so muting never shifts the title or the close box —
+   the same layout-stable trick as the close button. */
+.tab .tab-mute {
+  width: 16px; height: 16px; flex: 0 2 16px; min-width: 14px;
+  display: grid; place-items: center; color: var(--muted);
+  opacity: 0; transition: opacity 120ms ease, color 120ms ease;
+}
+.tab .tab-mute svg.ic { width: 14px; height: 14px; }
+.tab.muted .tab-mute { opacity: 1; }
 #tab-drop {
   position: absolute; left: 0; top: 6px; height: 34px; width: 2px;
   border-radius: var(--r-pill); background: var(--accent);
-  display: none; pointer-events: none; z-index: 2;
+  display: none; pointer-events: none; z-index: 4;
 }
 #tab-drop.on { display: block; }
+/* The + button is the strip's last flex item, right after
+   the last tab. Sticky to the strip's right edge so it stays
+   reachable when the strip scrolls under it; the surface
+   background (the slab's own material) lets tabs slide
+   beneath without a visible seam when it is not stuck. */
 #newtab {
   width: 30px; height: 30px; align-self: center; border-radius: var(--r-md); flex: none;
   display: grid; place-items: center; color: var(--muted);
+  background: var(--surface);
   box-shadow: var(--neu-raised-sm);
+  position: sticky; right: 0; z-index: 3;
   transition: color 120ms ease, box-shadow 120ms ease;
 }
 #newtab:hover { color: var(--text); box-shadow: var(--neu-raised-sm), var(--glow); }
@@ -280,6 +303,13 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .sug-row.go .sug-title { color: var(--accent); font-weight: 650; }
+/* Calculator / unit answer: the one row that is a result,
+   not a destination — it rests pressed into the panel with
+   an accent glyph and a heavier result, so it reads first. */
+.sug-row[data-kind="answer"] { box-shadow: var(--neu-pressed); }
+.sug-row[data-kind="answer"] .sug-kind { color: var(--accent); }
+.sug-row[data-kind="answer"] .sug-title { font-weight: 650; font-variant-numeric: tabular-nums; }
+.sug-row[data-kind="answer"] .sug-url { color: var(--muted); }
 ::selection { background: var(--selection); color: var(--text); }
 .badges { display: flex; align-items: center; gap: 8px; flex: none; }
 /* Shield toggle: a latching neumorphic switch in the address
@@ -319,7 +349,7 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
    teleport card): ONE shared shape — card, head, title and
    close button are declared once here; each panel keeps
    only its position/width/padding deltas below. Entrance
-   (F12): the four overlay cards (these three + #suggest)
+   the four overlay cards (these three + #suggest)
    fade/slide in over 120ms on .on; the menus stay instant.
    The shared reduced-motion kill switch flattens this. */
 @keyframes panel-in {
@@ -445,6 +475,20 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
 }
 .dl-fill { height: 100%; width: 0; border-radius: var(--r-pill); background: var(--accent); }
 .dl-fill.indet { opacity: 0.35; }
+.dl-fill.unknown { opacity: 0.35; }
+/* Popover rows speak the downloads page's colour language:
+   accent only while bytes move, muted while waiting, warn
+   on failure, ok when done, muted for another window's task. */
+.dl-row[data-status="queued"] .dl-status,
+.dl-row[data-status="paused"] .dl-status { color: var(--muted); }
+.dl-row[data-status="failed"] .dl-status { color: var(--warn); }
+.dl-row[data-status="done"] .dl-status { color: var(--ok); }
+.dl-row[data-foreign="1"] .dl-status { color: var(--muted); }
+.dl-row[data-status="queued"] .dl-fill,
+.dl-row[data-status="paused"] .dl-fill { background: var(--faint); }
+.dl-row[data-status="failed"] .dl-fill { background: var(--warn); }
+.dl-row[data-status="done"] .dl-fill { background: var(--ok); }
+.dl-row[data-foreign="1"] .dl-fill { background: var(--faint); }
 .dl-prog { display: flex; align-items: center; gap: 6px; height: 22px; }
 .dl-prog-text {
   flex: 1; min-width: 0; font-size: 12px; color: var(--muted);
@@ -539,6 +583,16 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
 #dl-toast.shell-notice .dt-name {
   white-space: normal; overflow: visible; text-overflow: clip;
 }
+/* Shell-notice action chip: names what a click does (Open
+   for a blocked popup, Dismiss for the rest) instead of
+   leaving the pill's click a guess. */
+#dl-toast .dt-action {
+  display: none; flex: none; align-items: center;
+  font-size: 11px; font-weight: 650; line-height: 13px; color: var(--text);
+  border-radius: var(--r-pill); padding: 4px 8px;
+  background: var(--surface); box-shadow: var(--neu-raised-sm);
+}
+#dl-toast.shell-notice .dt-action { display: inline-flex; }
 @keyframes dl-pulse {
   0% { transform: scale(1); }
   35% { transform: scale(1.3); }
@@ -574,6 +628,12 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
   flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .ctx-row .ctx-key { flex: none; font-size: 11px; color: var(--faint); }
+.ctx-row .ctx-icon {
+  flex: none; width: 16px; height: 16px; display: grid; place-items: center;
+  color: var(--muted);
+}
+.ctx-row.off .ctx-icon { color: var(--faint); }
+.ctx-row:hover:not(.off) .ctx-icon { color: var(--accent); }
 .ctx-sep {
   height: 1px; margin: 4px 8px;
   background: var(--surface); box-shadow: var(--neu-pressed);
@@ -653,6 +713,272 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
   text-align: center;
 }
 #shellwarn.on { display: block; }
+
+/* Shell overlays: find bar, tab search, site panel,
+   permission prompt. Geometry contract with core::layout
+   (top 80; heights 44/420/300/120). These surfaces speak the
+   panel family's language: raised --r-xl card, inset-well
+   inputs, raised-sm buttons that press in on :active, the
+   glow joining the shadow on hover, 120ms transitions. */
+#findbar {
+  position: fixed; top: 80px; right: 12px; z-index: 7;
+  display: none; align-items: center; gap: 6px;
+  height: 44px; max-width: calc(100vw - 24px); padding: 6px 8px;
+  background: var(--surface); border-radius: var(--r-xl);
+  box-shadow: var(--neu-raised);
+}
+#findbar.on { display: flex; animation: panel-in 120ms ease; }
+.find-icon { flex: none; display: grid; place-items: center; color: var(--faint); padding-left: 4px; }
+#find-input {
+  width: 200px; min-width: 90px; height: 30px; padding: 0 12px;
+  border: none; border-radius: var(--r-pill);
+  color: var(--text); font: inherit; font-size: 13px; outline: none;
+  user-select: text; caret-color: var(--accent);
+  transition: box-shadow 120ms ease;
+}
+#find-input::placeholder { color: var(--faint); }
+#find-input:focus-visible { box-shadow: var(--neu-inset), var(--neu-focus), var(--glow); }
+#find-count {
+  font-size: 11px; font-weight: 600; color: var(--muted);
+  min-width: 58px; text-align: center; flex: none;
+  font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+#find-count.none { color: var(--warn); }
+.find-btn {
+  width: 30px; height: 30px; flex: none; border-radius: var(--r-md);
+  display: grid; place-items: center; color: var(--muted);
+  background: var(--surface); box-shadow: var(--neu-raised-sm);
+  transition: color 120ms ease, box-shadow 120ms ease;
+}
+.find-btn:hover { color: var(--text); box-shadow: var(--neu-raised-sm), var(--glow); }
+.find-btn:active { box-shadow: var(--neu-pressed); }
+#tabsearch {
+  position: fixed; top: 80px; left: 50%; transform: translateX(-50%); z-index: 7;
+  display: none; flex-direction: column; gap: 8px;
+  width: 520px; max-width: calc(100vw - 24px); max-height: 420px;
+  padding: 12px; background: var(--surface); border-radius: var(--r-xl);
+  box-shadow: var(--neu-raised);
+}
+/* Centered card: the entrance must keep the -50% centering
+   (panel-in would drop it and the card would jump). */
+#tabsearch.on { display: flex; animation: panel-in-c 120ms ease; }
+.ts-search {
+  display: flex; align-items: center; gap: 8px; height: 34px; flex: none;
+  border-radius: var(--r-pill); padding: 0 12px;
+  transition: box-shadow 120ms ease;
+}
+.ts-search:focus-within { box-shadow: var(--neu-inset), var(--neu-focus), var(--glow); }
+.ts-search svg.ic { color: var(--faint); }
+#tabsearch-input {
+  flex: 1; min-width: 0; height: 34px; padding: 0;
+  border: none; background: none; outline: none;
+  color: var(--text); font: inherit; font-size: 14px;
+  user-select: text; caret-color: var(--accent);
+}
+#tabsearch-input::placeholder { color: var(--faint); }
+#tabsearch-input:focus-visible { box-shadow: none; }
+#tabsearch-list { overflow-y: auto; display: flex; flex-direction: column; gap: 2px; min-height: 0; }
+/* Rows speak the suggest panel's language: flat at rest,
+   pressed into the slab on hover/selection — never a fill. */
+.ts-row {
+  display: flex; align-items: center; gap: 8px; height: 32px; flex: none;
+  padding: 0 8px; border-radius: var(--r-md); text-align: left; color: var(--text);
+  transition: box-shadow 120ms ease;
+}
+.ts-row:hover, .ts-row.sel { box-shadow: var(--neu-pressed); }
+.ts-row:active { box-shadow: var(--neu-pressed); }
+.ts-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; background: var(--faint); }
+.ts-row.active .ts-dot { background: var(--accent); }
+.ts-row.closed .ts-dot { background: var(--inset-line); }
+.ts-row .ts-title {
+  flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; font-size: 13px;
+}
+.ts-row.active .ts-title { font-weight: 650; }
+.ts-row.closed .ts-title { color: var(--muted); }
+.ts-row .ts-url {
+  color: var(--faint); font-size: 12px; max-width: 40%; flex: none;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.ts-row .ts-flag { flex: none; display: grid; place-items: center; color: var(--muted); }
+.ts-row .ts-flag svg.ic { width: 14px; height: 14px; }
+.ts-head {
+  font-size: 11px; font-weight: 650; letter-spacing: 0.04em;
+  text-transform: uppercase; color: var(--muted); padding: 8px 8px 2px;
+}
+.ts-empty {
+  padding: 16px 8px; text-align: center;
+  font-size: 12px; line-height: 18px; color: var(--muted);
+}
+#sitepanel {
+  position: fixed; top: 80px; left: 12px; z-index: 7;
+  display: none; flex-direction: column; gap: 6px;
+  width: 320px; max-width: calc(100vw - 24px); max-height: 300px;
+  padding: 12px; overflow-y: auto;
+  background: var(--surface); border-radius: var(--r-xl);
+  box-shadow: var(--neu-raised); font-size: 13px;
+}
+#sitepanel.on { display: flex; animation: panel-in 120ms ease; }
+#sitepanel .panel-head { flex: none; }
+.site-head-icon {
+  width: 30px; height: 30px; flex: none; border-radius: 50%;
+  display: grid; place-items: center; color: var(--muted);
+  background: var(--surface); box-shadow: var(--neu-raised-sm);
+}
+.site-head-icon.secure { color: var(--accent); }
+.site-head-icon.insecure { color: var(--danger); }
+.site-head-text { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+#site-origin {
+  font-size: 13px; font-weight: 650; color: var(--text); line-height: 16px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+#site-security { font-size: 11px; line-height: 14px; color: var(--muted); }
+#site-security.secure { color: var(--accent); }
+#site-security.insecure { color: var(--danger); }
+/* One raised row per setting, like the downloads rows:
+   icon, label + hint, control at the right edge. */
+.site-row {
+  display: flex; align-items: center; gap: 8px; flex: none;
+  min-height: 40px; padding: 4px 6px 4px 12px; border-radius: var(--r-lg);
+  background: var(--surface); box-shadow: var(--neu-raised-sm);
+}
+.site-row .site-ic { flex: none; display: grid; place-items: center; color: var(--muted); }
+.site-row .grow { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.site-label { font-size: 12px; font-weight: 650; color: var(--text); line-height: 15px; }
+.site-hint {
+  font-size: 11px; line-height: 14px; color: var(--muted);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+/* On/Off latch: ON presses into the slab with the accent
+   (the Shield/Lite toolbar latch pattern), OFF rests raised. */
+.site-btn {
+  flex: none; min-width: 52px; height: 28px; padding: 0 12px;
+  border-radius: var(--r-pill); background: var(--surface);
+  box-shadow: var(--neu-raised-sm); color: var(--muted);
+  font-size: 12px; font-weight: 650;
+  transition: color 120ms ease, box-shadow 120ms ease;
+}
+.site-btn:hover { color: var(--text); box-shadow: var(--neu-raised-sm), var(--glow); }
+.site-btn:active { box-shadow: var(--neu-pressed); }
+.site-btn[aria-pressed="true"] { color: var(--accent); box-shadow: var(--neu-pressed), var(--glow); }
+.site-btn[aria-pressed="true"]:hover { color: var(--accent); }
+/* Zoom stepper: one inset-well pill holding −, value, +. */
+.zoom-stepper {
+  display: flex; align-items: center; gap: 2px; flex: none;
+  height: 30px; padding: 0 4px; border-radius: var(--r-pill);
+}
+.zoom-stepper button {
+  width: 26px; height: 24px; border-radius: var(--r-pill); flex: none;
+  display: grid; place-items: center; color: var(--muted);
+  font-size: 14px; font-weight: 650; line-height: 1;
+  transition: color 120ms ease, box-shadow 120ms ease;
+}
+.zoom-stepper button:hover { color: var(--text); box-shadow: var(--neu-raised-sm), var(--glow); }
+.zoom-stepper button:active { box-shadow: var(--neu-pressed); }
+#site-zoom-val {
+  min-width: 44px; text-align: center; font-size: 12px; font-weight: 650;
+  color: var(--text); font-variant-numeric: tabular-nums;
+}
+/* Shield lists status dot: state reads at a glance. */
+#site-shield-lists .lists-dot {
+  width: 8px; height: 8px; border-radius: 50%; flex: none; background: var(--faint);
+}
+#site-shield-lists[data-state="ready"] .lists-dot { background: var(--ok); }
+#site-shield-lists[data-state="partial"] .lists-dot { background: var(--warn); }
+#site-shield-lists[data-state="downloading"] .lists-dot { background: var(--accent); }
+#site-shield-lists[data-state="missing"] .lists-dot { background: var(--danger); }
+#site-shield-retry { color: var(--text); }
+/* Clear site data: the one destructive row — danger text,
+   never a filled alarm. */
+#site-clear {
+  display: inline-flex; align-items: center; gap: 6px;
+  color: var(--danger); min-width: 0;
+}
+#site-clear svg.ic { width: 14px; height: 14px; }
+#site-clear:hover { color: var(--danger); }
+#site-clear.armed { color: var(--warn); box-shadow: var(--neu-pressed); }
+.site-btn:disabled, .zoom-stepper button:disabled {
+  color: var(--faint); box-shadow: none; cursor: default;
+}
+.site-btn:disabled:hover, .zoom-stepper button:disabled:hover {
+  color: var(--faint); box-shadow: none;
+}
+#permprompt {
+  position: fixed; top: 80px; left: 12px; z-index: 8;
+  display: none; flex-direction: column; gap: 8px;
+  width: 360px; max-width: calc(100vw - 24px); max-height: 120px;
+  padding: 16px;
+  background: var(--surface); border-radius: var(--r-xl);
+  box-shadow: var(--neu-raised); font-size: 13px;
+}
+#permprompt.on { display: flex; animation: panel-in 120ms ease; }
+.perm-main { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.perm-icon {
+  width: 36px; height: 36px; flex: none; border-radius: 50%;
+  display: grid; place-items: center; color: var(--accent);
+  background: var(--surface); box-shadow: var(--neu-raised-sm);
+}
+#perm-text { flex: 1; min-width: 0; line-height: 1.45; color: var(--muted); }
+#perm-text .perm-origin { color: var(--text); font-weight: 650; overflow-wrap: anywhere; }
+.perm-actions { display: flex; gap: 8px; justify-content: flex-end; }
+.perm-btn {
+  height: 30px; padding: 0 16px; border-radius: var(--r-md); flex: none;
+  font-size: 12px; font-weight: 650; color: var(--muted);
+  background: var(--surface); box-shadow: var(--neu-raised-sm);
+  transition: color 120ms ease, box-shadow 120ms ease;
+}
+.perm-btn:hover { color: var(--text); box-shadow: var(--neu-raised-sm), var(--glow); }
+.perm-btn:active { box-shadow: var(--neu-pressed); }
+/* Allow is the primary: the accent fill, accent-text on it. */
+#perm-allow { background: var(--accent); color: var(--accent-text); box-shadow: var(--neu-raised-sm); }
+#perm-allow:hover { color: var(--accent-text); box-shadow: var(--neu-raised-sm), var(--glow); }
+#perm-allow:active { box-shadow: var(--neu-pressed); }
+/* Zoom indicator inside the address well: a small raised
+   pill, accent value, click resets. */
+#zoom-ind {
+  display: none; align-items: center; padding: 0 8px; height: 24px;
+  border-radius: var(--r-pill); font-size: 11px; font-weight: 650;
+  color: var(--accent); background: var(--surface);
+  box-shadow: var(--neu-raised-sm); flex: none;
+  font-variant-numeric: tabular-nums;
+  transition: box-shadow 120ms ease;
+}
+#zoom-ind.on { display: flex; }
+#zoom-ind:hover { box-shadow: var(--neu-raised-sm), var(--glow); }
+#zoom-ind:active { box-shadow: var(--neu-pressed); }
+/* Site button inside the address well: flat at rest (it lives
+   IN the well, not on the slab), raised on hover, pressed on
+   :active — the bookmark star's manners, with depth. */
+#site-btn {
+  flex: none; display: grid; place-items: center;
+  width: 26px; height: 26px; border-radius: var(--r-pill); color: var(--muted);
+  transition: color 120ms ease, box-shadow 120ms ease;
+}
+#site-btn:hover { color: var(--text); box-shadow: var(--neu-raised-sm), var(--glow); }
+#site-btn:active { box-shadow: var(--neu-pressed); }
+#site-btn.secure { color: var(--accent); }
+#site-btn.secure:hover { color: var(--accent); }
+#site-btn.insecure { color: var(--danger); }
+#site-btn.insecure:hover { color: var(--danger); }
+#site-btn.local { color: var(--muted); }
+/* Pinned tab: a compact icon-only tab — centered dot (or
+   spinner), no title, no close. The active raise + glow
+   from the base tab rules still reads. A muted pinned tab
+   still shows its mute glyph, tucked into the chip's
+   corner so the 44px geometry never moves. */
+.tab.pinned { min-width: 44px; max-width: 44px; flex: 0 0 44px; padding: 0; justify-content: center; }
+.tab.pinned .tt, .tab.pinned .x { display: none; }
+.tab.pinned .tab-mute { display: none; }
+.tab.pinned.muted .tab-mute {
+  display: grid; position: absolute; right: 2px; bottom: 2px;
+  width: 12px; height: 12px; min-width: 0; opacity: 1; color: var(--muted);
+}
+.tab.pinned.muted .tab-mute svg.ic { width: 11px; height: 11px; }
+.tab.pinned .favicon { width: 10px; height: 10px; }
+/* A pinned tab rests raised like a compact chip, so the
+   icon-only tab reads as a deliberate control, not an empty
+   slot; the active pinned tab keeps its glow. */
+.tab.pinned:not([aria-selected="true"])::before { box-shadow: var(--neu-raised-sm); }
 </style>
 </head>
 <body>
@@ -661,10 +987,10 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
       <div class="brand"><span class="dot">P</span> Pico <span class="ver" id="ver">__PICO_VERSION__</span><button class="byline" id="brand-by" title="Telegram — @iK4w4" aria-label="Open the author's Telegram">by @iK4w4</button></div>
       <div id="tabstrip" role="tablist" aria-label="Tabs">
         <div id="tab-drop" aria-hidden="true"></div>
+        <button id="newtab" title="New tab (Ctrl+T)" aria-label="New tab">
+          <svg viewBox="0 0 24 24" class="ic"><path d="M12 5v14M5 12h14"/></svg>
+        </button>
       </div>
-      <button id="newtab" title="New tab (Ctrl+T)" aria-label="New tab">
-        <svg viewBox="0 0 24 24" class="ic"><path d="M12 5v14M5 12h14"/></svg>
-      </button>
       <div class="win-controls">
         <button class="wbtn" id="win-min" title="Minimize" aria-label="Minimize">
           <svg viewBox="0 0 24 24" class="ic"><path d="M4 12h16"/></svg>
@@ -698,10 +1024,13 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
       </div>
       <span class="vsep" aria-hidden="true"></span>
       <div id="addr-wrap" class="well">
-        <svg viewBox="0 0 24 24" class="ic"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.6 3.9 5.7 3.9 9S14.5 18.4 12 21c-2.5-2.6-3.9-5.7-3.9-9S9.5 5.6 12 3z"/></svg>
+        <button id="site-btn" title="Site information" aria-label="Site information">
+          <svg viewBox="0 0 24 24" class="ic" id="site-icon"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.6 3.9 5.7 3.9 9S14.5 18.4 12 21c-2.5-2.6-3.9-5.7-3.9-9S9.5 5.6 12 3z"/></svg>
+        </button>
         <input id="addr" type="text" spellcheck="false" autocomplete="off"
                placeholder="Search or enter address — try localhost:3000 or a file path"
                aria-label="Address">
+        <button id="zoom-ind" title="Zoom — click to reset" aria-label="Reset zoom"></button>
         <button id="bookmark-star" title="Bookmark this page (Ctrl+D)" aria-label="Bookmark this page" aria-pressed="false">
           <svg viewBox="0 0 24 24" class="ic"><path d="M12 3.6l2.5 5.2 5.7.7-4.2 3.9 1.1 5.6L12 16.2 6.9 19l1.1-5.6-4.2-3.9 5.7-.7z"/></svg>
         </button>
@@ -784,14 +1113,81 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
     </div>
 
     <div id="dl-toast" role="status" aria-label="Download notification" title="Open Downloads">
-      <svg viewBox="0 0 24 24" class="ic"><path d="M12 3v11M7.5 10L12 14.5 16.5 10M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
+      <svg viewBox="0 0 24 24" class="ic" id="dl-toast-icon"><path d="M12 3v11M7.5 10L12 14.5 16.5 10M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
       <span class="dt-lead" id="dl-toast-lead">Download started</span>
       <span class="dt-name" id="dl-toast-name"></span>
+      <span class="dt-action" id="dl-toast-action" aria-hidden="true"></span>
     </div>
 
     <div id="ctxmenu" role="menu" aria-label="Context menu"></div>
 
     <div id="tabmenu" role="menu" aria-label="Tab menu"></div>
+
+    <div id="findbar" role="search" aria-label="Find in page">
+      <span class="find-icon" aria-hidden="true"><svg viewBox="0 0 24 24" class="ic"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg></span>
+      <input id="find-input" class="well" type="text" spellcheck="false" autocomplete="off" placeholder="Find in page" aria-label="Find in page">
+      <span id="find-count" aria-live="polite"></span>
+      <button class="find-btn" id="find-prev" title="Previous match (Shift+Enter)" aria-label="Previous match"><svg viewBox="0 0 24 24" class="ic"><path d="M5 15l7-7 7 7"/></svg></button>
+      <button class="find-btn" id="find-next" title="Next match (Enter)" aria-label="Next match"><svg viewBox="0 0 24 24" class="ic"><path d="M5 9l7 7 7-7"/></svg></button>
+      <button class="find-btn" id="find-close" title="Close (Esc)" aria-label="Close find bar"><svg viewBox="0 0 24 24" class="ic"><path d="M5 5l14 14M19 5L5 19"/></svg></button>
+    </div>
+
+    <div id="tabsearch" role="dialog" aria-label="Search tabs">
+      <div class="ts-search well">
+        <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg>
+        <input id="tabsearch-input" type="text" spellcheck="false" autocomplete="off" placeholder="Search tabs" aria-label="Search tabs">
+      </div>
+      <div id="tabsearch-list"></div>
+    </div>
+
+    <div id="sitepanel" role="dialog" aria-label="Site information">
+      <div class="panel-head">
+        <span class="site-head-icon" id="site-head-icon" aria-hidden="true"><svg viewBox="0 0 24 24" class="ic"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.6 3.9 5.7 3.9 9S14.5 18.4 12 21c-2.5-2.6-3.9-5.7-3.9-9S9.5 5.6 12 3z"/></svg></span>
+        <span class="site-head-text">
+          <span id="site-origin"></span>
+          <span id="site-security">Site information</span>
+        </span>
+        <button class="panel-x" id="site-close" title="Close" aria-label="Close site information">
+          <svg viewBox="0 0 24 24" class="ic"><path d="M5 5l14 14M19 5L5 19"/></svg>
+        </button>
+      </div>
+      <div class="site-row">
+        <span class="site-ic" aria-hidden="true"><svg viewBox="0 0 24 24" class="ic"><path d="M12 3l7 2.8V11c0 4.6-3 7.9-7 9.2C8 18.9 5 15.6 5 11V5.8z"/><path d="M9.2 11.8l2 2 3.6-4"/></svg></span>
+        <span class="grow"><span class="site-label">Shield on this site</span><span class="site-hint">Block ads and trackers here</span></span>
+        <button class="site-btn" id="site-shield" aria-pressed="true">On</button>
+      </div>
+      <div class="site-row">
+        <span class="site-ic" aria-hidden="true"><svg viewBox="0 0 24 24" class="ic"><path d="M20 4c-6 0-12 2.5-14 10-1.2 4.5 1 6 1 6s4.5 1 8-3c3-3.5 5-9 5-13z"/><path d="M6 20c1-5 3.5-8.5 8-11"/></svg></span>
+        <span class="grow"><span class="site-label">Lite on this site</span><span class="site-hint" id="site-lite-hint">Save data on this site</span></span>
+        <button class="site-btn" id="site-lite" aria-pressed="true">On</button>
+      </div>
+      <div class="site-row">
+        <span class="site-ic" aria-hidden="true"><svg viewBox="0 0 24 24" class="ic"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3M8.5 11h5M11 8.5v5"/></svg></span>
+        <span class="grow"><span class="site-label">Zoom</span><span class="site-hint">Page zoom for this tab</span></span>
+        <span class="zoom-stepper well"><button id="site-zoom-out" aria-label="Zoom out">−</button><span id="site-zoom-val">100%</span><button id="site-zoom-in" aria-label="Zoom in">+</button></span>
+      </div>
+      <div class="site-row" id="site-shield-lists" hidden>
+        <span class="lists-dot" aria-hidden="true"></span>
+        <span class="grow"><span class="site-label">Shield lists</span><span class="site-hint" id="site-shield-lists-text"></span></span>
+        <button class="site-btn" id="site-shield-retry" hidden>Retry</button>
+      </div>
+      <div class="site-row">
+        <span class="site-ic" aria-hidden="true"><svg viewBox="0 0 24 24" class="ic"><path d="M4 7h16M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2m3 0l-.8 12.2a2 2 0 0 1-2 1.8H8.8a2 2 0 0 1-2-1.8L6 7"/></svg></span>
+        <span class="grow"><span class="site-label">Cookies and site data</span><span class="site-hint">Clear stored data for this site</span></span>
+        <button class="site-btn" id="site-clear"><svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><path d="M4 7h16M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2m3 0l-.8 12.2a2 2 0 0 1-2 1.8H8.8a2 2 0 0 1-2-1.8L6 7"/></svg><span id="site-clear-label">Clear</span></button>
+      </div>
+    </div>
+
+    <div id="permprompt" role="alertdialog" aria-label="Permission request">
+      <div class="perm-main">
+        <span class="perm-icon" id="perm-icon" aria-hidden="true"><svg viewBox="0 0 24 24" class="ic"><path d="M12 3l7 2.8V11c0 4.6-3 7.9-7 9.2C8 18.9 5 15.6 5 11V5.8z"/><path d="M12 8v4M12 15.5h.01"/></svg></span>
+        <div id="perm-text"></div>
+      </div>
+      <div class="perm-actions">
+        <button class="perm-btn" id="perm-deny">Block</button>
+        <button class="perm-btn" id="perm-allow">Allow</button>
+      </div>
+    </div>
 
     <div id="tp-backdrop"></div>
     <div class="panel" id="tpanel" role="dialog" aria-label="Send to phone">
@@ -839,10 +1235,10 @@ var addrWrap = document.getElementById("addr-wrap");
    reconciliation in __pico, so an existing element is updated
    in place and never rebuilt. */
 function syncTabEl(el, tab) {
-  /* Polish F21: a process-failed tab reuses the failed-tab
+  /* A process-failed tab reuses the failed-tab
      visual language (warn favicon via .failed) and says so
      in its tooltip. */
-  el.className = "tab" + (tab.start ? " start" : "") + (tab.loading ? " loading" : "") + ((tab.failed || tab.procFailed) ? " failed" : "");
+  el.className = "tab" + (tab.start ? " start" : "") + (tab.loading ? " loading" : "") + ((tab.failed || tab.procFailed) ? " failed" : "") + (tab.pinned ? " pinned" : "") + (tab.muted ? " muted" : "");
   el.setAttribute("aria-selected", tab.id === state.active ? "true" : "false");
   el.title = (tab.url || tab.title || "") + (tab.procFailed ? " — this tab's process failed" : "");
   var tt = el.querySelector(".tt");
@@ -876,7 +1272,7 @@ function stripTabEls() {
   return Array.prototype.slice.call(tabstrip.querySelectorAll(".tab"));
 }
 
-/* Drag geometry cache (research 08 G3/R4): tab offsets
+/* Drag geometry cache: tab offsets
    are measured ONCE when a drag activates — tab order is
    app-owned state and this page never reorders its own
    strip, so offsets cannot change mid-drag. The move
@@ -982,7 +1378,7 @@ function restoreTabMenuFocus() {
   returnFocusIfOrphaned(tabMenuReturnEl, document.getElementById("tabmenu"));
 }
 
-/* Polish A4: move DOM focus within the strip (Home/End and
+/* Move DOM focus within the strip (Home/End and
    the focus-follows-activation reconciliation). */
 function focusStripTab(which) {
   var tabs = stripTabEls();
@@ -1011,13 +1407,20 @@ function makeTab(tab) {
   var fav = document.createElement("span"); fav.className = "favicon";
   var spin = document.createElement("span"); spin.className = "spin";
   var tt = document.createElement("span"); tt.className = "tt";
+  /* Muted glyph (speaker-off): always in the DOM, shown by
+     .muted via opacity — its slot is reserved either way, so
+     muting never shifts the title. No title attribute: the
+     tab's own tooltip stays the one that shows. */
+  var mute = document.createElement("span"); mute.className = "tab-mute";
+  mute.setAttribute("aria-hidden", "true");
+  mute.innerHTML = '<svg viewBox="0 0 24 24" class="ic"><path d="M4 9.5v5h3.5L12 18.5v-13L7.5 9.5z"/><path d="M16 9.5l5 5M21 9.5l-5 5"/></svg>'; /* constant markup only */
   var x = document.createElement("span"); x.className = "x"; x.title = "Close tab";
   x.setAttribute("aria-hidden", "true");
   x.innerHTML = '<svg viewBox="0 0 24 24" class="ic"><path d="M5 5l14 14M19 5L5 19"/></svg>'; /* constant markup only */
-  el.appendChild(fav); el.appendChild(spin); el.appendChild(tt); el.appendChild(x);
+  el.appendChild(fav); el.appendChild(spin); el.appendChild(tt); el.appendChild(mute); el.appendChild(x);
   syncTabEl(el, tab);
   el.addEventListener("click", function (ev) {
-    /* Polish A3: a press on the close span is delegated
+    /* A press on the close span is delegated
        here — close, never activate. */
     if (ev.target && ev.target.closest && ev.target.closest(".x")) {
       send({ t: "close_tab", tab: tab.id });
@@ -1087,7 +1490,7 @@ function makeTab(tab) {
     send({ t: "tab_menu_open", tab: tab.id, x: Math.round(ev.clientX), y: Math.round(ev.clientY) });
   });
   /* Keyboard support on the tab itself (ARIA tablist
-     pattern, polish A4/F19): Left/Right arrows move FOCUS
+     pattern): Left/Right arrows move FOCUS
      between tabs, cycling relative to THIS (focused) tab —
      the command names the tab so the shell cycles from it,
      not from the active tab — and activation follows focus
@@ -1170,6 +1573,26 @@ function applyShellChrome(s) {
   document.documentElement.setAttribute("data-theme", s.theme || "light");
   document.documentElement.setAttribute("data-palette", s.palette || "forest");
   document.getElementById("ver").textContent = String(s.version || "__PICO_VERSION__");
+  /* Theme button face follows the effective mode: a moon in
+     light, a sun in dark. The tooltip names the click's
+     real next state in the light -> dark -> system cycle,
+     from the shipped preference — dark -> system can leave
+     the face unchanged, so the title updates on its own. */
+  var themeBtn = document.getElementById("theme");
+  var darkNow = (s.theme || "light") === "dark";
+  if (themeBtn.dataset.face !== (darkNow ? "dark" : "light")) {
+    themeBtn.dataset.face = darkNow ? "dark" : "light";
+    themeBtn.innerHTML = darkNow
+      ? '<svg viewBox="0 0 24 24" class="ic"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2.5M12 19v2.5M2.5 12H5M19 12h2.5M5 5l1.8 1.8M17.2 17.2L19 19M19 5l-1.8 1.8M6.8 17.2L5 19"/></svg>'
+      : '<svg viewBox="0 0 24 24" class="ic"><path d="M20 13.5A8.5 8.5 0 0 1 10.5 4 8.5 8.5 0 1 0 20 13.5z"/></svg>';
+  }
+  var themeNext = s.themePref === "dark" ? "Follow Windows theme"
+    : s.themePref === "system" ? "Switch to light mode"
+    : "Switch to dark mode";
+  if (themeBtn.title !== themeNext) {
+    themeBtn.title = themeNext;
+    themeBtn.setAttribute("aria-label", themeNext);
+  }
 }
 
 /* Tabs: keyed reconciliation of the strip. */
@@ -1200,7 +1623,9 @@ function renderTabs(s) {
       (prevTabEl ? tabEl.previousElementSibling === prevTabEl
                  : (tabEl.previousElementSibling === null ||
                     tabEl.previousElementSibling === tabDropEl));
-    if (!tabInPlace) tabstrip.appendChild(tabEl);
+    /* Tabs insert BEFORE the + button, the strip's last flex
+       item — appending would land a tab after it. */
+    if (!tabInPlace) tabstrip.insertBefore(tabEl, newtabBtn);
     prevTabEl = tabEl;
   }
   for (var goneId in existingTabs) {
@@ -1271,7 +1696,7 @@ function renderAddress(s) {
        explicitly so the resynced text is ready to replace. */
     if (addr.select) { try { addr.select(); } catch (e) {} }
   }
-  /* Polish F2 (UX): while the ACTIVE tab is loading, the
+  /* While the ACTIVE tab is loading, the
      Reload button is a Stop button (icon + title + verb). */
   var activeTabRec = null;
   (s.tabs || []).forEach(function (t) { if (t.id === s.active) activeTabRec = t; });
@@ -1301,15 +1726,40 @@ function renderStatus(s) {
   }
   var sh = document.getElementById("shield");
   sh.setAttribute("aria-pressed", s.shieldOn ? "true" : "false");
-  sh.classList.toggle("shield-unavailable", !!(s.shieldOn && s.shieldAvailable === false));
-  /* Polish F7: when Shield is on but no engine is installed
-     (lists missing), the title/aria must say so — not "ON". */
-  sh.title = !s.shieldOn
-    ? "Shield is OFF — click to turn on"
-    : (s.shieldAvailable === false)
-      ? "Shield is ON but its filter lists are missing — not protecting yet; still retrying. Click to turn off"
-      : "Shield is ON — click to turn off";
-  sh.setAttribute("aria-label", s.shieldOn && s.shieldAvailable === false
+  /* Shield list status (when the snapshot carries it) drives
+     the honest tooltip: partial still protects with the lists
+     it has; missing/downloading with none installed means no
+     engine, and only then does the warn dot show. Without the
+     field, the older shieldAvailable boolean decides. */
+  var sl = (s.shieldLists && typeof s.shieldLists === "object") ? s.shieldLists : null;
+  var slHave = sl ? (Number(sl.have) || 0) : 0;
+  var slTotal = sl ? (Number(sl.total) || 0) : 0;
+  var slDetail = sl && sl.detail ? String(sl.detail) : "";
+  var noEngine = sl
+    ? ((sl.state === "missing" || sl.state === "downloading") && slHave === 0)
+    : (s.shieldAvailable === false);
+  sh.classList.toggle("shield-unavailable", !!(s.shieldOn && noEngine));
+  if (!s.shieldOn) {
+    sh.title = "Shield is OFF — click to turn on";
+  } else if (sl && sl.state === "partial") {
+    sh.title = "Shield is ON — protecting with " + slHave + "/" + slTotal +
+      " lists" + (slDetail ? " (" + slDetail + ")" : "") + ". Click to turn off";
+  } else if (sl && sl.state === "missing") {
+    sh.title = "Shield is ON but its filter lists are missing — not protecting yet" +
+      (slDetail ? " (" + slDetail + ")" : "") + ". Click to turn off";
+  } else if (sl && sl.state === "downloading") {
+    sh.title = slHave > 0
+      ? "Shield is ON — protecting with " + slHave + "/" + slTotal +
+        " lists while the rest download" + (slDetail ? " (" + slDetail + ")" : "") +
+        ". Click to turn off"
+      : "Shield is ON but its filter lists are still downloading — not protecting yet" +
+        (slDetail ? " (" + slDetail + ")" : "") + ". Click to turn off";
+  } else if (!sl && s.shieldAvailable === false) {
+    sh.title = "Shield is ON but its filter lists are missing — not protecting yet; still retrying. Click to turn off";
+  } else {
+    sh.title = "Shield is ON — click to turn off";
+  }
+  sh.setAttribute("aria-label", s.shieldOn && noEngine
     ? "Shield on but filter lists missing, not protecting"
     : "Toggle Shield ad blocker");
   var shb = document.getElementById("shield-badge");
@@ -1407,6 +1857,238 @@ function picoApply(s) {
   renderTabs(s);
   renderAddress(s);
   renderStatus(s);
+  renderShellExtras(s);
+}
+
+/* Find bar, tab search, site panel, permission prompt,
+   zoom + security indicators. */
+var findWasOpen = false;
+var permToken = null; /* the showing prompt's token; answers echo it */
+var tabSearchWasOpen = false;
+function renderShellExtras(s) {
+  var findbar = document.getElementById("findbar");
+  findbar.classList.toggle("on", !!s.findOpen);
+  if (s.findOpen && !findWasOpen) {
+    var fi = document.getElementById("find-input");
+    fi.focus(); fi.select();
+  }
+  findWasOpen = !!s.findOpen;
+  var fc = document.getElementById("find-count");
+  if (s.findCount >= 0) {
+    fc.textContent = s.findCount === 0 ? "No matches" :
+      ((s.findActive >= 0 ? s.findActive + 1 : 0) + " of " + s.findCount);
+    fc.classList.toggle("none", s.findCount === 0);
+  } else {
+    fc.textContent = "";
+    fc.classList.remove("none");
+  }
+  var ts = document.getElementById("tabsearch");
+  ts.classList.toggle("on", !!s.tabSearchOpen);
+  if (s.tabSearchOpen && !tabSearchWasOpen) {
+    var ti = document.getElementById("tabsearch-input");
+    ti.value = ""; ti.focus();
+    renderTabSearchList("");
+  }
+  tabSearchWasOpen = !!s.tabSearchOpen;
+  var sp = document.getElementById("sitepanel");
+  sp.classList.toggle("on", !!s.sitePanelOpen);
+  if (s.site) {
+    document.getElementById("site-origin").textContent = s.site.origin;
+    var sh = document.getElementById("site-shield");
+    sh.disabled = false;
+    sh.textContent = s.site.shieldOff ? "Off" : "On";
+    sh.setAttribute("aria-pressed", s.site.shieldOff ? "false" : "true");
+    var li = document.getElementById("site-lite");
+    li.disabled = false;
+    li.textContent = s.site.liteOff ? "Off" : "On";
+    li.setAttribute("aria-pressed", s.site.liteOff ? "false" : "true");
+    /* Honest Lite video state for this tab; an empty field
+       (Lite off or exempt here) keeps the static hint. */
+    document.getElementById("site-lite-hint").textContent =
+      s.site.liteVideo ? s.site.liteVideo : "Save data on this site";
+    document.getElementById("site-zoom-val").textContent = Math.round((s.site.zoom || 1) * 100) + "%";
+    document.getElementById("site-zoom-in").disabled = false;
+    document.getElementById("site-zoom-out").disabled = false;
+    document.getElementById("site-clear").disabled = false;
+  } else {
+    /* No site (internal/file page): say so and disable the
+       per-site controls — never leave the previous site's
+       origin and toggles standing. */
+    document.getElementById("site-origin").textContent = "No site for this page";
+    var shOff = document.getElementById("site-shield");
+    shOff.textContent = "—";
+    shOff.setAttribute("aria-pressed", "false");
+    shOff.disabled = true;
+    var liOff = document.getElementById("site-lite");
+    liOff.textContent = "—";
+    liOff.setAttribute("aria-pressed", "false");
+    liOff.disabled = true;
+    document.getElementById("site-lite-hint").textContent =
+      "Per-site settings work on web pages";
+    document.getElementById("site-zoom-val").textContent = "—";
+    document.getElementById("site-zoom-in").disabled = true;
+    document.getElementById("site-zoom-out").disabled = true;
+    document.getElementById("site-clear").disabled = true;
+    disarmSiteClear();
+  }
+  /* Shield lists row: shown only when the snapshot carries
+     the status field (an older snapshot hides the row rather
+     than guessing). Retry appears exactly when a retry can
+     help — partial or missing lists. */
+  var listsRow = document.getElementById("site-shield-lists");
+  var sl2 = (s.shieldLists && typeof s.shieldLists === "object") ? s.shieldLists : null;
+  if (!sl2) {
+    listsRow.hidden = true;
+  } else {
+    listsRow.hidden = false;
+    listsRow.dataset.state = String(sl2.state || "");
+    var have = Number(sl2.have) || 0;
+    var total = Number(sl2.total) || 0;
+    var detail = sl2.detail ? String(sl2.detail) : "";
+    var status =
+      sl2.state === "ready" ? "Ready — " + have + "/" + total + " lists" :
+      sl2.state === "partial" ? "Protecting with " + have + "/" + total + " lists" :
+      sl2.state === "downloading" ? (total > 0
+        ? "Downloading lists — " + have + "/" + total
+        : "Downloading lists…") :
+      sl2.state === "missing" ? "Filter lists missing" :
+      String(sl2.state || "");
+    if (detail) status += " · " + detail;
+    var statusEl = document.getElementById("site-shield-lists-text");
+    statusEl.textContent = status;
+    statusEl.title = status;
+    document.getElementById("site-shield-retry").hidden =
+      !(sl2.state === "partial" || sl2.state === "missing");
+  }
+  var pp = document.getElementById("permprompt");
+  pp.classList.toggle("on", !!s.permission);
+  if (!s.permission) permToken = null;
+  if (s.permission) {
+    /* Origin emphasized, request quiet; the icon follows the
+       permission kind. Built with textContent nodes — the
+       origin is page-controlled text, never markup. */
+    var permText = document.getElementById("perm-text");
+    permToken = (typeof s.permission.token === "number") ? s.permission.token : null;
+    var permKey = String(s.permission.origin) + "|" + String(s.permission.kind) +
+      "|" + String(permToken);
+    if (permText.dataset.key !== permKey) {
+      permText.dataset.key = permKey;
+      permText.textContent = "";
+      var strong = document.createElement("span");
+      strong.className = "perm-origin";
+      strong.textContent = String(s.permission.origin || "");
+      permText.appendChild(strong);
+      permText.appendChild(document.createTextNode(
+        " wants to use your " + String(s.permission.kind || "") + "."));
+      var kindIcons = {
+        camera: '<svg viewBox="0 0 24 24" class="ic"><path d="M4 8h3l2-2.5h6L17 8h3a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1z"/><circle cx="12" cy="13.5" r="3.5"/></svg>',
+        microphone: '<svg viewBox="0 0 24 24" class="ic"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21"/></svg>',
+        location: '<svg viewBox="0 0 24 24" class="ic"><path d="M12 21s7-5.6 7-11a7 7 0 1 0-14 0c0 5.4 7 11 7 11z"/><circle cx="12" cy="10" r="2.8"/></svg>',
+        notifications: '<svg viewBox="0 0 24 24" class="ic"><path d="M6 16v-5a6 6 0 1 1 12 0v5l1.5 3h-15zM10 21a2.2 2.2 0 0 0 4 0"/></svg>'
+      };
+      document.getElementById("perm-icon").innerHTML =
+        kindIcons[s.permission.kind] ||
+        '<svg viewBox="0 0 24 24" class="ic"><path d="M12 3l7 2.8V11c0 4.6-3 7.9-7 9.2C8 18.9 5 15.6 5 11V5.8z"/><path d="M12 8v4M12 15.5h.01"/></svg>';
+    }
+  }
+  var zi = document.getElementById("zoom-ind");
+  var zoom = s.zoom || 1;
+  zi.classList.toggle("on", Math.abs(zoom - 1) > 0.001);
+  zi.textContent = Math.round(zoom * 100) + "%";
+  /* Site button: the glyph itself carries the security state
+     (lock / warning / local / globe), not color alone; the
+     site panel head mirrors the same face + a plain-words
+     line. Swapped only on change, like the Reload/Stop morph. */
+  var sb = document.getElementById("site-btn");
+  var sec = s.security || "";
+  sb.className = sec;
+  sb.title = sec === "secure" ? "Connection is secure — site information" :
+    sec === "insecure" ? "Not secure — site information" :
+    sec === "local" ? "Local page — site information" : "Site information";
+  sb.setAttribute("aria-label", sb.title);
+  if (sb.dataset.face !== sec) {
+    sb.dataset.face = sec;
+    var secIcons = {
+      secure: '<svg viewBox="0 0 24 24" class="ic" id="site-icon"><rect x="5.5" y="10.5" width="13" height="9.5" rx="2"/><path d="M8.5 10.5V8a3.5 3.5 0 0 1 7 0v2.5M12 14.5v2"/></svg>',
+      insecure: '<svg viewBox="0 0 24 24" class="ic" id="site-icon"><path d="M12 4L2.8 20h18.4z"/><path d="M12 10v4.5M12 17.5h.01"/></svg>',
+      local: '<svg viewBox="0 0 24 24" class="ic" id="site-icon"><rect x="3.5" y="4.5" width="17" height="12" rx="2"/><path d="M9.5 20.5h5M12 16.5v4"/></svg>'
+    };
+    var globeIcon = '<svg viewBox="0 0 24 24" class="ic" id="site-icon"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.6 3.9 5.7 3.9 9S14.5 18.4 12 21c-2.5-2.6-3.9-5.7-3.9-9S9.5 5.6 12 3z"/></svg>';
+    sb.innerHTML = secIcons[sec] || globeIcon;
+    var headIcon = document.getElementById("site-head-icon");
+    headIcon.className = "site-head-icon" + (sec ? " " + sec : "");
+    headIcon.innerHTML = (secIcons[sec] || globeIcon).replace(' id="site-icon"', "");
+    var secLine = document.getElementById("site-security");
+    secLine.className = sec;
+    secLine.textContent = sec === "secure" ? "Secure connection" :
+      sec === "insecure" ? "Not secure" :
+      sec === "local" ? "Local page" : "Site information";
+  }
+}
+function renderTabSearchList(q) {
+  var list = document.getElementById("tabsearch-list");
+  list.innerHTML = "";
+  if (!state) return;
+  q = (q || "").toLowerCase();
+  function row(tab, closed, action) {
+    var b = document.createElement("button");
+    b.className = "ts-row" + (closed ? " closed" : "") +
+      (!closed && tab.id === state.active ? " active" : "");
+    var dot = document.createElement("span"); dot.className = "ts-dot";
+    dot.setAttribute("aria-hidden", "true");
+    var t = document.createElement("span"); t.className = "ts-title"; t.textContent = tab.title || "Tab";
+    var u = document.createElement("span"); u.className = "ts-url"; u.textContent = tab.url || "";
+    b.appendChild(dot); b.appendChild(t);
+    if (!closed && tab.pinned) {
+      var pin = document.createElement("span"); pin.className = "ts-flag";
+      pin.setAttribute("aria-hidden", "true");
+      pin.innerHTML = '<svg viewBox="0 0 24 24" class="ic"><path d="M9 4h6l-1 6 3 3v2H7v-2l3-3zM12 15v6"/></svg>';
+      b.appendChild(pin);
+    }
+    if (!closed && tab.muted) {
+      var mut = document.createElement("span"); mut.className = "ts-flag";
+      mut.setAttribute("aria-hidden", "true");
+      mut.innerHTML = '<svg viewBox="0 0 24 24" class="ic"><path d="M4 9.5v5h3.5L12 18.5v-13L7.5 9.5z"/><path d="M16 9.5l5 5M21 9.5l-5 5"/></svg>';
+      b.appendChild(mut);
+    }
+    b.appendChild(u);
+    b.addEventListener("click", action);
+    list.appendChild(b);
+  }
+  var open = (state.tabs || []).filter(function (t) {
+    return !q || (t.title || "").toLowerCase().indexOf(q) >= 0 || (t.url || "").toLowerCase().indexOf(q) >= 0;
+  });
+  if (open.length) {
+    var h = document.createElement("div"); h.className = "ts-head"; h.textContent = "Open tabs";
+    list.appendChild(h);
+    open.forEach(function (t) {
+      row(t, false, function () {
+        send({ t: "tab_search_close" });
+        send({ t: "switch_tab", tab: t.id });
+      });
+    });
+  }
+  var closed = (state.closedTabs || []).filter(function (t) {
+    return !q || (t.title || "").toLowerCase().indexOf(q) >= 0 || (t.url || "").toLowerCase().indexOf(q) >= 0;
+  });
+  if (closed.length) {
+    var h2 = document.createElement("div"); h2.className = "ts-head"; h2.textContent = "Recently closed";
+    list.appendChild(h2);
+    closed.forEach(function (t) {
+      row(t, true, function () {
+        send({ t: "tab_search_close" });
+        /* The clicked row's own entry, by its stable id —
+           never the stack top. */
+        send({ t: "reopen_closed_at", id: t.id });
+      });
+    });
+  }
+  if (!open.length && !closed.length) {
+    var empty = document.createElement("div");
+    empty.className = "ts-empty";
+    empty.textContent = q ? "No tabs match your search" : "No tabs to show";
+    list.appendChild(empty);
+  }
 }
 
 var tpOpen = false;
@@ -1584,14 +2266,20 @@ var dlToastShown = false;
    a dedicated dismiss verb the Rust side clears state on. */
 var shellNoticeSeq = 0;
 var shellNoticeShown = false;
+var shellNoticeKind = null;
 var shellNoticeTimer = null;
+/* Dismiss ONLY: expiry and panel-open retirement land here,
+   and a dismiss never opens a blocked popup — opening is
+   the pill click's own verb (popup_open). */
 function dismissShellNotice(notify) {
   if (!shellNoticeShown) return;
   shellNoticeShown = false;
+  shellNoticeKind = null;
   if (shellNoticeTimer !== null) { clearTimeout(shellNoticeTimer); shellNoticeTimer = null; }
   var toast = document.getElementById("dl-toast");
   toast.classList.remove("on");
   toast.classList.remove("shell-notice");
+  toast.classList.remove("warn");
   toast.title = "Open Downloads";
   if (notify) send({ t: "shell_notice_dismiss" });
 }
@@ -1652,7 +2340,10 @@ function paintSuggest() {
     el.dataset.idx = String(i);
     var kind = document.createElement("span");
     kind.className = "sug-kind";
-    if (row.go) {
+    if (row.answer) {
+      kind.innerHTML = '<svg viewBox="0 0 24 24" class="ic"><rect x="5" y="3" width="14" height="18" rx="2"/><path d="M8.5 7.5h7M8.5 12h.01M12 12h.01M15.5 12h.01M8.5 15.5h.01M12 15.5h.01M15.5 15.5h.01"/></svg>';
+      el.dataset.kind = "answer";
+    } else if (row.go) {
       kind.innerHTML = '<svg viewBox="0 0 24 24" class="ic"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg>';
       el.dataset.kind = "go";
     } else if (row.kind === "bookmark") {
@@ -1676,9 +2367,16 @@ function paintSuggest() {
     el.appendChild(kind);
     var title = document.createElement("span");
     title.className = "sug-title";
-    title.textContent = row.go ? ("Go to " + row.text) : (row.title || row.url || "");
+    title.textContent = row.answer ? ("= " + row.text) :
+      row.go ? ((row.goKind === "search" ? "Search for " : row.goKind === "file" ? "Open file " : "Go to ") + row.text) :
+      (row.title || row.url || "");
     el.appendChild(title);
-    if (!row.go) {
+    if (row.answer) {
+      var det = document.createElement("span");
+      det.className = "sug-url";
+      det.textContent = row.detail + " — Enter copies";
+      el.appendChild(det);
+    } else if (!row.go) {
       var url = document.createElement("span");
       url.className = "sug-url";
       url.textContent = row.url || "";
@@ -1701,8 +2399,14 @@ window.__picoNavSuggestions = function (payload) {
     suggestRows = payload.items.map(function (it) {
       return { url: String(it.url || ""), title: String(it.title || ""), kind: it.kind === "bookmark" ? "bookmark" : "history", icon: typeof it.icon === "string" ? it.icon : null };
     }).filter(function (r) { return r.url !== ""; });
-    suggestRows.push({ go: true, text: payload.query });
-    suggestSel = -1;
+    var hasAnswer = !!(payload.answer && typeof payload.answer.text === "string");
+    if (hasAnswer) {
+      suggestRows.unshift({ answer: true, text: payload.answer.text, detail: String(payload.answer.detail || ""), query: payload.query });
+    }
+    suggestRows.push({ go: true, text: payload.query, goKind: payload.goKind || "search" });
+    /* The answer row starts selected, so Enter copies it
+       as its detail promises; no answer, no selection. */
+    suggestSel = hasAnswer ? 0 : -1;
     if (!suggestOpen) {
       suggestDraft = addr.value;
       suggestTabId = state ? state.active : null;
@@ -1728,6 +2432,11 @@ function acceptSuggest(idx) {
   if (suggestGen !== suggestPaintGen) return;
   var row = suggestRows[idx];
   if (!row) return;
+  if (row.answer) {
+    closeSuggest(true);
+    send({ t: "answer_copy", text: row.query });
+    return;
+  }
   var text = row.go ? addr.value.trim() : row.url;
   closeSuggest(false);
   addrDirty = false;
@@ -1821,6 +2530,7 @@ function syncDownloads(s) {
          paint it again once this notice retires). */
       if (shellNoticeShown) {
         shellNoticeShown = false;
+        shellNoticeKind = null;
         shellNoticeSeq = 0;
         if (shellNoticeTimer !== null) { clearTimeout(shellNoticeTimer); shellNoticeTimer = null; }
         toast.classList.remove("shell-notice");
@@ -1835,7 +2545,10 @@ function syncDownloads(s) {
         : "Download started";
       document.getElementById("dl-toast-name").textContent =
         (blocked || failedNotice) ? (notice.reason || notice.name || "") : (notice.name || "");
+      document.getElementById("dl-toast-icon").innerHTML =
+        '<path d="M12 3v11M7.5 10L12 14.5 16.5 10M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/>';
       toast.classList.toggle("warn", blocked || failedNotice);
+      document.getElementById("dl-toast-action").textContent = "Open";
       toast.classList.add("on");
       dlToastShown = true;
       badge.classList.remove("pulse");
@@ -1846,7 +2559,7 @@ function syncDownloads(s) {
     toast.classList.remove("on");
     dlToastShown = false;
   }
-  /* Polish F9/F11: the shell notice rides the SAME toast
+  /* The shell notice rides the SAME toast
      pill when no download notice is showing — refusals
      (tab cap, bookmark cap) get the existing notice
      channel, no new UI. Distinguishable by its lead text,
@@ -1858,15 +2571,48 @@ function syncDownloads(s) {
     if (shellNotice.seq !== shellNoticeSeq) {
       shellNoticeSeq = shellNotice.seq;
       shellNoticeShown = true;
+      shellNoticeKind = shellNotice.kind || null;
       document.getElementById("dl-toast-lead").textContent =
         shellNotice.kind === "tab-cap" ? "Tab limit reached"
         : shellNotice.kind === "bookmark-cap" ? "Bookmark limit reached"
         : shellNotice.kind === "bookmark-secret" ? "Can't bookmark this page"
-        : "Notice";
-      document.getElementById("dl-toast-name").textContent = shellNotice.text || "";
-      toast.classList.add("warn");
+        : shellNotice.kind === "popup" ? "Popup blocked"
+        : shellNotice.kind === "bookmark" ? "Bookmark"
+        : shellNotice.kind === "answer" ? "Answer"
+        : shellNotice.kind === "screenshot" ? "Screenshot"
+        : shellNotice.kind === "site" ? "Site data"
+        : shellNotice.kind === "history" ? "History"
+        : shellNotice.kind === "theme" ? "Theme"
+        : shellNotice.kind === "zoom" ? "Zoom"
+        : shellNotice.kind === "source" ? "View source"
+        : shellNotice.kind === "window" ? "Window"
+        : shellNotice.kind === "reader" ? "Reader"
+        : shellNotice.kind === "address" ? "Address"
+        : shellNotice.kind === "session" ? "Session"
+        : shellNotice.success ? "Done" : "Notice";
+      var noticeText = shellNotice.text || "";
+      /* The popup notice's text already leads with "Popup
+         blocked" — the pill's lead says it now, so the name
+         keeps only the actionable tail. */
+      if (shellNotice.kind === "popup" && noticeText.indexOf("Popup blocked") === 0) {
+        noticeText = noticeText.slice("Popup blocked".length).replace(/^\s*[—-]\s*/, "");
+        if (noticeText) noticeText = noticeText.charAt(0).toUpperCase() + noticeText.slice(1);
+      }
+      document.getElementById("dl-toast-name").textContent = noticeText;
+      /* A blocked popup's click OPENS it; every other shell
+         notice's click dismisses. The chip + title say which,
+         and the glyph swaps from the download arrow to a
+         warning triangle so the pill never reads as a
+         download. */
+      var isPopup = shellNotice.kind === "popup";
+      document.getElementById("dl-toast-action").textContent = isPopup ? "Open" : "Dismiss";
+      /* Successes get a check, never the warning triangle. */
+      document.getElementById("dl-toast-icon").innerHTML = shellNotice.success
+        ? '<path d="M4.5 12.5l5 5L19.5 7"/>'
+        : '<path d="M12 4L2.8 20h18.4z"/><path d="M12 10v4.5M12 17.5h.01"/>';
+      toast.classList.toggle("warn", !shellNotice.success);
       toast.classList.add("shell-notice");
-      toast.title = "Dismiss";
+      toast.title = isPopup ? "Open the blocked popup" : "Dismiss";
       toast.classList.add("on");
       if (shellNoticeTimer !== null) clearTimeout(shellNoticeTimer);
       shellNoticeTimer = setTimeout(function () {
@@ -1886,7 +2632,7 @@ function syncDownloads(s) {
   if (defConn !== null && defConn !== undefined &&
       document.activeElement !== defSel) {
     defSel.value = String(defConn);
-    /* P4-11: a non-standard count (hand-edited state) must
+    /* A non-standard count (hand-edited state) must
        render as a real option, never a blank select. */
     if (defSel.value !== String(defConn)) {
       var opt = document.createElement("option");
@@ -1945,13 +2691,30 @@ document.getElementById("downloads").addEventListener("click", function () {
 });
 document.getElementById("dp-close").addEventListener("click", function () { closeDownloads(); });
 document.getElementById("dl-toast").addEventListener("click", function () {
-  /* A shell notice dismisses ONLY: no downloads dismiss
-     verb, no Downloads page. A download notice keeps the
-     path below. */
-  if (shellNoticeShown) { dismissShellNotice(true); return; }
+  /* The pill click is the ONLY path that opens a blocked
+     popup; expiry/panel retirement dismiss only. Other
+     shell notices dismiss. A download notice does what
+     its title says: opens Downloads (and retires). */
+  if (shellNoticeShown) {
+    if (shellNoticeKind === "popup") {
+      shellNoticeShown = false;
+      shellNoticeKind = null;
+      if (shellNoticeTimer !== null) { clearTimeout(shellNoticeTimer); shellNoticeTimer = null; }
+      var toast = document.getElementById("dl-toast");
+      toast.classList.remove("on");
+      toast.classList.remove("shell-notice");
+      toast.classList.remove("warn");
+      toast.title = "Open Downloads";
+      send({ t: "popup_open" });
+      return;
+    }
+    dismissShellNotice(true);
+    return;
+  }
   document.getElementById("dl-toast").classList.remove("on");
   dlToastShown = false;
   sendDl({ action: "dismiss-notice" });
+  sendDl({ action: "open-page" });
 });
 /* Popover footer: the full Downloads page. */
 document.getElementById("dl-all").addEventListener("click", function () {
@@ -2017,7 +2780,7 @@ function closeCtxMenu() {
   send({ t: "ctx_close" });
 }
 
-/* Polish F10: keyboard operation for Pico's menus. Rows
+/* Keyboard operation for Pico's menus. Rows
    are focusable (roving tabindex), ArrowUp/Down moves
    between enabled rows (wrapping), Enter/Space activates
    the focused row (its existing click listener runs), and
@@ -2155,10 +2918,39 @@ function syncTabMenu(s) {
       row.setAttribute("role", "menuitem");
       if (item.enabled) row.tabIndex = -1;
       if (!item.enabled) row.setAttribute("aria-disabled", "true");
+      /* Tab-menu rows carry a glyph per verb (the content
+         menu's rows stay label+shortcut); an unknown verb
+         gets the empty slot so labels still align. */
+      var tabIcons = {
+        pin_toggle: '<path d="M9 4h6l-1 6 3 3v2H7v-2l3-3zM12 15v6"/>',
+        mute_toggle: '<path d="M4 9.5v5h3.5L12 18.5v-13L7.5 9.5z"/><path d="M16 9.5l5 5M21 9.5l-5 5"/>',
+        duplicate: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
+        reload_tab: '<path d="M20 12a8 8 0 1 1-2.34-5.66M20 3v4h-4"/>',
+        bookmark_tab: '<path d="M12 3.6l2.5 5.2 5.7.7-4.2 3.9 1.1 5.6L12 16.2 6.9 19l1.1-5.6-4.2-3.9 5.7-.7z"/>',
+        reopen_closed: '<path d="M3.5 9a9 9 0 1 1-1 6M3 4v5h5"/>',
+        close_others: '<path d="M5 5l14 14M19 5L5 19"/>',
+        close_right: '<path d="M13 5l7 7-7 7M4 5v14"/>',
+        move_left: '<path d="M15 5l-7 7 7 7"/>',
+        move_right: '<path d="M9 5l7 7-7 7"/>',
+        open_new_pico: '<path d="M14 4h6v6M20 4l-9 9M18 13v6a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h6"/>'
+      };
+      var icon = document.createElement("span");
+      icon.className = "ctx-icon";
+      icon.setAttribute("aria-hidden", "true");
+      if (tabIcons[item.id]) {
+        icon.innerHTML = '<svg viewBox="0 0 24 24" class="ic">' + tabIcons[item.id] + '</svg>';
+      }
+      row.appendChild(icon);
       var label = document.createElement("span");
       label.className = "ctx-label";
       label.textContent = item.label || "";
       row.appendChild(label);
+      if (item.shortcut) {
+        var key = document.createElement("span");
+        key.className = "ctx-key";
+        key.textContent = item.shortcut;
+        row.appendChild(key);
+      }
       if (item.enabled) {
         row.addEventListener("click", function () {
           var id = tabMenuTabId;
@@ -2169,6 +2961,13 @@ function syncTabMenu(s) {
           else if (item.id === "move_right") sendTab({ action: "move-step", tab: id, dir: 1 });
           else if (item.id === "open_new_pico") sendTab({ action: "open-in-new-pico", tab: id });
           else if (item.id === "reopen_closed") sendTab({ action: "reopen-closed" });
+          else if (item.id === "close_others") sendTab({ action: "close-others", tab: id });
+          else if (item.id === "close_right") sendTab({ action: "close-right", tab: id });
+          else if (item.id === "duplicate") sendTab({ action: "duplicate", tab: id });
+          else if (item.id === "reload_tab") sendTab({ action: "reload-tab", tab: id });
+          else if (item.id === "pin_toggle") sendTab({ action: "pin-toggle", tab: id });
+          else if (item.id === "mute_toggle") sendTab({ action: "mute-toggle", tab: id });
+          else if (item.id === "bookmark_tab") sendTab({ action: "bookmark-tab", tab: id });
         });
       }
       el.appendChild(row);
@@ -2205,6 +3004,66 @@ document.getElementById("brand-by").addEventListener("click", function () { send
 document.getElementById("theme").addEventListener("click", function () { send({ t: "theme_toggle" }); });
 document.getElementById("shield").addEventListener("click", function () { send({ t: "shield_toggle" }); });
 document.getElementById("lite").addEventListener("click", function () { send({ t: "lite_toggle" }); });
+document.getElementById("site-btn").addEventListener("click", function () {
+  send({ t: state && state.sitePanelOpen ? "site_panel_close" : "site_panel_open" });
+});
+document.getElementById("zoom-ind").addEventListener("click", function () { send({ t: "zoom", dir: 0 }); });
+document.getElementById("site-close").addEventListener("click", function () { send({ t: "site_panel_close" }); });
+document.getElementById("site-shield-retry").addEventListener("click", function () { send({ t: "shield_retry" }); });
+document.getElementById("site-shield").addEventListener("click", function () { send({ t: "site_shield_toggle" }); });
+document.getElementById("site-lite").addEventListener("click", function () { send({ t: "site_lite_toggle" }); });
+/* Clear site data: two-step arm, like the history clear —
+   first click arms for 3 s, second click sends. */
+var siteClearArmed = false;
+var siteClearTimer = null;
+function disarmSiteClear() {
+  siteClearArmed = false;
+  if (siteClearTimer !== null) { clearTimeout(siteClearTimer); siteClearTimer = null; }
+  var btn = document.getElementById("site-clear");
+  if (btn) btn.classList.remove("armed");
+  var label = document.getElementById("site-clear-label");
+  if (label) label.textContent = "Clear";
+}
+document.getElementById("site-clear").addEventListener("click", function () {
+  if (!siteClearArmed) {
+    siteClearArmed = true;
+    document.getElementById("site-clear").classList.add("armed");
+    document.getElementById("site-clear-label").textContent = "Sure?";
+    siteClearTimer = setTimeout(disarmSiteClear, 3000);
+    return;
+  }
+  disarmSiteClear();
+  send({ t: "clear_site_data" });
+});
+document.getElementById("site-zoom-in").addEventListener("click", function () { send({ t: "zoom", dir: 1 }); });
+document.getElementById("site-zoom-out").addEventListener("click", function () { send({ t: "zoom", dir: -1 }); });
+document.getElementById("perm-allow").addEventListener("click", function () { send({ t: "permission_answer", allow: true, token: permToken }); });
+document.getElementById("perm-deny").addEventListener("click", function () { send({ t: "permission_answer", allow: false, token: permToken }); });
+document.getElementById("find-close").addEventListener("click", function () { send({ t: "find_close" }); });
+document.getElementById("find-next").addEventListener("click", function () { send({ t: "find_step", dir: 1 }); });
+document.getElementById("find-prev").addEventListener("click", function () { send({ t: "find_step", dir: -1 }); });
+var findTimer = null;
+document.getElementById("find-input").addEventListener("input", function (ev) {
+  if (findTimer !== null) clearTimeout(findTimer);
+  var text = ev.target.value;
+  findTimer = setTimeout(function () { findTimer = null; send({ t: "find_query", text: text }); }, 120);
+});
+document.getElementById("find-input").addEventListener("keydown", function (ev) {
+  if (ev.key === "Enter") { ev.preventDefault(); send({ t: "find_step", dir: ev.shiftKey ? -1 : 1 }); }
+  else if (ev.key === "Escape") { ev.preventDefault(); ev.stopPropagation(); send({ t: "find_close" }); }
+});
+document.getElementById("tabsearch-input").addEventListener("input", function (ev) {
+  renderTabSearchList(ev.target.value);
+});
+document.getElementById("tabsearch-input").addEventListener("keydown", function (ev) {
+  if (ev.key === "Enter") {
+    ev.preventDefault();
+    var first = document.querySelector("#tabsearch-list .ts-row");
+    if (first) first.click();
+  } else if (ev.key === "Escape") {
+    ev.preventDefault(); ev.stopPropagation(); send({ t: "tab_search_close" });
+  }
+});
 document.getElementById("win-min").addEventListener("click", function () { send({ t: "win_min" }); });
 document.getElementById("win-max").addEventListener("click", function () { send({ t: "win_max" }); });
 document.getElementById("win-close").addEventListener("click", function () { send({ t: "win_close" }); });
@@ -2270,12 +3129,21 @@ addr.addEventListener("keydown", function (ev) {
       return;
     }
   }
-  if (ev.key === "Enter") {
+  if (ev.key === "Enter" && ev.altKey) {
+    ev.preventDefault();
+    var altText = addr.value.trim();
+    if (altText) { send({ t: "new_tab" }); setTimeout(function () { send({ t: "navigate", text: altText }); }, 60); }
+  } else if (ev.key === "Enter" && ev.ctrlKey) {
+    ev.preventDefault();
+    var host = addr.value.trim().replace(/\s+/g, "");
+    if (host && host.indexOf(".") < 0) host = "www." + host + ".com";
+    if (host) send({ t: "navigate", text: host });
+  } else if (ev.key === "Enter") {
     var text = addr.value.trim();
-    addrDirty = false;
-    addrDirtyTabId = null;
+    /* Keep the draft and focus: if the address is refused,
+       the typed text survives with the notice explaining;
+       on success the live address replaces it on blur. */
     if (text) send({ t: "navigate", text: text });
-    addr.blur();
   } else if (ev.key === "Escape") {
     ev.stopPropagation();
     addrDirty = false;
@@ -2288,18 +3156,33 @@ addr.addEventListener("focus", function () {
   addr.select();
   sendNav({ action: "bookmark-query" });
 });
+/* Paste-and-go: pasting a URL into an empty (or fully
+   selected) address bar navigates immediately. */
+addr.addEventListener("paste", function (ev) {
+  var text = (ev.clipboardData && ev.clipboardData.getData("text") || "").trim();
+  var selectedAll = addr.selectionStart === 0 && addr.selectionEnd === addr.value.length;
+  if (text && (addr.value.trim() === "" || selectedAll) &&
+      (/^https?:\/\/\S+$/.test(text) || /^[\w-]+(\.[\w-]+)+(\/\S*)?$/.test(text))) {
+    ev.preventDefault();
+    addr.value = text;
+    send({ t: "navigate", text: text });
+  }
+});
 
 window.addEventListener("blur", function () { if (dragTab) endDrag(); });
 
 document.addEventListener("keydown", function (ev) {
   if (ev.key === "Escape" && dragTab) { endDrag(); return; }
+  if (ev.key === "Escape" && state && state.tabSearchOpen) { send({ t: "tab_search_close" }); return; }
+  if (ev.key === "Escape" && state && state.sitePanelOpen) { send({ t: "site_panel_close" }); return; }
+  if (ev.key === "Escape" && state && state.findOpen) { send({ t: "find_close" }); return; }
   if (ev.key === "Escape" && suggestOpen) { closeSuggest(true); return; }
   if (ev.key === "Escape" && ctxOpen) { closeCtxMenu(); return; }
   if (ev.key === "Escape" && tabCtxOpen) { closeTabMenu(); return; }
   if (ev.key === "Escape" && dpOpen) { closeDownloads(); return; }
   if (ev.key === "Escape" && ppOpen) { closePalette(); return; }
   if (ev.key === "Escape" && (tpOpen || tpAwaiting)) { closeTeleport(); return; }
-  /* Polish F2 (UX): Escape's LAST job — when no UI layer
+  /* Escape's LAST job — when no UI layer
      claimed it above, stop the active tab's load. */
   if (ev.key === "Escape") {
     var at = null;
@@ -2307,26 +3190,60 @@ document.addEventListener("keydown", function (ev) {
     if (at && at.loading) { send({ t: "stop_load" }); return; }
   }
   var mod = ev.ctrlKey || ev.metaKey;
-  if (mod && ev.shiftKey && (ev.key === "PageUp" || ev.key === "PageDown")) {
+  if (mod && ev.shiftKey && !ev.altKey && (ev.key === "PageUp" || ev.key === "PageDown")) {
     ev.preventDefault();
     if (state) sendTab({ action: "move-step", tab: state.active, dir: ev.key === "PageUp" ? -1 : 1 });
   }
-  else if (mod && ev.shiftKey && (ev.key === "t" || ev.key === "T")) { ev.preventDefault(); sendTab({ action: "reopen-closed" }); }
-  else if (mod && (ev.key === "t" || ev.key === "T")) { ev.preventDefault(); send({ t: "new_tab" }); }
-  else if (mod && (ev.key === "w" || ev.key === "W")) {
+  else if (mod && ev.shiftKey && !ev.altKey && (ev.key === "t" || ev.key === "T")) { ev.preventDefault(); sendTab({ action: "reopen-closed" }); }
+  else if (mod && ev.shiftKey && !ev.altKey && (ev.key === "a" || ev.key === "A")) { ev.preventDefault(); send({ t: "tab_search_open" }); }
+  else if (mod && ev.shiftKey && !ev.altKey && (ev.key === "s" || ev.key === "S")) { ev.preventDefault(); send({ t: "screenshot" }); }
+  else if (mod && ev.shiftKey && !ev.altKey && (ev.key === "w" || ev.key === "W")) { ev.preventDefault(); send({ t: "win_close" }); }
+  else if (mod && ev.shiftKey && !ev.altKey && (ev.key === "o" || ev.key === "O")) { ev.preventDefault(); send({ t: "home" }); }
+  else if (mod && ev.shiftKey && !ev.altKey && (ev.key === "r" || ev.key === "R")) { ev.preventDefault(); send({ t: "reader_toggle" }); }
+  else if (mod && !ev.shiftKey && !ev.altKey && (ev.key === "t" || ev.key === "T")) { ev.preventDefault(); send({ t: "new_tab" }); }
+  else if (mod && !ev.shiftKey && !ev.altKey && (ev.key === "w" || ev.key === "W")) {
     ev.preventDefault();
     if (state) send({ t: "close_tab", tab: state.active });
   }
-  else if (mod && ev.key === "Tab") { ev.preventDefault(); send({ t: "cycle_tab", dir: ev.shiftKey ? -1 : 1 }); }
-  else if (mod && (ev.key === "l" || ev.key === "L")) { ev.preventDefault(); addr.focus(); addr.select(); }
-  else if (mod && (ev.key === "r" || ev.key === "R")) { ev.preventDefault(); send({ t: "reload" }); }
-  else if (mod && (ev.key === "j" || ev.key === "J")) { ev.preventDefault(); sendDl({ action: "open-page" }); }
-  else if (mod && (ev.key === "d" || ev.key === "D")) { ev.preventDefault(); sendNav({ action: "bookmark-toggle" }); }
-  else if (mod && (ev.key === "h" || ev.key === "H")) { ev.preventDefault(); send({ t: "history_page" }); }
-  else if (ev.key === "F5") { ev.preventDefault(); send({ t: "reload" }); }
-  else if (ev.altKey && ev.key === "ArrowLeft") { ev.preventDefault(); send({ t: "back" }); }
-  else if (ev.altKey && ev.key === "ArrowRight") { ev.preventDefault(); send({ t: "forward" }); }
-  else if (ev.altKey && ev.key === "Home") { ev.preventDefault(); send({ t: "home" }); }
+  else if (mod && !ev.altKey && ev.key === "Tab") { ev.preventDefault(); send({ t: "cycle_tab", dir: ev.shiftKey ? -1 : 1 }); }
+  else if (mod && !ev.shiftKey && !ev.altKey && (ev.key === "l" || ev.key === "L")) { ev.preventDefault(); addr.focus(); addr.select(); }
+  else if (mod && !ev.shiftKey && !ev.altKey && (ev.key === "r" || ev.key === "R")) { ev.preventDefault(); send({ t: "reload" }); }
+  else if (mod && !ev.shiftKey && !ev.altKey && (ev.key === "j" || ev.key === "J")) { ev.preventDefault(); sendDl({ action: "open-page" }); }
+  else if (mod && !ev.shiftKey && !ev.altKey && (ev.key === "d" || ev.key === "D")) { ev.preventDefault(); sendNav({ action: "bookmark-toggle" }); }
+  else if (mod && !ev.shiftKey && !ev.altKey && (ev.key === "h" || ev.key === "H")) { ev.preventDefault(); send({ t: "history_page" }); }
+  else if (mod && !ev.shiftKey && !ev.altKey && (ev.key === "f" || ev.key === "F")) { ev.preventDefault(); send({ t: "find_open" }); }
+  else if (mod && !ev.shiftKey && !ev.altKey && (ev.key === "p" || ev.key === "P")) { ev.preventDefault(); send({ t: "print_page" }); }
+  else if (mod && !ev.shiftKey && !ev.altKey && (ev.key === "u" || ev.key === "U")) { ev.preventDefault(); send({ t: "view_source" }); }
+  else if (mod && !ev.shiftKey && !ev.altKey && (ev.key === "n" || ev.key === "N")) { ev.preventDefault(); send({ t: "new_window" }); }
+  else if (mod && !ev.shiftKey && !ev.altKey && (ev.key === "o" || ev.key === "O")) { ev.preventDefault(); send({ t: "open_file" }); }
+  else if (mod && !ev.altKey && (ev.key === "+" || ev.key === "=")) { ev.preventDefault(); send({ t: "zoom", dir: 1 }); }
+  else if (mod && !ev.altKey && ev.key === "-") { ev.preventDefault(); send({ t: "zoom", dir: -1 }); }
+  else if (mod && !ev.altKey && ev.key === "0") { ev.preventDefault(); send({ t: "zoom", dir: 0 }); }
+  else if (mod && !ev.altKey && ev.key >= "1" && ev.key <= "9") {
+    ev.preventDefault();
+    if (state && state.tabs && state.tabs.length) {
+      var idx = ev.key === "9" ? state.tabs.length - 1 : Math.min(parseInt(ev.key, 10) - 1, state.tabs.length - 1);
+      send({ t: "switch_tab", tab: state.tabs[idx].id });
+    }
+  }
+  else if (mod && !ev.altKey && ev.key === "PageDown") { ev.preventDefault(); send({ t: "cycle_tab", dir: 1 }); }
+  else if (mod && !ev.altKey && ev.key === "PageUp") { ev.preventDefault(); send({ t: "cycle_tab", dir: -1 }); }
+  else if (!mod && !ev.shiftKey && !ev.altKey && ev.key === "F11") { ev.preventDefault(); send({ t: "fullscreen_toggle" }); }
+  else if (!ev.shiftKey && !ev.altKey && ev.key === "F5") { ev.preventDefault(); send({ t: "reload" }); }
+  else if (ev.altKey && !mod && ev.key === "ArrowLeft") { ev.preventDefault(); send({ t: "back" }); }
+  else if (ev.altKey && !mod && ev.key === "ArrowRight") { ev.preventDefault(); send({ t: "forward" }); }
+  else if (ev.altKey && !mod && ev.key === "Home") { ev.preventDefault(); send({ t: "home" }); }
+});
+
+/* Toolbar right-click: never the stock menu. On the
+   navbar it opens the site panel; elsewhere it is simply
+   suppressed (tabs keep their own menu). */
+document.addEventListener("contextmenu", function (ev) {
+  if (ev.target && ev.target.closest && ev.target.closest(".tab")) return;
+  ev.preventDefault();
+  if (ev.target && ev.target.closest && ev.target.closest("#navbar")) {
+    send({ t: "site_panel_open" });
+  }
 });
 
 send({ t: "ready" });

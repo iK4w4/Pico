@@ -1,8 +1,6 @@
 //! WinHTTP transport for the download manager.
 //!
-//! Generalizes the public sibling's `winhttp_get` (the Shield's
-//! list download, HTTPS-only and buffered) into the two calls
-//! the manager needs:
+//! Provides the two calls the download manager needs:
 //!
 //! - [`probe`] — HEAD first, with a ranged-GET fallback, that
 //!   answers the pure core's `ProbeFacts` (total, range support,
@@ -16,11 +14,19 @@
 //!   surfaces (200/206/404/416/…) because the CALLER judges
 //!   what it means for the task.
 //!
-//! Discipline, shared with the sibling binding:
+//! Discipline:
 //!
-//! - WinHTTP — the OS stack — so SChannel TLS and the system
-//!   proxy configuration come from Windows itself; no
-//!   third-party HTTP code enters the tree.
+//! - WinHTTP — the OS stack — so SChannel TLS comes from
+//!   Windows itself; no third-party HTTP code enters the
+//!   tree. Sessions open with
+//!   `WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY`, which honors
+//!   the user's Windows Settings (WinINET) proxy and WPAD
+//!   — the proxy a VPN or filtering app actually sets —
+//!   falling back to `WINHTTP_ACCESS_TYPE_DEFAULT_PROXY`
+//!   (the separate WinHTTP registry config) only if the
+//!   automatic mode will not open. This matches the page
+//!   and filter-list fetches: downloads must not go direct
+//!   around a proxy the rest of the browser honors.
 //! - Redirects are followed MANUALLY (WinHTTP's own following
 //!   is switched off — and the switch-off is verified, failing
 //!   closed), at most [`MAX_REDIRECTS`] hops, and every
@@ -37,8 +43,7 @@
 //!   it is the original resource's validator and means nothing
 //!   (and leaks) anywhere else; a validator mismatch after a
 //!   redirect simply yields a 200, which the caller honestly
-//!   treats as "restart single-stream" (the brief's transport
-//!   contract records this decision).
+//!   treats as "restart single-stream".
 //! - NO decompression option is ever set: range math needs the
 //!   raw bytes exactly as the server counts them.
 //! - Userinfo in a URL is stripped for the connect and never
@@ -53,7 +58,7 @@
 
 use pico_core::core::download::{file_name_from_disposition, parse_content_range, ProbeFacts};
 
-/// Redirect hops followed before giving up (brief: cap 10).
+/// Redirect hops followed before giving up.
 const MAX_REDIRECTS: usize = 10;
 /// The sink-error sentinel for "the server sent more bytes
 /// than the requested range" (byte budget). The
@@ -101,7 +106,7 @@ pub enum FetchError {
 #[derive(Debug)]
 pub struct FetchOutcome {
     pub status: u16,
-    /// Contract surface (the brief's transport contract): the
+    /// Contract surface: the
     /// manager currently keeps the task's original URL for
     /// resume identity and does not read this, but the field is
     /// part of the outcome every caller receives.
@@ -663,27 +668,59 @@ fn open_request(
 }
 
 /// Open one WinHTTP session with Pico's identity and the
-/// brief's timeouts (resolve 10 s, connect 15 s, send 30 s,
-/// receive 30 s). NO decompression option is set, ever.
+/// timeouts resolve 10 s, connect 15 s, send 30 s,
+/// receive 30 s. NO decompression option is set, ever.
+///
+/// Proxy mode matches the page and filter-list fetches:
+/// `WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY` first (Windows
+/// Settings / WinINET proxy + WPAD — what a VPN or
+/// filtering app sets), `WINHTTP_ACCESS_TYPE_DEFAULT_PROXY`
+/// (the separate WinHTTP registry config) only if the
+/// automatic mode will not open. Opening with
+/// DEFAULT_PROXY alone sent downloads direct around the
+/// user's system proxy, leaking the real address to file
+/// hosts while every other fetch honored the proxy.
 #[cfg(windows)]
 fn open_session() -> Result<WinHttpHandle, FetchError> {
     use windows_sys::Win32::Networking::WinHttp::*;
-    // The UA derives from the single version constant
-    // — a hardcoded copy here already drifted once in
-    // the sibling binding.
+    // The UA derives from the single version constant;
+    // a hardcoded copy would drift from the release.
     let ua_w = wide(&format!("Pico/{}", pico_core::core::DISPLAY_VERSION));
-    // SAFETY: the agent string buffer outlives the call; null
-    // proxy parameters are the documented "default proxy"
-    // values, matching the sibling binding.
-    let session = unsafe {
+    // SAFETY: the agent string buffer outlives the call;
+    // null proxy parameters are the documented
+    // "no explicit proxy" values for both access types.
+    let mut session = unsafe {
         WinHttpHandle(WinHttpOpen(
             ua_w.as_ptr(),
-            WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
             std::ptr::null(),
             std::ptr::null(),
             0,
         ))
     };
+    if session.0.is_null() {
+        // Mode names only in the log — never a proxy
+        // address or any URL.
+        crate::log::info(
+            "download transport: automatic proxy session would not open; using default proxy",
+        );
+        session = unsafe {
+            WinHttpHandle(WinHttpOpen(
+                ua_w.as_ptr(),
+                WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+            ))
+        };
+    } else {
+        // Sessions open per probe/segment; announce the
+        // mode once per process, not once per segment.
+        static ANNOUNCED: std::sync::Once = std::sync::Once::new();
+        ANNOUNCED.call_once(|| {
+            crate::log::info("download transport: automatic proxy (system settings)");
+        });
+    }
     if session.0.is_null() {
         return Err(FetchError::Failed(last_err("WinHttpOpen failed")));
     }
@@ -880,7 +917,7 @@ pub fn probe(
                 break;
             }
             Err(FetchError::Failed(_)) => {
-                // Transport-level HEAD failure → the brief's
+                // Transport-level HEAD failure → the
                 // ranged-GET fallback.
                 head_failed = true;
                 break;

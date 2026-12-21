@@ -14,7 +14,7 @@
   <a href="https://github.com/iK4w4/Pico/releases"><img src="https://img.shields.io/github/v/release/iK4w4/Pico" alt="Release"></a>
   <img src="https://img.shields.io/badge/platform-Windows_10_%2F_11-333" alt="Platform">
   <img src="https://img.shields.io/badge/built_with-Rust-007ec6" alt="Built with">
-  <img src="https://img.shields.io/badge/download_size-~2.1_MB-brightgreen" alt="Download size">
+  <img src="https://img.shields.io/badge/download_size-~2.3_MB-brightgreen" alt="Download size">
   <img src="https://img.shields.io/badge/license-MIT-333" alt="License">
   <a href="https://github.com/iK4w4/Pico/actions/workflows/ci.yml"><img src="https://github.com/iK4w4/Pico/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
 </p>
@@ -33,16 +33,6 @@ ships with Windows 11 and recent Windows 10.
 
 Each release lists the exe's size and SHA-256 in its notes.
 
-## Screenshots
-
-![Pico's start page — local servers, the savings band, and the downloads card](screenshots/pico-start-royal-light.png)
-
-*The start page: running dev servers as cards, what the Shield and Lite have saved, and live downloads at a glance.*
-
-![The downloads page and popover — progress, live speed, and time left](screenshots/pico-downloads-royal-light.png)
-
-*The download manager: every file with its progress, live speed, and controls; finished files carry a SHA-256.*
-
 ## Features
 
 | | |
@@ -50,16 +40,20 @@ Each release lists the exe's size and SHA-256 in its notes.
 | **Finds your servers** | Dev servers already running on your machine appear as cards on the start page |
 | **Live reload** | Local `.html` files are served from a loopback-only server and reload when the file changes |
 | **Download manager** | Pico's own engine — multi-connection ranged segments that split and rebalance, pause and resume (across restarts too), 1–5 at a time, optional speed limit |
-| **Downloads page & popover** | Toolbar popover with live speed and time left; full page (Ctrl+J) with search, filters, per-file actions and a SHA-256 for every finished file |
+| **Downloads page & popover** | Toolbar popover with live speed and time left; full page (Ctrl+J) with search, filters, per-file actions and a SHA-256 for finished files |
 | **Refresh link** | A download whose signed link expired re-reads a fresh link from the page it came from, keeping its progress |
-| **Bookmarks & history** | Star or Ctrl+D to bookmark; the address bar suggests bookmarks first, then history ranked by visits and recency; Ctrl+H opens the history page |
+| **Bookmarks & history** | Star or Ctrl+D to bookmark; the address bar suggests bookmarks first, then history ranked by visits and recency; Ctrl+H opens the history page; bookmarks import and export as a standard HTML file |
 | **Site icons** | Bookmark cards, recent tiles and history rows show each site's own favicon, cached locally |
-| **Movable tabs** | Drag tabs to reorder (or Ctrl+Shift+PageUp / PageDown); a tab's right-click menu can hand its page to a new Pico window |
-| **Reopen closed tabs** | Ctrl+Shift+T brings back closed tabs (the last 10) |
-| **The Shield** | Three-layer ad and tracker blocking on the real EasyList, EasyPrivacy and uBlock lists — downloaded on first run, never bundled; fails open, loopback never blocked |
-| **Lite mode** | A page diet for heavy sites: exactly one video per page may play — the one you chose |
-| **16 themes** | Palette themes in light and dark that recolor everything live, internal pages included |
-| **Own right-click menu** | A small menu in Pico's style for links, images and selections; the browser's built-in menu is off |
+| **Movable tabs** | Drag tabs to reorder (or Ctrl+Shift+PageUp / PageDown); pin, mute, duplicate, or hand a tab to a new Pico window from its right-click menu |
+| **Session restore** | Open tabs come back after a restart or a crash; Ctrl+Shift+T reopens closed tabs (the last 10); Ctrl+Shift+A searches tabs |
+| **Find, zoom, fullscreen** | Ctrl+F find in page; per-site zoom remembered across visits; F11 and fullscreen video fill the screen |
+| **Address-bar answers** | Calculations and unit conversions answered locally in the dropdown — Enter copies the result |
+| **Screenshot, print, reader** | Ctrl+Shift+S saves the page as a PNG; Ctrl+P prints; Ctrl+Shift+R lifts the article into a clean column |
+| **Site panel & permissions** | Per-site Shield and Lite switches, zoom, and clearing a site's cookies, storage and permission answers from the address bar; camera, microphone, location and notifications ask first |
+| **The Shield** | Three-layer ad and tracker blocking on the real EasyList, EasyPrivacy and uBlock lists — downloaded in the background and kept fresh, never bundled; protects with the lists it has while the rest retry; fails open, loopback never blocked |
+| **Lite mode** | A page diet for heavy sites: exactly one video per page may play — the one you chose, and opening a watch page counts as choosing |
+| **16 themes** | Palette themes in light and dark that recolor everything live, internal pages included; or follow the Windows theme |
+| **Own right-click menu** | A menu in Pico's style for links, images, media and selections; the browser's built-in menu is off |
 | **No extras** | No accounts, no sync, no telemetry, no extensions, no settings page |
 
 ## Where your data lives
@@ -80,7 +74,8 @@ folder is left exactly where it was and Pico runs from the copies.
 - **A download failed with 403 / an expired link** — open the
   downloads page and use **Refresh link** on that row.
 - **The Shield seems off on first run** — the filter lists download
-  once, in the background; `pico.log` (in `%LOCALAPPDATA%\Pico\`)
+  in the background, list by list; the site panel shows each list's
+  state and offers Retry, and `pico.log` (in `%LOCALAPPDATA%\Pico\`)
   says `shield: lists compiled` when they land.
 - **A site looks broken** — turn the Shield or Lite off for a moment
   (toolbar toggles); both fail open by design.
@@ -89,8 +84,8 @@ folder is left exactly where it was and Pico runs from the copies.
 
 Pico stores no passwords and sends nothing anywhere except the
 requests your browsing makes, a Google search when you type
-non-URL text into the address bar, and the one-time filter-list
-download.
+non-URL text into the address bar, and the filter-list
+downloads.
 Cookies are scoped per download task and never logged, file names
 are made safe, the local server sits behind a host wall, and Pico's
 internal pages cannot be opened or driven by web content.

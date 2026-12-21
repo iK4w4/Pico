@@ -28,15 +28,17 @@ body { min-height: 100vh; }
   padding: 0 14px; color: var(--text); font: inherit; font-size: 13px;
   min-width: 160px; user-select: text;
 }
-#dl-search:focus-visible { box-shadow: var(--neu-inset), var(--neu-focus); }
+#dl-search:focus-visible { box-shadow: var(--neu-inset), var(--neu-focus), var(--glow); }
 #dl-chips { display: inline-flex; gap: 6px; flex-wrap: wrap; }
 .dl-chip {
   padding: 6px 12px; border-radius: var(--r-pill); font-size: 12px; font-weight: 650;
   color: var(--muted); background: var(--surface); box-shadow: var(--neu-raised-sm);
   transition: color 120ms ease, box-shadow 120ms ease;
 }
-.dl-chip:hover { color: var(--text); }
+.dl-chip:hover { color: var(--text); box-shadow: var(--neu-raised-sm), var(--glow); }
+.dl-chip:active { box-shadow: var(--neu-pressed); }
 .dl-chip[aria-pressed="true"] { color: var(--accent); box-shadow: var(--neu-pressed); }
+.dl-chip[aria-pressed="true"]:hover { box-shadow: var(--neu-pressed), var(--glow); }
 
 .dl-add-row { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; }
 #dl-add-url {
@@ -44,7 +46,7 @@ body { min-height: 100vh; }
   padding: 0 12px; color: var(--text); font: inherit; font-size: 13px;
   min-width: 0; user-select: text;
 }
-#dl-add-url:focus-visible { box-shadow: var(--neu-inset), var(--neu-focus); }
+#dl-add-url:focus-visible { box-shadow: var(--neu-inset), var(--neu-focus), var(--glow); }
 .dl-btn {
   display: inline-flex; align-items: center; justify-content: center;
   min-height: 34px; padding: 6px 14px; border-radius: var(--r-md);
@@ -53,28 +55,54 @@ body { min-height: 100vh; }
   transition: box-shadow 120ms ease, color 120ms ease;
   white-space: nowrap;
 }
-.dl-btn:hover { color: var(--accent); }
+.dl-btn:hover { color: var(--accent); box-shadow: var(--neu-raised-sm), var(--glow); }
 .dl-btn:active { box-shadow: var(--neu-pressed); }
 .dl-btn.armed { color: var(--warn); box-shadow: var(--neu-pressed); }
+.dl-btn.armed:hover { color: var(--warn); box-shadow: var(--neu-pressed), var(--glow); }
+.dl-btn:disabled, .dl-chip:disabled {
+  color: var(--faint); box-shadow: var(--neu-pressed); cursor: default;
+}
+/* The two commit verbs carry the accent, like the pressed
+   chip; every other row verb stays neutral. */
+#dl-add-btn, .dl-refresh-apply { color: var(--accent); font-weight: 650; }
+/* Label swaps (Restart/Sure?, Copy link/Copied) must not
+   shuffle the rest of the action row. */
+.dl-restart { min-width: 78px; }
+.dl-copy-link { min-width: 86px; }
 
 .dl-settings {
-  display: flex; align-items: center; gap: 16px; flex-wrap: wrap;
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
   margin-bottom: 12px; font-size: 12.5px; color: var(--muted);
 }
-.dl-settings label { display: inline-flex; align-items: center; gap: 8px; font-weight: 600; }
+.dl-settings label {
+  display: inline-flex; align-items: center; gap: 8px; font-weight: 600;
+  margin-right: 8px;
+}
 .dl-settings select {
   font: inherit; font-size: 12.5px; color: var(--text);
-  background: var(--surface); border: none; border-radius: var(--r-md);
-  box-shadow: var(--neu-raised-sm); padding: 4px 10px; height: 34px;
+  background-color: var(--surface); border: none; border-radius: var(--r-md);
+  box-shadow: var(--neu-raised-sm); padding: 4px 28px 4px 12px; height: 34px;
+  appearance: none; -webkit-appearance: none; cursor: pointer;
+  /* Token-coloured chevron (the native one ignores the theme). */
+  background-image:
+    linear-gradient(45deg, transparent 50%, var(--muted) 50%),
+    linear-gradient(135deg, var(--muted) 50%, transparent 50%);
+  background-position: calc(100% - 17px) 50%, calc(100% - 12px) 50%;
+  background-size: 5px 5px; background-repeat: no-repeat;
+  transition: box-shadow 120ms ease;
 }
+.dl-settings select:hover { box-shadow: var(--neu-raised-sm), var(--glow); }
 .dl-settings select:focus-visible { box-shadow: var(--neu-focus-ring); }
+.dl-settings select:disabled {
+  color: var(--faint); box-shadow: var(--neu-pressed); cursor: default;
+}
 .dl-settings .spacer { flex: 1; }
 
 #dl-page-list { display: flex; flex-direction: column; gap: 12px; }
 .dlp-row {
   border-radius: var(--r-xl); padding: 16px 18px;
   background: var(--surface); box-shadow: var(--neu-raised);
-  /* Research 08 G2/R3: off-screen rows skip layout/paint;
+  /* Off-screen rows skip layout/paint;
      rendered rows are pixel-identical. The intrinsic size
      is remembered per row after its first render (`auto`),
      so the scrollbar does not jump. */
@@ -87,45 +115,102 @@ body { min-height: 100vh; }
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   unicode-bidi: plaintext;
 }
-.dlp-status { flex: none; font-size: 11.5px; font-weight: 600; color: var(--accent); }
-.dlp-meta { margin-top: 3px; font-size: 12px; color: var(--faint); }
+.dlp-status {
+  flex: none; font-size: 11.5px; font-weight: 650; color: var(--accent);
+  text-transform: capitalize;
+}
+/* Status and bar speak the same colour language per state:
+   accent only while bytes move, muted while waiting, warn
+   on failure, ok when done, muted for another window's task. */
+.dlp-row[data-status="queued"] .dlp-status,
+.dlp-row[data-status="paused"] .dlp-status { color: var(--muted); }
+.dlp-row[data-status="failed"] .dlp-status { color: var(--warn); }
+.dlp-row[data-status="done"] .dlp-status { color: var(--ok); }
+.dlp-row[data-foreign="1"] .dlp-status { color: var(--muted); }
+.dlp-meta {
+  margin-top: 3px; font-size: 12px; color: var(--faint);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
 .dlp-bar {
   margin-top: 10px; height: 6px; border-radius: var(--r-pill); overflow: hidden;
   background: var(--surface); box-shadow: var(--neu-pressed);
 }
-.dlp-fill { height: 100%; width: 0; border-radius: var(--r-pill); background: var(--accent); }
-.dlp-fill.indet { opacity: 0.35; }
-.dlp-detail { margin-top: 8px; font-size: 12.5px; color: var(--muted); }
-.dlp-error { margin-top: 6px; font-size: 12px; line-height: 1.5; color: var(--warn); }
-.dlp-hint { margin-top: 2px; font-size: 12px; line-height: 1.5; color: var(--muted); }
-.dlp-retry { margin-top: 6px; font-size: 12px; color: var(--muted); }
+.dlp-fill {
+  height: 100%; width: 0; border-radius: var(--r-pill); background: var(--accent);
+  transition: width 140ms ease;
+}
+.dlp-row[data-status="queued"] .dlp-fill,
+.dlp-row[data-status="paused"] .dlp-fill { background: var(--faint); }
+.dlp-row[data-status="failed"] .dlp-fill { background: var(--warn); }
+.dlp-row[data-status="done"] .dlp-fill { background: var(--ok); }
+.dlp-row[data-foreign="1"] .dlp-fill { background: var(--faint); }
+.dlp-fill.indet { opacity: 0.35; animation: dlp-indet 1600ms ease-in-out infinite alternate; }
+/* Unknown total on a paused/failed row: a static bar, no
+   pulse — nothing is moving. */
+.dlp-fill.unknown { opacity: 0.35; }
+@keyframes dlp-indet { from { opacity: 0.22; } to { opacity: 0.5; } }
+.dlp-detail {
+  margin-top: 8px; font-size: 12.5px; color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+/* Error, hint and retry are one story: one inset well, not
+   three loose lines at three spacings. */
+.dlp-note {
+  margin-top: 10px; padding: 10px 12px; border-radius: var(--r-lg);
+  background: var(--surface); box-shadow: var(--neu-inset);
+}
+.dlp-error { font-size: 12.5px; font-weight: 600; line-height: 1.5; color: var(--warn); }
+.dlp-hint { margin-top: 4px; font-size: 12px; line-height: 1.5; color: var(--muted); }
+.dlp-retry { margin-top: 4px; font-size: 12px; line-height: 1.5; color: var(--muted); }
+.dlp-note > :first-child { margin-top: 0; }
 .dlp-sha {
-  margin-top: 8px; font-size: 11.5px; color: var(--faint);
-  display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap;
+  margin-top: 10px; padding: 8px 12px; border-radius: var(--r-md);
+  background: var(--surface); box-shadow: var(--neu-inset);
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+}
+.dlp-sha > span:first-child {
+  flex: none; min-width: 54px;
+  font-size: 10.5px; font-weight: 700; letter-spacing: 0.06em; color: var(--muted);
 }
 .dlp-sha .sha-val {
+  flex: 1; min-width: 0;
   font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
   font-size: 11px; color: var(--muted); cursor: pointer; word-break: break-all;
+  font-variant-numeric: tabular-nums;
+  transition: color 120ms ease;
 }
 .dlp-sha .sha-val:hover { color: var(--accent); }
-.dlp-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
-.dl-foreign { font-size: 12px; color: var(--faint); align-self: center; }
+.dlp-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
+/* Read-only ownership reads as a pressed pill, not loose text. */
+.dl-foreign {
+  padding: 6px 12px; border-radius: var(--r-pill);
+  font-size: 12px; font-weight: 600; color: var(--muted);
+  background: var(--surface); box-shadow: var(--neu-pressed);
+}
 .dlp-refresh {
-  display: flex; align-items: center; gap: 8px; margin-top: 12px;
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 12px;
 }
 .dlp-refresh input {
-  flex: 1; height: 34px; border: none; border-radius: var(--r-pill);
-  padding: 0 10px; color: var(--text); font: inherit; font-size: 12.5px;
+  flex: 1 1 220px; height: 34px; border: none; border-radius: var(--r-pill);
+  padding: 0 14px; color: var(--text); font: inherit; font-size: 12.5px;
   min-width: 0; user-select: text;
 }
-.dlp-refresh input:focus-visible { box-shadow: var(--neu-inset), var(--neu-focus); }
+.dlp-refresh input:focus-visible { box-shadow: var(--neu-inset), var(--neu-focus), var(--glow); }
 
 .empty {
-  border-radius: var(--r-xl); padding: 24px; text-align: center; color: var(--faint);
+  border-radius: var(--r-xl); padding: 28px 24px; text-align: center; color: var(--faint);
   font-size: 13px; line-height: 1.55;
   box-shadow: var(--neu-inset);
 }
 .footer { margin-top: 36px; text-align: center; font-size: 11.5px; color: var(--faint); line-height: 1.7; }
+
+@media (max-width: 640px) {
+  .page { padding: 24px 16px 36px; }
+  #dl-search { flex-basis: 100%; }
+  .dl-settings .spacer { display: none; }
+  .dlp-row { padding: 14px; }
+}
 </style>
 </head>
 <body>
@@ -331,7 +416,27 @@ document.getElementById("dl-open-folder").addEventListener("click", function () 
 document.getElementById("dl-clear-completed").addEventListener("click", function () {
   postDl({ action: "clear-completed" });
 });
-document.getElementById("dl-clear-all").addEventListener("click", function () {
+/* Clear all: two-step arm — first click arms for 3 s,
+   second click sends. Renders do not disarm it (pushes
+   arrive constantly while downloads run); the timer does. */
+var clearAllArmed = false;
+var clearAllTimer = null;
+var clearAllEl = document.getElementById("dl-clear-all");
+function disarmClearAll() {
+  clearAllArmed = false;
+  if (clearAllTimer !== null) { clearTimeout(clearAllTimer); clearAllTimer = null; }
+  clearAllEl.classList.remove("armed");
+  clearAllEl.textContent = "Clear all (files stay on disk)";
+}
+clearAllEl.addEventListener("click", function () {
+  if (!clearAllArmed) {
+    clearAllArmed = true;
+    clearAllEl.classList.add("armed");
+    clearAllEl.textContent = "Click again to clear all";
+    clearAllTimer = setTimeout(disarmClearAll, 3000);
+    return;
+  }
+  disarmClearAll();
   postDl({ action: "clear-all" });
 });
 

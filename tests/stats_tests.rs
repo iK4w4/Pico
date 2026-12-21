@@ -35,6 +35,8 @@ fn facts(url: &str, page: &str, rtype: ResourceType) -> RequestFacts {
 const BOTH_ON: FilterState = FilterState {
     shield_on: true,
     lite_on: true,
+    shield_site_off: false,
+    lite_site_off: false,
 };
 
 /// Calibrate the book's ledger with uniform samples so every
@@ -134,6 +136,10 @@ fn band_totals_reconcile_with_decide_verdicts() {
     // Sanity: the corpus actually exercised both engines and
     // the zero-credit document path.
     assert_eq!(want_shield.blocked, 3, "shield corpus blocks");
+    // Four under the provisional watch law: a watch-shaped
+    // page exempts its own media bytes before designation,
+    // so only the plain page's image/font/media/stream
+    // shapes are Lite's.
     assert_eq!(want_lite.blocked, 4, "lite corpus blocks");
     assert!(want_shield.est_bytes > 0 && want_lite.est_bytes > 0);
 
@@ -180,6 +186,8 @@ fn toggling_engines_off_stops_their_accrual() {
         FilterState {
             shield_on: false,
             lite_on: true,
+            shield_site_off: false,
+            lite_site_off: false,
         },
         Some(&engine),
     ) {
@@ -191,6 +199,8 @@ fn toggling_engines_off_stops_their_accrual() {
         FilterState {
             shield_on: false,
             lite_on: false,
+            shield_site_off: false,
+            lite_site_off: false,
         },
         Some(&engine),
     ) {

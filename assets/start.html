@@ -84,6 +84,38 @@ body { min-height: 100vh; }
 }
 .sec-btn:hover { color: var(--accent); }
 .sec-btn:active { box-shadow: var(--neu-pressed); }
+.sec-btn:focus-visible { box-shadow: var(--neu-raised-sm), var(--neu-focus-ring); }
+
+/* Bookmarks head: the search well and the two tool buttons
+   share one 32px control height so the row reads as one
+   toolbar, not a label with controls stuck to it. The line
+   keeps a minimum run before the tools wrap to their own
+   row at narrow widths, where the search takes the slack. */
+#bookmarks-head { flex-wrap: wrap; row-gap: 10px; }
+#bookmarks-head .line { min-width: 24px; }
+#bookmarks-head .sec-tools { align-items: center; flex-wrap: wrap; }
+#bookmarks-head .sec-btn { height: 32px; padding: 0 12px; }
+.bm-search { position: relative; display: inline-flex; }
+.bm-search svg {
+  position: absolute; left: 11px; top: 50%; transform: translateY(-50%);
+  width: 14px; height: 14px; color: var(--faint);
+  transition: color 140ms ease;
+}
+.bm-search:focus-within svg { color: var(--accent); }
+#bookmarks-search {
+  width: 196px; height: 32px; border: none; border-radius: var(--r-pill);
+  padding: 0 14px 0 32px; background: var(--surface);
+  box-shadow: var(--neu-inset); color: var(--text);
+  font: inherit; font-size: 12.5px; user-select: text;
+  transition: box-shadow 140ms ease;
+}
+#bookmarks-search:focus-visible { box-shadow: var(--neu-inset), var(--neu-focus); }
+.bm-note { margin-top: 10px; color: var(--muted); font-size: 12px; }
+@media (max-width: 640px) {
+  #bookmarks-head .sec-tools { flex: 1 1 100%; }
+  .bm-search { flex: 1 1 160px; }
+  #bookmarks-search { width: 100%; }
+}
 
 .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 12px; }
 .card {
@@ -147,7 +179,12 @@ body { min-height: 100vh; }
 .recent .rn { font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; unicode-bidi: plaintext; }
 .recent .rp { font-size: 11.5px; color: var(--faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; unicode-bidi: plaintext; }
 
-.bm-card { position: relative; }
+/* Bookmark cards fill their grid cell so a row of cards
+   shares one height even when titles wrap differently. */
+.bm-card { position: relative; display: flex; }
+.bm-card .card { flex: 1; min-width: 0; }
+.bm-card .top { align-items: center; }
+.card:focus-visible { box-shadow: var(--neu-raised), var(--neu-focus-ring); }
 .bm-x {
   position: absolute; top: 8px; right: 8px; z-index: 1;
   width: 26px; height: 26px; display: grid; place-items: center;
@@ -159,6 +196,8 @@ body { min-height: 100vh; }
 .bm-card:hover .bm-x, .bm-card:focus-within .bm-x { opacity: 1; }
 .bm-x:hover { color: var(--danger); }
 .bm-x:active { box-shadow: var(--neu-pressed); }
+.bm-x:focus-visible { opacity: 1; box-shadow: var(--neu-raised-sm), var(--neu-focus-ring); }
+@media (hover: none) { .bm-x { opacity: 0.55; } }
 .recent .tile {
   width: 28px; height: 28px; flex: none; display: grid; place-items: center;
   border-radius: var(--r-md); font-size: 13px; font-weight: 700;
@@ -254,12 +293,25 @@ body { min-height: 100vh; }
     </a>
   </div>
 
-  <div class="sec-head" id="bookmarks-head" hidden>
+  <div class="sec-head" id="bookmarks-head">
     <h2>Bookmarks</h2>
     <span class="sec-meta" id="bookmarks-count"></span>
     <span class="line"></span>
+    <span class="sec-tools">
+      <span class="bm-search">
+        <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.8-3.8"/></svg>
+        <input id="bookmarks-search" type="text" spellcheck="false" autocomplete="off" placeholder="Search bookmarks" aria-label="Search bookmarks">
+      </span>
+      <button class="sec-btn" id="bookmarks-import" type="button">Import</button>
+      <button class="sec-btn" id="bookmarks-export" type="button">Export</button>
+    </span>
   </div>
   <div class="grid" id="bookmarks"></div>
+  <div class="empty" id="bookmarks-empty" hidden>
+    <b id="bookmarks-empty-title"></b><br>
+    <span id="bookmarks-empty-sub"></span>
+  </div>
+  <div class="bm-note" id="bookmarks-note" hidden></div>
 
   <div class="sec-head">
     <h2>Running on this machine</h2>
@@ -292,6 +344,10 @@ body { min-height: 100vh; }
     </span>
   </div>
   <div class="recents" id="recent"></div>
+  <div class="empty" id="recent-empty" hidden>
+    <b>No recent pages yet.</b><br>
+    Pages you visit will show up here.
+  </div>
 
   <div class="actions">
     <a class="action primary" id="pick-file" href="pico://pick-file">
@@ -435,8 +491,16 @@ function navScheme(url) {
 var bookmarksEl = document.getElementById("bookmarks");
 var bookmarksHead = document.getElementById("bookmarks-head");
 var bookmarksCount = document.getElementById("bookmarks-count");
+var allBookmarks = [];
+var bookmarkQuery = "";
 function renderBookmarks(list) {
-  var items = Array.isArray(list) ? list : [];
+  allBookmarks = Array.isArray(list) ? list : [];
+  var q = bookmarkQuery.toLowerCase();
+  var filtered = allBookmarks.filter(function (b) {
+    return !q || String(b.title || "").toLowerCase().indexOf(q) >= 0 ||
+      String(b.url || "").toLowerCase().indexOf(q) >= 0;
+  });
+  var items = filtered.slice(0, 200);
   while (bookmarksEl.firstChild) bookmarksEl.removeChild(bookmarksEl.firstChild);
   items.forEach(function (b) {
     var wrap = document.createElement("div");
@@ -475,11 +539,40 @@ function renderBookmarks(list) {
     wrap.appendChild(a); wrap.appendChild(x);
     bookmarksEl.appendChild(wrap);
   });
-  bookmarksHead.hidden = items.length === 0;
   bookmarksEl.style.display = items.length === 0 ? "none" : "";
-  bookmarksCount.textContent = items.length === 0 ? "" :
-    "· " + items.length + (items.length === 1 ? " page" : " pages");
+  bookmarksCount.textContent = allBookmarks.length === 0 ? "" :
+    "· " + fmtInt(allBookmarks.length) + (allBookmarks.length === 1 ? " page" : " pages");
+  var bmEmpty = document.getElementById("bookmarks-empty");
+  if (bmEmpty) {
+    bmEmpty.hidden = items.length !== 0;
+    if (items.length === 0) {
+      document.getElementById("bookmarks-empty-title").textContent =
+        allBookmarks.length === 0 ? "No bookmarks yet." : "Nothing matches.";
+      document.getElementById("bookmarks-empty-sub").textContent =
+        allBookmarks.length === 0
+          ? "Press Ctrl+D on a page to bookmark it, or import bookmarks with the button above."
+          : "No bookmark title or address matches your search.";
+    }
+  }
+  var bmNote = document.getElementById("bookmarks-note");
+  if (bmNote) {
+    bmNote.hidden = filtered.length <= items.length;
+    bmNote.textContent = filtered.length > items.length
+      ? "Showing the first " + fmtInt(items.length) + " of " +
+        fmtInt(filtered.length) + " — search to narrow it down."
+      : "";
+  }
 }
+document.getElementById("bookmarks-search").addEventListener("input", function (ev) {
+  bookmarkQuery = ev.target.value.trim();
+  renderBookmarks(allBookmarks);
+});
+document.getElementById("bookmarks-import").addEventListener("click", function () {
+  postNav({ action: "bookmarks-import" });
+});
+document.getElementById("bookmarks-export").addEventListener("click", function () {
+  postNav({ action: "bookmarks-export" });
+});
 var recentEl = document.getElementById("recent");
 function renderRecentHistory(list) {
   var items = Array.isArray(list) ? list : [];
@@ -507,6 +600,8 @@ function renderRecentHistory(list) {
     recentEl.appendChild(row);
   });
   recentEl.style.display = items.length === 0 ? "none" : "";
+  var recentEmpty = document.getElementById("recent-empty");
+  if (recentEmpty) recentEmpty.hidden = items.length !== 0;
 }
 
 /* Listeners that are not dev servers get ONE muted aggregate
@@ -671,7 +766,7 @@ if (statsReset) {
   });
 }
 
-/* Polish F1: middle-clicks land on auxclick, not click —
+/* Middle-clicks land on auxclick, not click —
    forward them through the same postAction disposition for
    the openable anchors (cards, recents, bookmark/history
    rows, social chips). Destructive anchors are never

@@ -4,6 +4,76 @@ All notable changes to Pico are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 
+## What's different since 0.43.0
+
+### Added
+
+- **Session restore** — your open tabs come back after a restart or a crash, pinned tabs included.
+- **Find in page** — Ctrl+F with match counts, Enter / Shift+Enter to step.
+- **Page zoom** — Ctrl+Plus / Ctrl+Minus / Ctrl+0, remembered per site, with an indicator in the address bar.
+- **Fullscreen** — F11 toggles it, and fullscreen video fills the whole screen.
+- **Tab search** — Ctrl+Shift+A filters open and recently closed tabs.
+- **Pinned and muted tabs** — from the tab right-click menu, alongside duplicate, reload, bookmark, close others and close tabs to the right.
+- **Address-bar answers** — type a calculation or a unit conversion (try `2+2` or `5 ft in m`) and Enter copies the answer.
+- **Screenshot** — Ctrl+Shift+S saves the page as a PNG in Downloads.
+- **Print** — Ctrl+P.
+- **Reader mode** — Ctrl+Shift+R lifts the article into a clean column.
+- **Site panel** — click the icon at the left of the address bar for the connection state, per-site Shield and Lite switches, zoom, and clearing that site's cookies and storage.
+- **Permission prompts** — camera, microphone, location and notifications ask first and remember your answer per site.
+- **Popup blocking** — popups without a click are blocked with a one-click way to open them; mail and phone links open in their apps.
+- **Bookmark import and export** — standard HTML bookmark files, plus bookmark search on the start page.
+- **More shortcuts** — Ctrl+1–9, Ctrl+PageUp/PageDown, Ctrl+N, Ctrl+Shift+W, Ctrl+O, Ctrl+Shift+O, Ctrl+U view source, Alt+Enter, Ctrl+Enter, paste-and-go.
+- **Theme follows Windows** — the theme button now cycles light, dark, and follow-system.
+
+### Changed
+
+- The address bar's last suggestion row says what Enter will really do: Search for, Go to, or Open file.
+- A refused address keeps your typed text and explains itself instead of vanishing.
+- History is grouped by day, can be cleared by time range, and in-page (SPA) navigations are recorded.
+- The right-click menu grew: search selection, open in background tab, bookmark link, media controls, view source, and more.
+- Shield now also checks POST requests, so tracker beacons no longer slip past.
+- Lite's video exemption applies only to the tab where you chose the video.
+- Settings save in the background as one write instead of many small ones, and clean exit always writes everything.
+- Tabs keep a fixed 200px width whenever the strip has room, shrinking only when tabs genuinely overflow; the new-tab button sits right after the last tab.
+- The new surfaces (bookmarks search, history groups and clear range, find bar, tab search, site panel, permission prompt, reader mode, download states) were reworked into Pico's own neumorphic design language across all themes.
+- Shield filter lists download per list with mirror fallbacks and honest progress: Pico protects with the lists it has while the rest retry, and the site panel shows exactly what failed and offers Retry.
+
+### Fixed
+
+- A damaged settings file no longer stops Pico from starting.
+- Per-site zoom, Shield/Lite exemptions and permission answers now key on one canonical origin, so `https://example.com:443/` and `https://example.com/` share the setting instead of splitting it.
+- Downloaded file names strip more invisible Unicode characters that could disguise a file's real name.
+- Ctrl+Shift+W and Ctrl+Shift+R work from every focus again, and AltGr keystrokes can no longer fire a shortcut while typing.
+- History cleared by time range stays cleared even with a second Pico window open, and bookmarks are never touched.
+- Session restore never leaves the window tabless: a session whose tabs are all refused opens a start tab instead.
+- Downloads are marked as coming from the internet, so Windows treats downloaded programs with the usual caution.
+- The startup cleanup can no longer delete other programs' partial downloads.
+- A missing WebView2 Runtime or an unwritable data folder now says exactly that, before anything else happens.
+- A broken GPU driver no longer means a dead browser: Pico retries with software rendering.
+- A window restored off-screen is brought back into view.
+- Two first launches at once can no longer race the data migration.
+- Secret-bearing URLs are screened out of history and bookmarks more thoroughly, including encoded and camelCase token names.
+- Local-server files reached through a symlink get the same sensitive-file protection as direct paths.
+- Download resume and finalize integrity: case-colliding names, same-size file swaps, and pause races are handled honestly.
+- Shield filter lists install again: one list had outgrown its size cap, so the whole set failed to download every time.
+- Pinned tabs now actually collapse to an icon, and muted tabs show a mute glyph.
+- A video on a watch page plays first try with Lite and Shield both on, instead of needing refreshes until it started.
+- A blocked popup no longer opens itself a few seconds later; only clicking its notice opens it, and the notice names the site it came from.
+- Closing the window always saves the session, so a tab you closed stays closed next launch.
+- Fullscreen no longer overwrites your remembered window size and position.
+- Per-site zoom, Shield/Lite switches and permission answers survive two Pico windows at once; a removed grant or exemption no longer comes back.
+- Secret-bearing links are screened from history and bookmarks in more shapes, including slash-fragment and matrix-parameter forms.
+- A broken or stub filter-list download can no longer replace a good cached list.
+- Tab search reopens the closed tab you clicked, not the most recent one.
+- The site panel no longer shows the previous site on internal pages, and clearing site data also forgets that site's permission answers.
+- Find-in-page counts are never stale, and reopening find re-runs your search.
+- Ctrl+Plus zooms through Pico while a page has focus, so the per-site zoom and its indicator stay true; zoom follows navigation.
+- Destructive clears ask twice: history time range, downloads clear and delete, and site data clear.
+- Bookmark import keeps the file's order and says how many were skipped.
+- A permission answer can only ever grant the exact prompt it was given to.
+- Downloads honor the same Windows proxy settings as browsing.
+- Two first launches can no longer hang or race the data migration, even after a crash left its lock behind.
+
 ## [0.43.0] - 2026-12-08
 
 **Smarter address bar**

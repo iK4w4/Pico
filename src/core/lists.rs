@@ -11,60 +11,120 @@
 //! is pure and host-testable.
 //!
 //! A sublist that cannot be fetched fails its parent list
-//! whole.
+//! whole — but never the other lists. Each list is
+//! independent: it is cached the moment it validates, the
+//! engine compiles from whatever valid lists are present
+//! (partial coverage beats none on a slow or filtered
+//! connection, where one unreachable host must not mean
+//! zero protection and a multi-megabyte re-download on
+//! every retry), and missing or stale lists keep retrying
+//! in the background. Each list also has mirror URLs tried
+//! in order, so one blocked host is not fatal either.
 //!
 //! Failure is fail-open by the Shield's standing law: the
-//! caller logs `shield: lists unavailable (…); retrying in …s`
-//! and keeps retrying acquisition on a backoff (60 s, 2 m, 5 m,
-//! then every 10 m) until an engine installs — while Pico works
-//! normally with the Shield's network/cosmetic/scriptlet layers
-//! idle.
+//! caller logs the per-list reasons and keeps retrying
+//! acquisition on a backoff (60 s, 2 m, 5 m, then every
+//! 10 m) until the set is complete — while Pico works
+//! normally with whatever coverage it has.
 
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use super::shield::ShieldEngine;
 
-/// One downloadable list: its cache file name, its canonical
-/// URL (the only URLs the downloader will ever be pointed
-/// at), and the hard size cap enforced while streaming and
+/// One downloadable list: its cache file name, a plain
+/// label for status text, its source URLs in try-order
+/// (canonical first, then mirrors of the same list — the
+/// only URLs the downloader will ever be pointed at), and
+/// the hard size cap enforced while streaming and
 /// re-checked here. Caps carry ~3–4× headroom over the
 /// genuine sizes verified on 2026-11-02 (2,043,354 /
-/// 1,444,742 / 471,693 / 184,591 raw bytes), so a list can
-/// grow substantially before a cap needs a human decision.
+/// 1,444,742 / 471,693 / 184,591 raw bytes; mirrors
+/// re-verified live 2026-12-21: ABP distribution
+/// 2,199,823 / 1,458,136, jsDelivr 455,117 / 186,343),
+/// so a list can grow substantially before a cap needs a
+/// human decision.
 pub struct ListSource {
     pub file_name: &'static str,
-    pub url: &'static str,
+    pub label: &'static str,
+    pub urls: &'static [&'static str],
     pub max_bytes: usize,
+}
+
+impl ListSource {
+    /// The canonical (first) source URL.
+    pub fn url(&self) -> &'static str {
+        self.urls[0]
+    }
 }
 
 const MIB: usize = 1024 * 1024;
 
-/// The four canonical list sources — EasyList, EasyPrivacy,
-/// and uBlock Origin's filters + privacy lists, fetched from
-/// the projects' own distribution points (see SOURCES.md).
+/// The four list sources — EasyList, EasyPrivacy, and
+/// uBlock Origin's filters + privacy lists. Mirrors: the
+/// EasyList project's lists via Adblock Plus's official
+/// distribution host, and uAssets via the jsDelivr CDN
+/// (same repository content). A mirror is only ever a
+/// fallback for the same list, and every byte from any
+/// host passes the same validation (see SOURCES.md).
 pub const LIST_SOURCES: &[ListSource] = &[
     ListSource {
         file_name: "easylist.txt",
-        url: "https://easylist.to/easylist/easylist.txt",
+        label: "EasyList",
+        urls: &[
+            "https://easylist.to/easylist/easylist.txt",
+            "https://easylist-downloads.adblockplus.org/easylist.txt",
+        ],
         max_bytes: 8 * MIB,
     },
     ListSource {
         file_name: "easyprivacy.txt",
-        url: "https://easylist.to/easylist/easyprivacy.txt",
+        label: "EasyPrivacy",
+        urls: &[
+            "https://easylist.to/easylist/easyprivacy.txt",
+            "https://easylist-downloads.adblockplus.org/easyprivacy.txt",
+        ],
         max_bytes: 4 * MIB,
     },
     ListSource {
         file_name: "ublock-filters.txt",
-        url: "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters.txt",
-        max_bytes: 2 * MIB,
+        label: "uBlock filters",
+        urls: &[
+            "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters.txt",
+            "https://cdn.jsdelivr.net/gh/uBlockOrigin/uAssets@master/filters/filters.txt",
+        ],
+        // The cap bounds the EXPANDED list (parent +
+        // inlined !#include sublists), not the 455 KB
+        // parent file: expanded, uBlock filters is ~2.5 MB
+        // (verified 2026-12-21). The old 2 MiB cap made
+        // every expansion fail, which under the old
+        // all-or-nothing acquisition meant no Shield for
+        // anyone. 6 MiB keeps ~2.4x headroom.
+        max_bytes: 6 * MIB,
     },
     ListSource {
         file_name: "ublock-privacy.txt",
-        url: "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/privacy.txt",
+        label: "uBlock privacy",
+        urls: &[
+            "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/privacy.txt",
+            "https://cdn.jsdelivr.net/gh/uBlockOrigin/uAssets@master/filters/privacy.txt",
+        ],
         max_bytes: MIB,
     },
 ];
+
+/// Fetch order for missing/stale lists: smallest first, so
+/// partial coverage installs as early as possible on a
+/// slow link instead of after the multi-megabyte lists.
+const FETCH_ORDER: [usize; 4] = [3, 2, 1, 0];
+
+/// The host part of a source URL, for status/error text
+/// (these URLs are public constants; no response content
+/// is ever included).
+pub fn url_host(url: &str) -> &str {
+    let rest = url.strip_prefix("https://").unwrap_or(url);
+    rest.split('/').next().unwrap_or(rest)
+}
 
 /// The lists directory inside Pico's data dir.
 pub fn lists_dir(data_dir: &Path) -> std::path::PathBuf {
@@ -128,6 +188,9 @@ fn looks_like_html_page(text: &str) -> bool {
 /// `/regex/` form). Deliberately loose about everything
 /// else: the compiler's own accounting is the strict judge.
 pub fn validate_list_text(text: &str) -> bool {
+    if looks_like_html_page(text) {
+        return false;
+    }
     let mut lines = 0usize;
     let mut header_seen = false;
     let mut sampled = 0usize;
@@ -160,22 +223,49 @@ pub fn validate_list_text(text: &str) -> bool {
 
 /// The final sanity gate before a set of lists may drive
 /// the Shield: the real compiler must account for a real
-/// corpus. The floors sit ~20× below the lists' actual
-/// size (2026-10: ~200k lines, ~41k network rules), so
-/// only garbage — an HTML page that slipped the shape
-/// check, a truncated set — can fail them.
+/// corpus. The floors are sized for PARTIAL coverage — a
+/// single genuine list must install on its own (the
+/// smallest, uBlock privacy, is ~3.4k lines) — while still
+/// sitting far above anything an HTML page or a truncated
+/// stub that slipped the shape check could produce. The
+/// full set is ~200k lines / ~41k network rules, so these
+/// floors only ever reject garbage.
 fn compile_sane(texts: &[String]) -> Option<ShieldEngine> {
     let refs: Vec<&str> = texts.iter().map(std::string::String::as_str).collect();
     let engine = ShieldEngine::compile(&refs);
     let r = engine.report();
-    if r.total_lines >= 10_000
-        && r.network_rules + r.network_exceptions >= 5_000
-        && r.cosmetic_generic + r.cosmetic_specific_rules >= 100
-    {
+    // No cosmetic floor: uBlock privacy alone compiles
+    // to 943 network rules but only 6 cosmetic rules
+    // (verified 2026-12-21) — a cosmetic floor would
+    // reject a genuine list. Lines + network rules are
+    // the gate; the shape check already rejected pages.
+    if r.total_lines >= 1_000 && r.network_rules + r.network_exceptions >= 500 {
         Some(engine)
     } else {
         None
     }
+}
+
+/// May a freshly downloaded list REPLACE the standing
+/// cached copy of the same list? The shape check alone
+/// accepts a ~100-line stub, and the combined-set compile
+/// gate cannot see one list collapsing while the others
+/// carry the totals — so a stub refresh (a truncated or
+/// substituted response that still looks list-shaped)
+/// must never overwrite a good multi-megabyte cache.
+/// Two per-list checks, both far inside genuine-list
+/// territory (the smallest shipped list is ~3.4k lines /
+/// ~943 network rules, and genuine lists do not lose
+/// three quarters of their bytes between refreshes):
+/// the candidate compiles sane ON ITS OWN, and it is not
+/// a drastic shrink against the standing copy. Only
+/// replacement is gated this way: a first-ever fetch with
+/// no standing cache keeps the shape check's acceptance,
+/// because partial coverage beats none and there is no
+/// good copy to protect.
+fn replacement_sane(standing: &str, candidate: &str) -> bool {
+    candidate.len().saturating_mul(4) >= standing.len()
+        && compile_sane(&[candidate.to_string()]).is_some()
 }
 
 /// `modified` is `None` when the platform cannot say — treated
@@ -185,18 +275,38 @@ struct CachedList {
     modified: Option<SystemTime>,
 }
 
-/// Read and validate the cached set. All four files must
-/// exist and pass; anything less is "no cache".
-fn load_cache(dir: &Path) -> Option<Vec<CachedList>> {
-    let mut out = Vec::with_capacity(LIST_SOURCES.len());
-    for src in LIST_SOURCES {
-        let path = dir.join(src.file_name);
-        let bytes = std::fs::read(&path).ok()?;
-        let text = validate_list_bytes(&bytes, src.max_bytes)?;
-        let modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
-        out.push(CachedList { text, modified });
+/// Read one cache file within its byte cap: the metadata
+/// length is checked before any read, and the read itself
+/// is bounded to `max_bytes + 1`, so a planted or corrupted
+/// huge cache file is refused without ever landing in
+/// memory whole. Returns the bytes and the mtime from the
+/// same metadata snapshot.
+fn read_cache_file(path: &Path, max_bytes: usize) -> Option<(Vec<u8>, Option<SystemTime>)> {
+    use std::io::Read;
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() > max_bytes as u64 {
+        return None;
     }
-    Some(out)
+    let modified = meta.modified().ok();
+    let file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(max_bytes as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > max_bytes {
+        return None;
+    }
+    Some((bytes, modified))
+}
+
+/// Read and validate ONE cached list. `None` = missing,
+/// oversized, or corrupt — that list alone is treated as
+/// absent; the others still serve.
+fn load_cached_one(dir: &Path, src: &ListSource) -> Option<CachedList> {
+    let path = dir.join(src.file_name);
+    let (bytes, modified) = read_cache_file(&path, src.max_bytes)?;
+    let text = validate_list_bytes(&bytes, src.max_bytes)?;
+    Some(CachedList { text, modified })
 }
 
 /// Phase one of a set store: write one validated list to
@@ -242,47 +352,36 @@ fn replace_prepared(dir: &Path, src: &ListSource, tmp: &Path) {
     }
 }
 
-/// Persist a validated set in two phases: every file is
-/// written to its temp name and fsynced FIRST, and only
-/// when the whole set is prepared are the temps replaced
-/// over their targets one by one. A failure while preparing
-/// aborts the store with every target untouched, so a crash
-/// or error mid-store cannot leave a mixed-generation cache
-/// behind from the write phase; the replace phase itself is
-/// the short window that remains.
-fn store_set(dir: &Path, entries: &[(&ListSource, &str)]) {
-    let mut prepared: Vec<(&ListSource, std::path::PathBuf)> = Vec::with_capacity(entries.len());
-    for (src, text) in entries {
-        match prepare_one(dir, src, text) {
-            Some(tmp) => prepared.push((src, tmp)),
-            None => {
-                for (_, tmp) in &prepared {
-                    let _ = std::fs::remove_file(tmp);
-                }
-                return;
-            }
-        }
-    }
-    for (src, tmp) in &prepared {
-        replace_prepared(dir, src, tmp);
-    }
-}
-
-/// Persist a validated set, two-phase (see [`store_set`]).
-fn store_cache(dir: &Path, texts: &[String]) {
+/// Persist ONE validated list atomically: temp file +
+/// fsync, then the durable replace over its target. A
+/// crash or error mid-store leaves either the old list or
+/// the new one, never a torn file, and never touches the
+/// other lists. Best-effort: a failed store only means
+/// the next launch downloads this list again.
+fn store_one(dir: &Path, src: &ListSource, text: &str) {
     if std::fs::create_dir_all(dir).is_err() {
         return;
     }
-    let entries: Vec<(&ListSource, &str)> = LIST_SOURCES
-        .iter()
-        .zip(texts.iter())
-        .map(|(src, text)| (src, text.as_str()))
-        .collect();
-    store_set(dir, &entries);
+    if let Some(tmp) = prepare_one(dir, src, text) {
+        replace_prepared(dir, src, &tmp);
+    }
 }
 
+/// Shortest refresh cadence a list header may ask for.
+/// The ABP mirror declares `! Expires: 1 hours`; honoring
+/// that literally would re-download megabytes hourly on a
+/// slow link for no protection gain. One day is the floor:
+/// a tiny declared TTL never turns into a download on
+/// every launch.
+const MIN_EXPIRES: Duration = Duration::from_secs(86_400);
+/// Longest refresh cadence a list header may ask for: a
+/// huge or infinite declared TTL never suppresses refresh
+/// for longer than this.
+const MAX_EXPIRES: Duration = Duration::from_secs(30 * 86_400);
+
 /// The TTL a list asks for in its own header
-/// (`! Expires: 4 days`), parsed from the first lines.
+/// (`! Expires: 4 days`), parsed from the first lines and
+/// clamped to [`MIN_EXPIRES`]..=[`MAX_EXPIRES`].
 /// The shipped lists declare 4/5/7 days.
 /// An absent or unparseable header falls back to
 /// `DEFAULT_EXPIRES` at the call site.
@@ -306,9 +405,24 @@ pub fn parse_expires(text: &str) -> Option<Duration> {
         if secs.is_nan() || secs <= 0.0 {
             return None;
         }
-        return Some(Duration::from_secs(secs as u64));
+        let clamped = secs.clamp(MIN_EXPIRES.as_secs() as f64, MAX_EXPIRES.as_secs() as f64);
+        return Some(Duration::from_secs(clamped as u64));
     }
     None
+}
+
+/// Is a cached list stale at `now` under its TTL? An
+/// unknown mtime is stale (the refresh path gets its
+/// chance), and so is a future mtime — clock skew or a
+/// planted timestamp never suppresses refresh.
+fn cache_is_stale(modified: Option<SystemTime>, ttl: Duration, now: SystemTime) -> bool {
+    match modified {
+        Some(m) => match now.duration_since(m) {
+            Ok(age) => age > ttl,
+            Err(_) => true,
+        },
+        None => true,
+    }
 }
 
 /// Refresh cadence for a list whose header declares none:
@@ -319,173 +433,385 @@ const DEFAULT_EXPIRES: Duration = Duration::from_secs(4 * 86_400);
 /// cap it returns the response body or a short error string.
 type ListFetch<'a> = dyn Fn(&str, usize) -> Result<Vec<u8>, String> + 'a;
 
+/// One fetched list, expanded, with the warning its
+/// expansion produced (if any) carried back for the caller
+/// to log — core has no log facade, and a warning printed
+/// to stderr from a GUI process reaches no log at all.
+struct ExpandedList {
+    text: String,
+    warning: Option<String>,
+}
+
 /// Resolve a downloaded list's `!#include` directives:
-/// siblings come from the SAME directory as
-/// the list's canonical URL, pass the sublist byte
+/// siblings come from the SAME directory as the URL that
+/// actually served the parent (canonical or mirror), pass the sublist byte
 /// validation under the parent's size cap (UTF-8 + cap +
 /// not-an-HTML-page, with no top-level line-count or
 /// rule-ratio floor), and are inlined by
-/// [`super::shield::expand_includes`] with its cycle/depth
-/// guards. `None` = a sublist could not be fetched or did
-/// not validate, which fails the parent list whole.
-fn expand_downloaded(src: &ListSource, text: &str, fetch: &ListFetch<'_>) -> Option<String> {
+/// [`super::shield::expand_includes_capped`] with its
+/// cycle/depth guards and the parent's own byte cap as the
+/// total expanded cap, so the cached expansion is always a
+/// size the cache loader accepts back. `None` = a sublist
+/// could not be fetched, did not validate, or the
+/// expansion exceeded its caps, which fails the parent
+/// list whole.
+fn expand_downloaded(
+    src: &ListSource,
+    served_url: &str,
+    text: &str,
+    fetch: &ListFetch<'_>,
+) -> Option<ExpandedList> {
     if !text.contains("!#include") {
-        return Some(text.to_string());
+        return Some(ExpandedList {
+            text: text.to_string(),
+            warning: None,
+        });
     }
-    let dir = src.url.rsplit_once('/')?.0;
-    let outcome = super::shield::expand_includes(text, &|name| {
-        let url = format!("{dir}/{name}");
-        let bytes = fetch(&url, src.max_bytes).ok()?;
-        validate_sublist_bytes(&bytes, src.max_bytes)
-    })?;
-    // Core has no log facade (the `log` module is binary-side
-    // and no new crates may be added), so the warning goes to
-    // stderr in the same shape the app logs Shield lines.
-    if outcome.dropped > 0 {
-        eprintln!(
+    let dir = served_url.rsplit_once('/')?.0;
+    let outcome = super::shield::expand_includes_capped(
+        text,
+        &|name| {
+            let url = format!("{dir}/{name}");
+            let bytes = fetch(&url, src.max_bytes).ok()?;
+            validate_sublist_bytes(&bytes, src.max_bytes)
+        },
+        src.max_bytes,
+        super::shield::MAX_INCLUDE_COUNT,
+    )?;
+    let warning = if outcome.dropped > 0 {
+        Some(format!(
             "shield lists: warning: {} include line(s) dropped by the expansion guards ({} sublist(s) resolved) in {}; the engine built from this list is partial",
             outcome.dropped, outcome.resolved, src.file_name
-        );
-    }
-    Some(outcome.text)
+        ))
+    } else {
+        None
+    };
+    Some(ExpandedList {
+        text: outcome.text,
+        warning,
+    })
 }
 
-/// Fetch one canonical list and everything it needs:
-/// transport, byte validation, include expansion. The error
-/// string names the file (never response content).
-fn fetch_valid_expanded(src: &ListSource, fetch: &ListFetch<'_>) -> Result<String, String> {
-    let bytes = fetch(src.url, src.max_bytes)
-        .map_err(|e| format!("download of {} failed: {e}", src.file_name))?;
-    let text = validate_list_bytes(&bytes, src.max_bytes).ok_or_else(|| {
+/// Fetch one list from ONE source URL and everything it
+/// needs: transport, byte validation, include expansion
+/// (siblings resolved against this URL's directory). The
+/// error string names the host and the transport's reason
+/// (never response content).
+fn fetch_from_url(
+    src: &ListSource,
+    url: &str,
+    fetch: &ListFetch<'_>,
+) -> Result<ExpandedList, String> {
+    let host = url_host(url);
+    let bytes = fetch(url, src.max_bytes).map_err(|e| format!("{host}: {e}"))?;
+    let text = validate_list_bytes(&bytes, src.max_bytes)
+        .ok_or_else(|| format!("{host}: downloaded data was not a valid filter list"))?;
+    expand_downloaded(src, url, &text, fetch).ok_or_else(|| {
         format!(
-            "{} failed validation (size, encoding or list shape)",
-            src.file_name
-        )
-    })?;
-    expand_downloaded(src, &text, fetch).ok_or_else(|| {
-        format!(
-            "a sublist of {} could not be fetched or failed validation",
-            src.file_name
+            "{host}: a sublist of {} could not be fetched or failed validation",
+            src.label
         )
     })
+}
+
+/// Fetch one list, trying its canonical URL then each
+/// mirror in order. `on_try` fires before each attempt
+/// with the host, for progress display. On total failure
+/// the error joins every host's reason, so the log and
+/// the tooltip say exactly what failed where.
+fn fetch_valid_expanded(
+    src: &ListSource,
+    fetch: &ListFetch<'_>,
+    on_try: &dyn Fn(&str),
+) -> Result<ExpandedList, String> {
+    let mut reasons: Vec<String> = Vec::new();
+    for url in src.urls {
+        on_try(url_host(url));
+        match fetch_from_url(src, url, fetch) {
+            Ok(expanded) => return Ok(expanded),
+            Err(why) => reasons.push(why),
+        }
+    }
+    Err(reasons.join("; "))
 }
 
 /// The outcome of one acquisition attempt.
 pub enum AcquireOutcome {
     /// A compiled engine, ready to install (boxed: the
     /// engine is large and the unavailable path is not).
+    /// May be PARTIAL coverage — see the report's `have`.
     Ready(Box<ShieldEngine>),
-    /// No usable lists this attempt; the string is a short,
-    /// log-safe reason (file names, URLs' file parts and OS
-    /// error text only — never response content).
+    /// No usable lists at all this attempt; the string is
+    /// a short, log-safe reason (list labels, hosts and
+    /// transport error text only — never response content).
     Unavailable(String),
 }
 
-/// One acquisition attempt: cache first (with the G2
-/// refresh), download second, as documented at the head of
-/// this module. `fetch` is the transport: given a URL and
-/// the byte cap it returns the response body or a short
-/// error string; it must itself enforce the cap while
-/// streaming (this module re-checks the length before
-/// validating). The URL is always one of the canonical
-/// sources or a `!#include` sibling in a canonical source's
-/// own directory — never anything else.
-pub fn acquire_lists(cache_dir: &Path, fetch: &ListFetch<'_>) -> AcquireOutcome {
-    acquire_lists_at(cache_dir, fetch, SystemTime::now())
+/// One list's standing after (or during) an attempt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ListState {
+    /// Present, valid, and fresh enough.
+    Ready,
+    /// A valid cached copy is serving, but its refresh
+    /// failed; the string is the plain-words reason.
+    Stale(String),
+    /// No valid copy; the string is the plain-words reason
+    /// the last fetch failed (empty before any attempt).
+    Missing(String),
 }
 
-/// `Some` when a complete, valid cache exists and compiles sane
-/// (exactly the `load_cache` + `compile_sane` pair the full
-/// acquisition runs first). The app uses this to put protection
-/// live from the cached lists immediately at launch, before the
-/// first full acquisition attempt (which may refresh stale
-/// lists over the network) replaces it with its own result.
-pub fn compile_from_cache(cache_dir: &Path) -> Option<ShieldEngine> {
-    let cached = load_cache(cache_dir)?;
-    let texts: Vec<String> = cached.iter().map(|c| c.text.clone()).collect();
-    compile_sane(&texts)
+/// Per-list status for the log and the shell snapshot.
+#[derive(Clone, Debug)]
+pub struct ListStatus {
+    pub label: &'static str,
+    pub file_name: &'static str,
+    pub state: ListState,
 }
 
-/// [`acquire_lists`] with the clock injected, so the refresh
-/// cadence is host-testable without touching file times.
-fn acquire_lists_at(cache_dir: &Path, fetch: &ListFetch<'_>, now: SystemTime) -> AcquireOutcome {
-    if let Some(cached) = load_cache(cache_dir) {
-        let texts: Vec<String> = cached.iter().map(|c| c.text.clone()).collect();
-        // Per-list staleness: each list ages
-        // against its OWN `! Expires:` cadence, measured from
-        // its cache file's mtime.
-        let stale: Vec<bool> = cached
+impl ListStatus {
+    /// Plain-words one-liner, e.g. `EasyList ready` or
+    /// `uBlock filters failed: could not resolve
+    /// raw.githubusercontent.com`.
+    pub fn describe(&self) -> String {
+        match &self.state {
+            ListState::Ready => format!("{} ready", self.label),
+            ListState::Stale(why) => {
+                format!("{} ready (refresh failed: {why})", self.label)
+            }
+            ListState::Missing(why) if why.is_empty() => {
+                format!("{} missing", self.label)
+            }
+            ListState::Missing(why) => format!("{} failed: {why}", self.label),
+        }
+    }
+}
+
+/// Progress events during an attempt, for the shell's
+/// status display. `Installed` fires the moment the
+/// present set grows and compiles sane, so partial
+/// protection goes live mid-attempt instead of after the
+/// slowest list; the final outcome carries the same (or
+/// a fuller) engine again.
+pub enum AcquireEvent {
+    Fetching {
+        label: &'static str,
+        host: String,
+        /// 1-based position among the lists this attempt
+        /// still has to fetch, and that count.
+        index: usize,
+        total: usize,
+    },
+    Installed {
+        engine: Box<ShieldEngine>,
+        have: usize,
+        total: usize,
+    },
+}
+
+/// One acquisition attempt plus everything the caller
+/// needs to log and display: per-list statuses, coverage
+/// counts, and whether this attempt made progress (a list
+/// newly cached — the retry ladder resets on progress).
+pub struct AcquireReport {
+    pub outcome: AcquireOutcome,
+    pub warnings: Vec<String>,
+    pub statuses: Vec<ListStatus>,
+    pub have: usize,
+    pub total: usize,
+    pub newly_cached: usize,
+}
+
+impl AcquireReport {
+    /// Every list present (stale-but-serving counts).
+    pub fn complete(&self) -> bool {
+        self.have >= self.total
+    }
+    /// The joined per-list plain-words detail.
+    pub fn detail(&self) -> String {
+        self.statuses
             .iter()
-            .map(|c| {
-                let ttl = parse_expires(&c.text).unwrap_or(DEFAULT_EXPIRES);
-                match c.modified {
-                    Some(m) => now.duration_since(m).is_ok_and(|age| age > ttl),
-                    None => true,
-                }
-            })
-            .collect();
-        if stale.iter().any(|s| *s) {
-            // Refresh ONLY the stale lists. The refreshed set
-            // must validate and compile sane as a whole before
-            // anything is stored; any failure leaves the
-            // standing cache untouched and serving.
-            let mut refreshed_texts = texts.clone();
-            let mut refreshed: Vec<usize> = Vec::new();
-            let mut refresh_ok = true;
-            for (i, src) in LIST_SOURCES.iter().enumerate() {
-                if !stale[i] {
-                    continue;
-                }
-                match fetch_valid_expanded(src, fetch) {
-                    Ok(t) => {
-                        refreshed_texts[i] = t;
-                        refreshed.push(i);
-                    }
-                    Err(_) => {
-                        refresh_ok = false;
-                        break;
-                    }
-                }
-            }
-            if refresh_ok {
-                if let Some(engine) = compile_sane(&refreshed_texts) {
-                    if std::fs::create_dir_all(cache_dir).is_ok() {
-                        // Two-phase, like the first-download
-                        // store: every refreshed file's temp
-                        // is written and fsynced before any
-                        // target is replaced.
-                        let entries: Vec<(&ListSource, &str)> = refreshed
-                            .iter()
-                            .map(|&i| (&LIST_SOURCES[i], refreshed_texts[i].as_str()))
-                            .collect();
-                        store_set(cache_dir, &entries);
-                    }
-                    return AcquireOutcome::Ready(Box::new(engine));
-                }
-            }
-        }
-        if let Some(engine) = compile_sane(&texts) {
-            return AcquireOutcome::Ready(Box::new(engine));
-        }
-        // A cache that validates line-by-line but compiles
-        // degenerate is treated as no cache: fall through
-        // and try the network rather than run a husk.
+            .map(ListStatus::describe)
+            .collect::<Vec<_>>()
+            .join(" · ")
     }
-    let mut texts = Vec::with_capacity(LIST_SOURCES.len());
+}
+
+/// One acquisition attempt: each list independent, as
+/// documented at the head of this module. `fetch` is the
+/// transport: given a URL and the byte cap it returns the
+/// response body or a short error string; it must itself
+/// enforce the cap while streaming (this module re-checks
+/// the length before validating). URLs are always from
+/// the closed source table or a `!#include` sibling in a
+/// serving URL's own directory — never anything else.
+pub fn acquire_lists(cache_dir: &Path, fetch: &ListFetch<'_>) -> AcquireOutcome {
+    acquire_lists_observed(cache_dir, fetch, &|_| {}).outcome
+}
+
+/// [`acquire_lists`] with its full report returned.
+pub fn acquire_lists_reported(cache_dir: &Path, fetch: &ListFetch<'_>) -> AcquireReport {
+    acquire_lists_observed(cache_dir, fetch, &|_| {})
+}
+
+/// [`acquire_lists_reported`] with progress events.
+pub fn acquire_lists_observed(
+    cache_dir: &Path,
+    fetch: &ListFetch<'_>,
+    observer: &dyn Fn(AcquireEvent),
+) -> AcquireReport {
+    acquire_lists_at(cache_dir, fetch, SystemTime::now(), observer)
+}
+
+/// Whatever valid lists are already cached, compiled, with
+/// the coverage count — the app installs this immediately
+/// at launch so protection (partial or full) is live
+/// before the first network attempt. `None` when nothing
+/// cached compiles sane.
+pub fn compile_from_cache(cache_dir: &Path) -> Option<(ShieldEngine, usize)> {
+    let texts: Vec<String> = LIST_SOURCES
+        .iter()
+        .filter_map(|src| load_cached_one(cache_dir, src).map(|c| c.text))
+        .collect();
+    let have = texts.len();
+    compile_sane(&texts).map(|engine| (engine, have))
+}
+
+/// [`acquire_lists_observed`] with the clock injected, so
+/// the refresh cadence is host-testable without touching
+/// file times.
+fn acquire_lists_at(
+    cache_dir: &Path,
+    fetch: &ListFetch<'_>,
+    now: SystemTime,
+    observer: &dyn Fn(AcquireEvent),
+) -> AcquireReport {
+    let mut warnings: Vec<String> = Vec::new();
+    // Standing cache, per list: a corrupt or missing file
+    // is that list absent, never the set absent.
+    let mut present: Vec<Option<String>> = Vec::with_capacity(LIST_SOURCES.len());
+    let mut needs_fetch: Vec<bool> = Vec::with_capacity(LIST_SOURCES.len());
     for src in LIST_SOURCES {
-        match fetch_valid_expanded(src, fetch) {
-            Ok(t) => texts.push(t),
-            Err(why) => return AcquireOutcome::Unavailable(why),
+        match load_cached_one(cache_dir, src) {
+            Some(cached) => {
+                let ttl = parse_expires(&cached.text).unwrap_or(DEFAULT_EXPIRES);
+                needs_fetch.push(cache_is_stale(cached.modified, ttl, now));
+                present.push(Some(cached.text));
+            }
+            None => {
+                needs_fetch.push(true);
+                present.push(None);
+            }
         }
     }
-    match compile_sane(&texts) {
-        Some(engine) => {
-            store_cache(cache_dir, &texts);
-            AcquireOutcome::Ready(Box::new(engine))
+    let mut statuses: Vec<ListStatus> = LIST_SOURCES
+        .iter()
+        .zip(present.iter())
+        .map(|(src, p)| ListStatus {
+            label: src.label,
+            file_name: src.file_name,
+            state: if p.is_some() {
+                ListState::Ready
+            } else {
+                ListState::Missing(String::new())
+            },
+        })
+        .collect();
+    let fetch_total = needs_fetch.iter().filter(|n| **n).count();
+    let mut fetch_index = 0usize;
+    let mut newly_cached = 0usize;
+    // Smallest first: partial coverage installs early.
+    for &i in &FETCH_ORDER {
+        if !needs_fetch[i] {
+            continue;
         }
-        None => AcquireOutcome::Unavailable(
-            "downloaded lists compiled degenerate (sanity floor not met)".to_string(),
-        ),
+        fetch_index += 1;
+        let src = &LIST_SOURCES[i];
+        let index = fetch_index;
+        let on_try = |host: &str| {
+            observer(AcquireEvent::Fetching {
+                label: src.label,
+                host: host.to_string(),
+                index,
+                total: fetch_total,
+            });
+        };
+        match fetch_valid_expanded(src, fetch, &on_try) {
+            Ok(expanded) => {
+                // A refresh that would replace a standing
+                // cache must be sane on its own first (see
+                // `replacement_sane`): a shape-valid stub
+                // keeps the good copy serving, is never
+                // stored, and reports as a failed refresh
+                // so acquisition keeps retrying it.
+                if let Some(standing) = &present[i] {
+                    if !replacement_sane(standing, &expanded.text) {
+                        statuses[i].state = ListState::Stale(format!(
+                            "downloaded {} was far smaller than the cached copy; keeping the cached copy",
+                            src.label
+                        ));
+                        continue;
+                    }
+                }
+                if let Some(w) = expanded.warning {
+                    warnings.push(w);
+                }
+                // Cache this list NOW, atomically, before
+                // touching the next one: a later failure
+                // (or a power cut) never throws away a
+                // list that already validated.
+                store_one(cache_dir, src, &expanded.text);
+                if present[i].is_none() {
+                    newly_cached += 1;
+                }
+                present[i] = Some(expanded.text);
+                statuses[i].state = ListState::Ready;
+                // Install partial coverage the moment the
+                // present set compiles sane.
+                let texts: Vec<String> = present.iter().filter_map(|p| p.clone()).collect();
+                if let Some(engine) = compile_sane(&texts) {
+                    observer(AcquireEvent::Installed {
+                        engine: Box::new(engine),
+                        have: texts.len(),
+                        total: LIST_SOURCES.len(),
+                    });
+                }
+            }
+            Err(why) => {
+                // This list failed; the others are
+                // unaffected. A standing cached copy keeps
+                // serving (Stale); no copy means Missing.
+                statuses[i].state = if present[i].is_some() {
+                    ListState::Stale(why)
+                } else {
+                    ListState::Missing(why)
+                };
+            }
+        }
+    }
+    let texts: Vec<String> = present.iter().filter_map(|p| p.clone()).collect();
+    let have = texts.len();
+    let detail = statuses
+        .iter()
+        .map(ListStatus::describe)
+        .collect::<Vec<_>>()
+        .join(" · ");
+    let outcome = if texts.is_empty() {
+        AcquireOutcome::Unavailable(detail)
+    } else {
+        match compile_sane(&texts) {
+            Some(engine) => AcquireOutcome::Ready(Box::new(engine)),
+            None => AcquireOutcome::Unavailable(format!(
+                "downloaded lists compiled degenerate (sanity floor not met); {detail}"
+            )),
+        }
+    };
+    AcquireReport {
+        outcome,
+        warnings,
+        statuses,
+        have,
+        total: LIST_SOURCES.len(),
+        newly_cached,
     }
 }
 
@@ -510,16 +836,29 @@ mod tests {
     /// the sanity floors: ~12k lines, ~12k network rules,
     /// and 150 generic cosmetics in the first list.
     fn sane_set() -> Vec<String> {
+        // Every list carries cosmetics so any ONE of them
+        // clears the partial-coverage sanity floors alone.
         let mut first = synthetic_list(6_000);
         for i in 0..150 {
             first.push_str(&format!("##.ad-slot-{i}\n"));
         }
-        vec![
-            first,
-            synthetic_list(2_000),
-            synthetic_list(2_000),
-            synthetic_list(2_000),
-        ]
+        let mut rest = Vec::new();
+        for _ in 0..3 {
+            let mut l = synthetic_list(2_000);
+            for i in 0..20 {
+                l.push_str(&format!("##.ad-slot-{i}\n"));
+            }
+            rest.push(l);
+        }
+        vec![first, rest[0].clone(), rest[1].clone(), rest[2].clone()]
+    }
+
+    /// Test-only whole-set store (production stores per
+    /// list, atomically, as each validates).
+    fn store_cache(dir: &Path, texts: &[String]) {
+        for (src, text) in LIST_SOURCES.iter().zip(texts.iter()) {
+            store_one(dir, src, text);
+        }
     }
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -528,6 +867,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).expect("create temp dir");
         d
+    }
+
+    #[test]
+    fn ublock_filters_cap_covers_its_expanded_size() {
+        // Regression (2026-12-21, found with the real
+        // lists): uBlock filters expands to 2,500,607
+        // bytes with its !#include sublists inlined. A cap
+        // at or below that fails every expansion — and
+        // under all-or-nothing acquisition that silently
+        // meant no Shield at all. Keep real headroom.
+        assert!(
+            LIST_SOURCES[2].max_bytes >= 4 * MIB,
+            "cap {} must cover the ~2.5 MB expanded list",
+            LIST_SOURCES[2].max_bytes
+        );
     }
 
     #[test]
@@ -562,7 +916,7 @@ mod tests {
     fn idx_of(url: &str) -> usize {
         LIST_SOURCES
             .iter()
-            .position(|s| s.url == url)
+            .position(|s| s.urls.contains(&url))
             .expect("canonical source URL")
     }
 
@@ -605,26 +959,153 @@ mod tests {
     }
 
     #[test]
-    fn one_bad_download_fails_the_set_and_caches_nothing() {
+    fn one_bad_download_installs_partial_and_caches_the_rest() {
+        // New semantics (2026-12-21): lists are independent.
+        // One list failing validation on every host must not
+        // zero out protection or throw away the lists that
+        // did download — the engine installs partial and
+        // the good lists are cached for the retry.
         let dir = temp_dir("bad");
         let set = sane_set();
         let fetch = |url: &str, _: usize| -> Result<Vec<u8>, String> {
-            if url == LIST_SOURCES[3].url {
+            if LIST_SOURCES[3].urls.contains(&url) {
                 return Ok(b"<html>definitely not a list</html>".to_vec());
             }
             Ok(set[idx_of(url)].clone().into_bytes())
         };
-        match acquire_lists(&dir, &fetch) {
-            AcquireOutcome::Ready(_) => panic!("a bad file must fail the whole set"),
-            AcquireOutcome::Unavailable(why) => assert!(why.contains("ublock-privacy")),
+        let report = acquire_lists_reported(&dir, &fetch);
+        match report.outcome {
+            AcquireOutcome::Ready(_) => {}
+            AcquireOutcome::Unavailable(why) => {
+                panic!("partial coverage must install: {why}")
+            }
         }
-        for src in LIST_SOURCES {
+        assert_eq!(report.have, 3);
+        assert!(!report.complete());
+        assert_eq!(report.newly_cached, 3);
+        assert!(
+            report.detail().contains("uBlock privacy failed"),
+            "{}",
+            report.detail()
+        );
+        for src in &LIST_SOURCES[..3] {
             assert!(
-                !dir.join(src.file_name).exists(),
-                "a failed set is never cached ({})",
+                dir.join(src.file_name).exists(),
+                "validated download cached: {}",
                 src.file_name
             );
         }
+        assert!(
+            !dir.join(LIST_SOURCES[3].file_name).exists(),
+            "the bad list is never cached"
+        );
+        // The retry only needs the missing list: with the
+        // network now healthy it completes, fetching
+        // nothing that is already cached and fresh.
+        let calls = RefCell::new(Vec::new());
+        let fetch2 = |url: &str, _: usize| -> Result<Vec<u8>, String> {
+            calls.borrow_mut().push(url.to_string());
+            Ok(set[idx_of(url)].clone().into_bytes())
+        };
+        let report2 = acquire_lists_reported(&dir, &fetch2);
+        assert!(report2.complete(), "{}", report2.detail());
+        assert_eq!(calls.borrow().len(), 1, "only the missing list fetched");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mirror_is_tried_after_canonical_host_fails() {
+        // raw.githubusercontent.com unreachable (the classic
+        // filtered host): the jsDelivr mirror of the same
+        // list must serve, in order, and the attempt order
+        // is canonical first.
+        let dir = temp_dir("mirror");
+        let set = sane_set();
+        let calls = RefCell::new(Vec::new());
+        let fetch = |url: &str, _: usize| -> Result<Vec<u8>, String> {
+            calls.borrow_mut().push(url.to_string());
+            if url.contains("raw.githubusercontent.com") {
+                return Err("could not resolve host name".to_string());
+            }
+            Ok(set[idx_of(url)].clone().into_bytes())
+        };
+        let report = acquire_lists_reported(&dir, &fetch);
+        assert!(report.complete(), "{}", report.detail());
+        let calls = calls.borrow();
+        let first_raw = calls
+            .iter()
+            .position(|u| u.contains("raw.githubusercontent.com"))
+            .expect("canonical tried");
+        let first_mirror = calls
+            .iter()
+            .position(|u| u.contains("cdn.jsdelivr.net"))
+            .expect("mirror tried");
+        assert!(first_raw < first_mirror, "canonical before mirror");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn all_hosts_down_is_unavailable_with_per_list_reasons() {
+        let dir = temp_dir("alldown");
+        let fetch = |url: &str, _: usize| -> Result<Vec<u8>, String> {
+            Err(format!("could not resolve {}", url_host(url)))
+        };
+        let report = acquire_lists_reported(&dir, &fetch);
+        assert_eq!(report.have, 0);
+        match report.outcome {
+            AcquireOutcome::Ready(_) => panic!("nothing downloaded, nothing installs"),
+            AcquireOutcome::Unavailable(why) => {
+                assert!(why.contains("EasyList failed"), "{why}");
+                assert!(why.contains("easylist.to"), "{why}");
+                assert!(why.contains("easylist-downloads.adblockplus.org"), "{why}");
+                assert!(why.contains("raw.githubusercontent.com"), "{why}");
+                assert!(why.contains("cdn.jsdelivr.net"), "{why}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn partial_install_fires_mid_attempt() {
+        // The observer gets an Installed event as soon as
+        // the present set compiles sane — protection goes
+        // live before the slowest list finishes.
+        let dir = temp_dir("midinstall");
+        let set = sane_set();
+        let fetch = |url: &str, _: usize| -> Result<Vec<u8>, String> {
+            Ok(set[idx_of(url)].clone().into_bytes())
+        };
+        let installs = RefCell::new(Vec::new());
+        let report = acquire_lists_observed(&dir, &fetch, &|ev| {
+            if let AcquireEvent::Installed { have, .. } = ev {
+                installs.borrow_mut().push(have);
+            }
+        });
+        assert!(report.complete());
+        assert_eq!(
+            installs.borrow().first(),
+            Some(&1),
+            "first (smallest) list installs alone"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_cached_list_is_missing_alone_others_serve() {
+        let dir = temp_dir("corrupt-one");
+        store_cache(&dir, &sane_set());
+        std::fs::write(dir.join("easylist.txt"), b"<html>nope</html>").expect("corrupt");
+        // Network down: the three good cached lists serve.
+        let fetch =
+            |_: &str, _: usize| -> Result<Vec<u8>, String> { Err("network down".to_string()) };
+        let report = acquire_lists_reported(&dir, &fetch);
+        assert_eq!(report.have, 3);
+        assert!(matches!(report.outcome, AcquireOutcome::Ready(_)));
+        assert!(
+            report.detail().contains("EasyList failed"),
+            "{}",
+            report.detail()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -665,10 +1146,10 @@ mod tests {
             parse_expires("[Adblock Plus 2.0]\n! Expires: 4 days\n"),
             Some(Duration::from_secs(4 * 86_400))
         );
-        assert_eq!(
-            parse_expires("! Expires: 12 hours\n"),
-            Some(Duration::from_secs(12 * 3_600))
-        );
+        // Sub-day cadences floor at one day (the ABP
+        // mirror declares 1 hour; honoring it would
+        // re-download megabytes hourly on a slow link).
+        assert_eq!(parse_expires("! Expires: 12 hours\n"), Some(MIN_EXPIRES));
         assert_eq!(parse_expires("! Title: no cadence here\n"), None);
         assert_eq!(parse_expires("! Expires: whenever\n"), None);
     }
@@ -699,13 +1180,13 @@ mod tests {
             Ok(fresh[idx_of(url)].clone().into_bytes())
         };
         let now = SystemTime::now() + Duration::from_secs(2 * 86_400);
-        match acquire_lists_at(&dir, &fetch, now) {
+        match acquire_lists_at(&dir, &fetch, now, &|_| {}).outcome {
             AcquireOutcome::Ready(_) => {}
             AcquireOutcome::Unavailable(why) => panic!("refresh should serve: {why}"),
         }
         assert_eq!(
             calls.borrow().as_slice(),
-            [LIST_SOURCES[0].url.to_string()],
+            [LIST_SOURCES[0].url().to_string()],
             "exactly the stale list is re-fetched"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -722,7 +1203,7 @@ mod tests {
         let fetch =
             |_: &str, _: usize| -> Result<Vec<u8>, String> { Err("network down".to_string()) };
         let now = SystemTime::now() + Duration::from_secs(10 * 86_400);
-        match acquire_lists_at(&dir, &fetch, now) {
+        match acquire_lists_at(&dir, &fetch, now, &|_| {}).outcome {
             AcquireOutcome::Ready(_) => {}
             AcquireOutcome::Unavailable(why) => {
                 panic!("the standing cache must serve on refresh failure: {why}")
@@ -736,6 +1217,39 @@ mod tests {
     }
 
     #[test]
+    fn one_failed_refresh_does_not_block_refreshing_others() {
+        // Everything stale; EasyList's hosts are down but
+        // the rest refresh fine. The refreshed lists land,
+        // EasyList keeps serving its standing copy, and
+        // coverage stays complete.
+        let dir = temp_dir("refresh-mixed");
+        let original = sane_set();
+        store_cache(&dir, &original);
+        let mut fresh = sane_set();
+        fresh[1] = fresh[1].replace("ads", "freshads");
+        let fetch = |url: &str, _: usize| -> Result<Vec<u8>, String> {
+            if LIST_SOURCES[0].urls.contains(&url) {
+                return Err("could not connect".to_string());
+            }
+            Ok(fresh[idx_of(url)].clone().into_bytes())
+        };
+        let now = SystemTime::now() + Duration::from_secs(10 * 86_400);
+        let report = acquire_lists_at(&dir, &fetch, now, &|_| {});
+        assert!(report.complete(), "{}", report.detail());
+        assert!(
+            report.detail().contains("EasyList ready (refresh failed"),
+            "{}",
+            report.detail()
+        );
+        let on_disk =
+            std::fs::read_to_string(dir.join("easyprivacy.txt")).expect("refreshed cache");
+        assert!(on_disk.contains("freshads"), "the other list refreshed");
+        let easylist = std::fs::read_to_string(dir.join("easylist.txt")).expect("standing cache");
+        assert_eq!(easylist, original[0], "standing copy untouched");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn include_sibling_is_fetched_from_the_parents_directory() {
         // The ublock-filters source gains an include line; the
         // sibling must be requested from the SAME directory as
@@ -744,7 +1258,7 @@ mod tests {
         set[2].push_str("!#include sub-extra.txt\n");
         let sub = synthetic_list(150).replace("ads", "subads");
         let fetch = |url: &str, _: usize| -> Result<Vec<u8>, String> {
-            if let Some(idx) = LIST_SOURCES.iter().position(|s| s.url == url) {
+            if let Some(idx) = LIST_SOURCES.iter().position(|s| s.urls.contains(&url)) {
                 return Ok(set[idx].clone().into_bytes());
             }
             assert!(
@@ -790,10 +1304,14 @@ mod tests {
         assert!(validate_sublist_bytes(sub.as_bytes(), MIB).is_some());
         let parent = "[Adblock Plus 2.0]\n!#include small.txt\n";
         let fetch = |_: &str, _: usize| -> Result<Vec<u8>, String> { Ok(sub.clone().into_bytes()) };
-        let expanded = expand_downloaded(&LIST_SOURCES[2], parent, &fetch)
+        let expanded = expand_downloaded(&LIST_SOURCES[2], LIST_SOURCES[2].url(), parent, &fetch)
             .expect("a small valid sublist expands");
-        assert!(expanded.contains("small0.example-corp.invalid"));
-        assert!(!expanded.contains("!#include"));
+        assert!(expanded.text.contains("small0.example-corp.invalid"));
+        assert!(!expanded.text.contains("!#include"));
+        assert!(
+            expanded.warning.is_none(),
+            "a clean expansion warns about nothing"
+        );
     }
 
     #[test]
@@ -803,7 +1321,7 @@ mod tests {
         let parent = "[Adblock Plus 2.0]\n!#include missing.txt\n";
         let fetch = |_: &str, _: usize| -> Result<Vec<u8>, String> { Ok(html.as_bytes().to_vec()) };
         assert!(
-            expand_downloaded(&LIST_SOURCES[2], parent, &fetch).is_none(),
+            expand_downloaded(&LIST_SOURCES[2], LIST_SOURCES[2].url(), parent, &fetch).is_none(),
             "an HTML error page must fail its parent whole"
         );
     }
@@ -824,24 +1342,280 @@ mod tests {
         let big = vec![b'x'; LIST_SOURCES[2].max_bytes + 1];
         let parent = "[Adblock Plus 2.0]\n!#include big.txt\n";
         let fetch = |_: &str, _: usize| -> Result<Vec<u8>, String> { Ok(big.clone()) };
-        assert!(expand_downloaded(&LIST_SOURCES[2], parent, &fetch).is_none());
+        assert!(
+            expand_downloaded(&LIST_SOURCES[2], LIST_SOURCES[2].url(), parent, &fetch).is_none()
+        );
     }
 
     #[test]
-    fn unfetchable_sublist_fails_the_parent_set() {
+    fn unfetchable_sublist_fails_only_its_parent_list() {
+        // New semantics: a missing sublist fails its parent
+        // list whole, but the other lists still install.
         let mut set = sane_set();
         set[2].push_str("!#include sub-extra.txt\n");
         let fetch = |url: &str, _: usize| -> Result<Vec<u8>, String> {
-            if let Some(idx) = LIST_SOURCES.iter().position(|s| s.url == url) {
+            if let Some(idx) = LIST_SOURCES.iter().position(|s| s.urls.contains(&url)) {
                 return Ok(set[idx].clone().into_bytes());
             }
             Err("sibling 404".to_string())
         };
         let dir = temp_dir("includefail");
+        let report = acquire_lists_reported(&dir, &fetch);
+        assert_eq!(report.have, 3, "{}", report.detail());
+        assert!(matches!(report.outcome, AcquireOutcome::Ready(_)));
+        assert!(
+            report.detail().contains("uBlock filters failed"),
+            "{}",
+            report.detail()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn includes_resolve_against_the_serving_mirror() {
+        // Canonical host down, mirror serves the parent:
+        // its !#include siblings must come from the
+        // MIRROR's directory, not the canonical one.
+        let mut set = sane_set();
+        set[2].push_str("!#include sub-extra.txt\n");
+        let sub = synthetic_list(150).replace("ads", "subads");
+        let fetch = |url: &str, _: usize| -> Result<Vec<u8>, String> {
+            if url.contains("raw.githubusercontent.com") {
+                return Err("could not resolve host name".to_string());
+            }
+            if let Some(idx) = LIST_SOURCES.iter().position(|s| s.urls.contains(&url)) {
+                return Ok(set[idx].clone().into_bytes());
+            }
+            assert!(
+                url.starts_with("https://cdn.jsdelivr.net/gh/uBlockOrigin/uAssets@master/filters/"),
+                "sibling must come from the serving mirror: {url}"
+            );
+            Ok(sub.clone().into_bytes())
+        };
+        let dir = temp_dir("mirror-include");
+        let report = acquire_lists_reported(&dir, &fetch);
+        assert!(report.complete(), "{}", report.detail());
+        let cached = std::fs::read_to_string(dir.join("ublock-filters.txt")).expect("cached");
+        assert!(cached.contains("subads0.example-corp.invalid"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn expires_ttl_is_clamped_both_ways() {
+        // A tiny declared TTL floors at one day, never a
+        // download on every launch.
+        assert_eq!(
+            parse_expires("! Expires: 0.000001 days\n"),
+            Some(MIN_EXPIRES)
+        );
+        assert_eq!(parse_expires("! Expires: 1 hours\n"), Some(MIN_EXPIRES));
+        // A huge or infinite declared TTL caps at 30 days,
+        // never a near-eternal suppression of refresh.
+        assert_eq!(parse_expires("! Expires: 3650 days\n"), Some(MAX_EXPIRES));
+        assert_eq!(parse_expires("! Expires: inf days\n"), Some(MAX_EXPIRES));
+        assert_eq!(parse_expires("! Expires: 30 days\n"), Some(MAX_EXPIRES));
+        // Ordinary cadences pass through unclamped.
+        assert_eq!(
+            parse_expires("! Expires: 4 days\n"),
+            Some(Duration::from_secs(4 * 86_400))
+        );
+    }
+
+    #[test]
+    fn future_cache_mtime_counts_as_stale() {
+        let now = SystemTime::now();
+        let ttl = Duration::from_secs(4 * 86_400);
+        assert!(
+            cache_is_stale(Some(now + Duration::from_secs(86_400)), ttl, now),
+            "a future mtime never suppresses refresh"
+        );
+        assert!(!cache_is_stale(
+            Some(now - Duration::from_secs(86_400)),
+            ttl,
+            now
+        ));
+        assert!(cache_is_stale(
+            Some(now - Duration::from_secs(5 * 86_400)),
+            ttl,
+            now
+        ));
+        assert!(cache_is_stale(None, ttl, now));
+        // End to end: a cache whose mtimes sit in the future
+        // relative to the injected clock refreshes instead of
+        // serving as fresh.
+        let dir = temp_dir("future-mtime");
+        store_cache(&dir, &sane_set());
+        let set = sane_set();
+        let calls = RefCell::new(0usize);
+        let fetch = |url: &str, _: usize| -> Result<Vec<u8>, String> {
+            *calls.borrow_mut() += 1;
+            Ok(set[idx_of(url)].clone().into_bytes())
+        };
+        let past = SystemTime::now() - Duration::from_secs(86_400);
+        match acquire_lists_at(&dir, &fetch, past, &|_| {}).outcome {
+            AcquireOutcome::Ready(_) => {}
+            AcquireOutcome::Unavailable(why) => panic!("refresh should serve: {why}"),
+        }
+        assert!(*calls.borrow() > 0, "future mtimes trigger a refresh fetch");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oversized_cache_file_is_refused_without_a_full_read() {
+        let dir = temp_dir("oversized-cache");
+        store_cache(&dir, &sane_set());
+        // Plant a cache file far past its source cap (sparse:
+        // the metadata length alone must refuse it).
+        let victim = dir.join(LIST_SOURCES[3].file_name);
+        let f = std::fs::File::create(&victim).expect("create oversized cache");
+        f.set_len((LIST_SOURCES[3].max_bytes as u64) * 8)
+            .expect("size oversized cache");
+        drop(f);
+        assert!(
+            read_cache_file(&victim, LIST_SOURCES[3].max_bytes).is_none(),
+            "metadata over the cap refuses before reading"
+        );
+        assert!(
+            load_cached_one(&dir, &LIST_SOURCES[3]).is_none(),
+            "that list alone is absent, not a huge read"
+        );
+        // The other three still serve: partial coverage.
+        let (_, have) = compile_from_cache(&dir).expect("partial cache compiles");
+        assert_eq!(have, 3);
+        // Acquisition falls through to the download path and
+        // recovers.
+        let set = sane_set();
+        let fetch = |url: &str, _: usize| -> Result<Vec<u8>, String> {
+            Ok(set[idx_of(url)].clone().into_bytes())
+        };
         match acquire_lists(&dir, &fetch) {
-            AcquireOutcome::Ready(_) => panic!("a missing sublist must fail the set"),
-            AcquireOutcome::Unavailable(why) => assert!(why.contains("ublock-filters")),
+            AcquireOutcome::Ready(_) => {}
+            AcquireOutcome::Unavailable(why) => panic!("download should rescue: {why}"),
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dropped_include_warning_is_returned_not_printed() {
+        // An invalid include name is dropped by the guards;
+        // the partial-expansion warning comes back to the
+        // caller instead of going to stderr.
+        let parent = "[Adblock Plus 2.0]\n!#include ../evil.txt\n||main.example^\n";
+        let fetch = |_: &str, _: usize| -> Result<Vec<u8>, String> {
+            Err("must not be fetched".to_string())
+        };
+        let expanded = expand_downloaded(&LIST_SOURCES[2], LIST_SOURCES[2].url(), parent, &fetch)
+            .expect("a guard drop still expands");
+        let warning = expanded.warning.expect("the drop is reported");
+        assert!(warning.contains("1 include line(s) dropped"), "{warning}");
+        assert!(warning.contains("ublock-filters.txt"), "{warning}");
+        assert!(expanded.text.contains("||main.example^"));
+    }
+
+    #[test]
+    fn stub_refresh_is_rejected_and_the_good_cache_is_preserved() {
+        // Every list is stale and every host now serves a
+        // shape-valid ~150-line stub. The standing caches
+        // must keep serving byte for byte: nothing is
+        // stored over them, each list reports a failed
+        // refresh (so acquisition retries), and coverage
+        // stays complete on the good copies.
+        let dir = temp_dir("stub-refresh");
+        let original = sane_set();
+        store_cache(&dir, &original);
+        let stub = synthetic_list(150);
+        assert!(validate_list_text(&stub), "the stub passes the shape check");
+        let fetch =
+            |_: &str, _: usize| -> Result<Vec<u8>, String> { Ok(stub.clone().into_bytes()) };
+        let now = SystemTime::now() + Duration::from_secs(10 * 86_400);
+        let report = acquire_lists_at(&dir, &fetch, now, &|_| {});
+        assert!(report.complete(), "{}", report.detail());
+        assert!(
+            matches!(report.outcome, AcquireOutcome::Ready(_)),
+            "the good cache keeps serving: {}",
+            report.detail()
+        );
+        assert_eq!(report.newly_cached, 0);
+        for status in &report.statuses {
+            assert!(
+                matches!(status.state, ListState::Stale(_)),
+                "{} must report the rejected refresh, not Ready",
+                status.label
+            );
+        }
+        assert!(
+            report.detail().contains("far smaller than the cached copy"),
+            "{}",
+            report.detail()
+        );
+        for (src, text) in LIST_SOURCES.iter().zip(original.iter()) {
+            let on_disk = std::fs::read_to_string(dir.join(src.file_name)).expect("cache file");
+            assert_eq!(&on_disk, text, "a stub refresh rewrites nothing");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replacement_sanity_catches_shrink_above_the_compile_floor() {
+        // A candidate can clear the per-list compile floor
+        // and still be a drastic shrink against the
+        // standing copy; both checks must hold. A sane
+        // refresh of comparable size passes.
+        let standing = synthetic_list(6_000);
+        let shrunk = synthetic_list(1_000);
+        assert!(
+            compile_sane(std::slice::from_ref(&shrunk)).is_some(),
+            "the shrunk candidate clears the compile floor alone"
+        );
+        assert!(
+            !replacement_sane(&standing, &shrunk),
+            "a shrink to a sixth of the standing copy is rejected"
+        );
+        assert!(replacement_sane(&standing, &synthetic_list(2_000)));
+        assert!(replacement_sane(&standing, &standing.clone()));
+    }
+
+    #[test]
+    fn first_fetch_stub_keeps_current_acceptance() {
+        // With no standing cache there is no good copy to
+        // protect, so a first-ever fetch keeps the shape
+        // check's acceptance: the stub is cached and counts
+        // as present, and only the combined compile gate
+        // refuses to install it. The next refresh is then
+        // gated against it as a standing cache.
+        let dir = temp_dir("first-stub");
+        let stub = synthetic_list(150);
+        let fetch =
+            |_: &str, _: usize| -> Result<Vec<u8>, String> { Ok(stub.clone().into_bytes()) };
+        let report = acquire_lists_reported(&dir, &fetch);
+        assert_eq!(report.have, 4, "presence counts the cached stubs");
+        assert!(report.complete());
+        match report.outcome {
+            AcquireOutcome::Ready(_) => panic!("a stub set must not install"),
+            AcquireOutcome::Unavailable(why) => assert!(why.contains("degenerate"), "{why}"),
+        }
+        for src in LIST_SOURCES {
+            assert!(
+                dir.join(src.file_name).exists(),
+                "first-fetch acceptance caches the stub: {}",
+                src.file_name
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn expansion_past_the_parent_cap_fails_the_parent() {
+        // Each sublist validates under the parent cap alone,
+        // but inlined together they exceed it: the expansion
+        // fails whole instead of caching text the loader
+        // would reject next launch.
+        let sub = synthetic_list(2_000);
+        let parent = format!("[Adblock Plus 2.0]\n{}", "!#include sub.txt\n".repeat(20));
+        let fetch = |_: &str, _: usize| -> Result<Vec<u8>, String> { Ok(sub.clone().into_bytes()) };
+        assert!(
+            expand_downloaded(&LIST_SOURCES[3], LIST_SOURCES[3].url(), &parent, &fetch).is_none(),
+            "20 inlined sublists exceed the 1 MiB parent cap"
+        );
     }
 }

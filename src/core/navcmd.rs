@@ -180,6 +180,27 @@ pub const NAV_COMMANDS: &[NavCommandSpec] = &[
         args: NavArgSchema::Query,
         surfaces: &[Chrome],
     },
+    // Export bookmarks as a standard HTML file (the app
+    // shows the save dialog; the page names no path).
+    NavCommandSpec {
+        name: "bookmarks-export",
+        args: NavArgSchema::None,
+        surfaces: &[Start],
+    },
+    // Import bookmarks from an HTML file (the app shows
+    // the open dialog; the page names no path).
+    NavCommandSpec {
+        name: "bookmarks-import",
+        args: NavArgSchema::None,
+        surfaces: &[Start],
+    },
+    // Clear history in a time range: query is one of
+    // "hour" | "day" | "week" | "month".
+    NavCommandSpec {
+        name: "history-clear-range",
+        args: NavArgSchema::Query,
+        surfaces: &[History],
+    },
 ];
 
 /// Look up a verb's spec by its wire spelling.
@@ -200,6 +221,9 @@ pub enum NavCommand {
     HistoryRemove { url: String },
     HistoryClear,
     SuggestionsQuery { query: String },
+    BookmarksExport,
+    BookmarksImport,
+    HistoryClearRange { range: String },
 }
 
 impl NavCommand {
@@ -215,6 +239,9 @@ impl NavCommand {
             Self::HistoryRemove { .. } => "history-remove",
             Self::HistoryClear => "history-clear",
             Self::SuggestionsQuery { .. } => "suggestions-query",
+            Self::BookmarksExport => "bookmarks-export",
+            Self::BookmarksImport => "bookmarks-import",
+            Self::HistoryClearRange { .. } => "history-clear-range",
         }
     }
 }
@@ -324,6 +351,18 @@ pub fn parse_nav_body(raw: &str) -> Result<NavCommand, NavDeny> {
             query: valid_query_arg(parsed.query.as_deref().unwrap_or(""))
                 .ok_or(NavDeny::BadArgs)?,
         }),
+        "bookmarks-export" => Ok(NavCommand::BookmarksExport),
+        "bookmarks-import" => Ok(NavCommand::BookmarksImport),
+        "history-clear-range" => {
+            let range = parsed.query.as_deref().unwrap_or("");
+            if matches!(range, "hour" | "day" | "week" | "month") {
+                Ok(NavCommand::HistoryClearRange {
+                    range: range.to_string(),
+                })
+            } else {
+                Err(NavDeny::BadArgs)
+            }
+        }
         _ => Err(NavDeny::UnknownAction),
     }
 }
@@ -409,7 +448,7 @@ mod tests {
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), NAV_COMMANDS.len(), "verb names unique");
-        assert_eq!(NAV_COMMANDS.len(), 9, "the nav vocabulary");
+        assert_eq!(NAV_COMMANDS.len(), 12, "the nav vocabulary");
         for spec in NAV_COMMANDS {
             assert_eq!(spec_for(spec.name).map(|s| s.name), Some(spec.name));
             assert!(!spec.surfaces.is_empty(), "{} has a surface", spec.name);

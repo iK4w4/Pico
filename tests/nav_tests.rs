@@ -823,7 +823,7 @@ fn coalesced_deletion_never_resurrects_across_an_intervening_save() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn lane_d_f1_fast_path_taken_when_file_untouched() {
+fn nav_fast_path_taken_when_file_untouched() {
     use pico_core::core::navstore::{nav_fast_path_saves, save_merged_adopt};
     let dir = nav_tmp("lane-d-f1-fast");
     let path = dir.join("nav.json");
@@ -851,7 +851,7 @@ fn lane_d_f1_fast_path_taken_when_file_untouched() {
 }
 
 #[test]
-fn lane_d_f1_external_modification_forces_merge_and_preserves_records() {
+fn nav_external_modification_forces_merge_and_preserves_records() {
     use pico_core::core::navstore::save_merged_adopt;
     let dir = nav_tmp("lane-d-f1-ext");
     let path = dir.join("nav.json");
@@ -885,7 +885,7 @@ fn lane_d_f1_external_modification_forces_merge_and_preserves_records() {
 // Lane D — source-scan pins for the app-side perf guarantees
 // ---------------------------------------------------------------------------
 
-fn lane_d_app_source() -> String {
+fn app_source() -> String {
     // The app module as one text: app.rs plus its split
     // child modules (attach / dlevents / visglue).
     let root = env!("CARGO_MANIFEST_DIR");
@@ -906,8 +906,8 @@ fn lane_d_app_source() -> String {
 }
 
 #[test]
-fn lane_d_f2_history_push_is_active_only_and_activation_refreshes() {
-    let app = lane_d_app_source();
+fn history_push_is_active_only_and_activation_refreshes() {
+    let app = app_source();
     assert!(
         app.contains("t.is_history && t.id == self.active"),
         "push_history_page must push only to the active history tab"
@@ -924,8 +924,8 @@ fn lane_d_f2_history_push_is_active_only_and_activation_refreshes() {
 }
 
 #[test]
-fn lane_d_f4_start_push_early_outs_before_json_when_no_start_tab() {
-    let app = lane_d_app_source();
+fn start_push_early_outs_before_json_when_no_start_tab() {
+    let app = app_source();
     let at = app
         .find("fn push_nav_to_start_tabs")
         .expect("push_nav_to_start_tabs fn");
@@ -947,8 +947,8 @@ fn lane_d_f4_start_push_early_outs_before_json_when_no_start_tab() {
 }
 
 #[test]
-fn lane_d_f5_f6_f7_seams_present() {
-    let app = lane_d_app_source();
+fn nav_seams_present() {
+    let app = app_source();
     assert!(
         app.contains("dl_last_progress_push_ms") && app.contains(">= 1000"),
         "F5: progress ticks must coalesce to ~1 Hz when no downloads surface is visible"
@@ -964,5 +964,117 @@ fn lane_d_f5_f6_f7_seams_present() {
     assert!(
         body.contains("t.id == self.active") && body.contains("gate_target"),
         "F7: move notify must reach only chrome + active view + gate target"
+    );
+}
+
+/// A time-range clear ("last hour") deletes the RECENT
+/// entries — visited at or after the cutoff — and records
+/// the cleared interval, so a second Pico window still
+/// holding the pre-clear store cannot merge them back in.
+/// The record must touch history only: a bookmark for a
+/// page visited inside the cleared range survives (the
+/// per-entry tombstones a first attempt used are shared
+/// with bookmarks and would have deleted it).
+#[test]
+fn range_cleared_history_stays_cleared_across_a_stale_merge() {
+    let dir = nav_tmp("rangeclear");
+    let path = dir.join("nav.json");
+    let t = tomb_base();
+    let mut a = NavStore::default();
+    assert!(a.record_visit("https://old.example/", "old", t + 1_000));
+    assert!(a.toggle_bookmark("https://recent.example/", "recent", t + 1_500));
+    assert!(a.record_visit("https://recent.example/", "recent", t + 5_000));
+    save_to(&path, &a).expect("seed save");
+    // B loads the same store and clears the last stretch:
+    // everything visited at or after t + 3_000 (the recent
+    // entry only; the old entry and the bookmark stay).
+    let mut b = load_ok(&path, t + 5_500);
+    let removed = b.clear_history_range(t + 3_000, t + 6_000);
+    assert_eq!(removed, 1, "one recent entry cleared");
+    assert_eq!(history_urls(&b), vec!["https://old.example/".to_string()]);
+    save_to(&path, &b).expect("range-clear save");
+    // A, still holding the pre-clear copy, records a NEW
+    // visit and saves merged.
+    assert!(a.record_visit("https://later.example/", "later", t + 7_000));
+    save_merged(&path, &a, t + 7_000).expect("merged save");
+    let merged = load_ok(&path, t + 8_000);
+    let urls = history_urls(&merged);
+    assert!(
+        !urls.contains(&"https://recent.example/".to_string()),
+        "the range-cleared entry must not resurrect: {urls:?}"
+    );
+    assert!(
+        urls.contains(&"https://old.example/".to_string()),
+        "the older entry survives: {urls:?}"
+    );
+    assert!(
+        urls.contains(&"https://later.example/".to_string()),
+        "the post-clear visit survives: {urls:?}"
+    );
+    assert!(
+        merged
+            .bookmarks
+            .iter()
+            .any(|b| b.url == "https://recent.example/"),
+        "the bookmark for a range-cleared page survives"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Re-visiting a range-cleared page after the clear is a
+/// genuine new record: its `last_visited` lands past the
+/// cleared interval, so the merge keeps it.
+#[test]
+fn revisit_after_range_clear_survives_a_stale_merge() {
+    let dir = nav_tmp("rangerevisit");
+    let path = dir.join("nav.json");
+    let t = tomb_base();
+    let mut a = NavStore::default();
+    assert!(a.record_visit("https://recent.example/", "recent", t + 5_000));
+    save_to(&path, &a).expect("seed save");
+    let mut b = load_ok(&path, t + 5_500);
+    assert_eq!(b.clear_history_range(t + 3_000, t + 6_000), 1);
+    save_to(&path, &b).expect("range-clear save");
+    // A re-visits the cleared page after the clear.
+    assert!(a.record_visit("https://recent.example/", "recent", t + 7_000));
+    save_merged(&path, &a, t + 7_000).expect("merged save");
+    let merged = load_ok(&path, t + 8_000);
+    assert_eq!(
+        history_urls(&merged),
+        vec!["https://recent.example/".to_string()],
+        "the post-clear re-visit survives"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Session restore must never leave the window with no tab.
+/// `screened_url` keeps `file://` URLs (pinned by the session
+/// tests), but `add_tab` refuses them through the navigation
+/// allowlist — so a session file holding only such URLs (or one
+/// whose every tab hits the cap) restored ZERO tabs and left the
+/// window blank. The restore loop now counts what actually
+/// opened and falls back to a start tab.
+#[test]
+fn session_restore_falls_back_to_a_start_tab_when_nothing_opened() {
+    let app = app_source();
+    let at = app
+        .find("session restored:")
+        .expect("session restore log line");
+    let body = &app[at.saturating_sub(2500)..at + 400];
+    assert!(
+        body.contains("if opened == 0"),
+        "restore must count opened tabs and fall back: {body}"
+    );
+    assert!(
+        body.contains("app.add_tab(START_URL, true, true)"),
+        "the fallback opens a start tab"
+    );
+    assert!(
+        body.contains("if id == 0"),
+        "a refused tab must be skipped, not counted"
+    );
+    assert!(
+        body.contains("let mut opened = 0usize"),
+        "the opened counter must exist"
     );
 }

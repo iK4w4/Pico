@@ -15,10 +15,19 @@
 //! The coordinator's `cancel` (the chrome verb) maps to
 //! the same manager method: the two coordinator verbs are
 //! aliases over ONE manager verb until the manager grows
-//! a distinct remove. (Worker 1's mapping note on
-//! `DlBackend::remove` says the same.)
+//! a distinct remove.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+/// The last component of a folder path, for log lines: the
+/// leaf identifies the folder without printing the user's
+/// home path. A root path has no leaf and says so.
+fn leaf_name(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || "(root)".to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    )
+}
 
 use pico_core::core::dlcoord::{DlBackend, DlTaskView};
 use pico_core::core::download::{CookiePair, TaskStatus};
@@ -31,22 +40,24 @@ use crate::downloads::{DownloadManager, DownloadView};
 pub struct ManagerBackend(pub DownloadManager);
 
 impl ManagerBackend {
-    /// Wrap the manager and write the downloads init line
-    /// (Law 6, startup self-announcement): how many tasks
+    /// Wrap the manager and write the downloads init line:
+    /// how many tasks
     /// were loaded from disk and the resolved downloads
     /// folder — the two facts every downloads question
     /// starts from.
     pub fn new(manager: DownloadManager) -> Self {
         let count = manager.views().len();
         let dir = manager.downloads_dir();
+        // Leaf name only: the full path carries the user's
+        // home directory into a log file they may share.
         crate::log::info(&format!(
             "downloads: {count} task(s) loaded; folder {}",
-            dir.display()
+            leaf_name(&dir)
         ));
         if let Some(legacy) = manager.legacy_downloads_dir() {
             crate::log::info(&format!(
                 "downloads: legacy fallback folder {}",
-                legacy.display()
+                leaf_name(&legacy)
             ));
         }
         Self(manager)

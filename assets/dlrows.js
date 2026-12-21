@@ -46,6 +46,7 @@ var DlRows = (function () {
       retry_text: pick(t, "retry_text", "retryText") || null,
       retry_pending: !!pick(t, "retry_pending", "retryPending"),
       refreshing: !!t.refreshing,
+      foreign: !!t.foreign,
       speed_bps: pick(t, "speed_bps", "speedBps"),
       eta_secs: pick(t, "eta_secs", "etaSecs")
     };
@@ -209,6 +210,8 @@ var DlRows = (function () {
   var ui = {
     armedRestartId: null,
     armedTimer: null,
+    armedDeleteId: null,
+    armedDeleteTimer: null,
     refreshOpenId: null,
     refreshDraft: ""
   };
@@ -232,7 +235,11 @@ var DlRows = (function () {
     var w = percentWidth(task);
     if (w === null && task.status === "done") w = 100;
     return {
-      fillIndet: w === null,
+      /* Indeterminate (pulsing) only while bytes can move;
+         an unknown total on a paused/failed row is a static
+         unknown bar — nothing is moving, nothing pulses. */
+      fillIndet: w === null && (task.status === "downloading" || task.status === "queued"),
+      fillUnknown: w === null && task.status !== "downloading" && task.status !== "queued",
       fillWidth: w,
       prog: progressText(task, tasks),
       retry: task.retry_text || null,
@@ -257,7 +264,9 @@ var DlRows = (function () {
     var story = rowStory(task, tasks);
     var fill = story.fillIndet
       ? '<div class="dl-fill indet" style="width:100%"></div>'
-      : '<div class="dl-fill" style="width:' + story.fillWidth + '%"></div>';
+      : story.fillUnknown
+        ? '<div class="dl-fill unknown" style="width:100%"></div>'
+        : '<div class="dl-fill" style="width:' + story.fillWidth + '%"></div>';
     var buttons = "";
     if (task.foreign) {
       /* Owned by another live Pico process: read-only
@@ -286,7 +295,8 @@ var DlRows = (function () {
     var retry = story.retry
       ? '<div class="dl-retry">' + escapeHtml(story.retry) + "</div>"
       : "";
-    return '<div class="dl-row" data-dl-id="' + task.id + '" data-status="' + escapeHtml(st) + '">' +
+    return '<div class="dl-row" data-dl-id="' + task.id + '" data-status="' + escapeHtml(st) + '"' +
+      (task.foreign ? ' data-foreign="1"' : "") + ">" +
       '<div class="dl-name-line"><span class="dl-name">' + escapeHtml(task.name) +
       '</span><span class="dl-status">' + escapeHtml(st) + (task.foreign ? " · another window" : "") + "</span>" + buttons + "</div>" +
       '<div class="dl-bar">' + fill + "</div>" +
@@ -307,8 +317,11 @@ var DlRows = (function () {
     var story = rowStory(task, tasks);
     var fill = story.fillIndet
       ? '<div class="dlp-fill indet" style="width:100%"></div>'
-      : '<div class="dlp-fill" style="width:' + story.fillWidth + '%"></div>';
-    var out = '<div class="dlp-row" data-dl-id="' + task.id + '" data-status="' + escapeHtml(st) + '">' +
+      : story.fillUnknown
+        ? '<div class="dlp-fill unknown" style="width:100%"></div>'
+        : '<div class="dlp-fill" style="width:' + story.fillWidth + '%"></div>';
+    var out = '<div class="dlp-row" data-dl-id="' + task.id + '" data-status="' + escapeHtml(st) + '"' +
+      (task.foreign ? ' data-foreign="1"' : "") + ">" +
       '<div class="dlp-name-line"><span class="dlp-name">' + escapeHtml(task.name) +
       '</span><span class="dlp-status">' + escapeHtml(st) + "</span></div>";
     var metaParts = [];
@@ -335,15 +348,20 @@ var DlRows = (function () {
     } else if (task.detail_text) {
       out += '<div class="dlp-detail">' + escapeHtml(task.detail_text) + "</div>";
     }
+    /* Error + hint + retry render as one grouped note
+       (page surface only; the popover keeps its flat
+       .dl-error/.dl-retry lines and their priced heights). */
+    var note = "";
     if (story.error) {
-      out += '<div class="dlp-error">' + escapeHtml(story.error) + "</div>";
+      note += '<div class="dlp-error">' + escapeHtml(story.error) + "</div>";
     }
     if (st === "failed") {
-      if (task.hint) out += '<div class="dlp-hint">' + escapeHtml(task.hint) + "</div>";
+      if (task.hint) note += '<div class="dlp-hint">' + escapeHtml(task.hint) + "</div>";
     }
     if (story.retry) {
-      out += '<div class="dlp-retry">' + escapeHtml(story.retry) + "</div>";
+      note += '<div class="dlp-retry">' + escapeHtml(story.retry) + "</div>";
     }
+    if (note) out += '<div class="dlp-note">' + note + "</div>";
     if (st === "done" && task.sha256) {
       out += '<div class="dlp-sha"><span>SHA-256</span><span class="sha-val" data-dl-sha="' +
         escapeHtml(task.sha256) + '" title="Copy the SHA-256 hash">' +
@@ -370,12 +388,16 @@ var DlRows = (function () {
           task.id + '">Refresh link…</button>';
       }
       actions += pageBtn("Remove", "remove", task.id);
-      actions += pageBtn("Delete file", "delete-file", task.id);
+      var delArmed = ui.armedDeleteId === task.id || ui.armedDeleteId === String(task.id);
+      actions += pageBtn(delArmed ? "Sure?" : "Delete file", "delete-file", task.id,
+        "dl-delete-file" + (delArmed ? " armed" : ""));
     } else if (st === "done") {
       actions += pageBtn("Open file", "open-file", task.id);
       actions += pageBtn("Open folder", "open-folder", task.id);
       actions += pageBtn("Remove", "remove", task.id);
-      actions += pageBtn("Delete file", "delete-file", task.id);
+      var delArmedDone = ui.armedDeleteId === task.id || ui.armedDeleteId === String(task.id);
+      actions += pageBtn(delArmedDone ? "Sure?" : "Delete file", "delete-file", task.id,
+        "dl-delete-file" + (delArmedDone ? " armed" : ""));
     }
     /* Copy link is client-only (the task URL to the
        clipboard) and rides every row, whatever its status. */
@@ -518,6 +540,14 @@ var DlRows = (function () {
     }
   }
 
+  function disarmDelete() {
+    ui.armedDeleteId = null;
+    if (ui.armedDeleteTimer !== null) {
+      clearTimeout(ui.armedDeleteTimer);
+      ui.armedDeleteTimer = null;
+    }
+  }
+
   function disarmRestart() {
     ui.armedRestartId = null;
     if (ui.armedTimer !== null) {
@@ -603,6 +633,25 @@ var DlRows = (function () {
           ui.armedTimer = setTimeout(function () {
             ui.armedRestartId = null;
             ui.armedTimer = null;
+            rerender();
+          }, 3000);
+        }
+        return;
+      }
+      if (action === "delete-file") {
+        /* Deleting the file on disk is destructive: the
+           same two-step arm as Restart. */
+        if (ui.armedDeleteId === id) {
+          disarmDelete();
+          post({ action: "delete-file", id: numId });
+        } else {
+          disarmDelete();
+          ui.armedDeleteId = id;
+          el.textContent = "Sure?";
+          el.classList.add("armed");
+          ui.armedDeleteTimer = setTimeout(function () {
+            ui.armedDeleteId = null;
+            ui.armedDeleteTimer = null;
             rerender();
           }, 3000);
         }

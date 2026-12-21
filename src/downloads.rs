@@ -25,21 +25,22 @@ use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, UNIX_EPOCH};
 
 use pico_core::core::download::{
     classify_failure, cookie_header, dedupe_file_name, delete_task_file, eta_seconds, eta_text,
-    failure_hint, file_name_from_url, is_downloadable_url, load_tasks, name_taken_in_dirs,
-    parse_retry_after_ms, percent, plan_segments_capped, refresh_decision, resolve_task_file,
-    resolve_task_part_file, resume_decision, retry_policy_with_retry_after, sanitize_cookies,
-    sanitize_file_name, save_lock_token, save_task, speed_text, straggler_abort,
-    strip_url_userinfo, strong_etag, url_host, Claim, CookiePair, FailureClass, GenerationGate,
-    Planner, RefreshDecision, ResumeDecision, RetryPolicy, SaveLock, Segment, SpeedMeter,
-    TaskState, TaskStatus, TokenBucket, AUTO_RETRY_BACKOFF_MS, AUTO_RETRY_MAX, DEFAULT_CONNECTIONS,
-    MAX_ACTIVE_TASKS, MAX_CONNECTIONS, MIN_CONNECTIONS, STRAGGLER_WINDOW_MS, TASK_FILE_VERSION,
+    failure_hint, file_name_from_url, is_downloadable_url, load_tasks, name_key,
+    name_taken_in_dirs, parse_retry_after_ms, percent, plan_segments_capped, refresh_decision,
+    refresh_validators_unverified, resolve_task_file, resolve_task_part_file, resume_decision,
+    retry_policy_with_retry_after, sanitize_cookies, sanitize_file_name, save_lock_token,
+    save_task, speed_text, straggler_abort, strip_url_userinfo, strong_etag, url_host, Claim,
+    CookiePair, FailureClass, GenerationGate, Planner, RefreshDecision, ResumeDecision,
+    RetryPolicy, SaveLock, Segment, SpeedMeter, TaskState, TaskStatus, TokenBucket,
+    AUTO_RETRY_BACKOFF_MS, AUTO_RETRY_MAX, DEFAULT_CONNECTIONS, MAX_ACTIVE_TASKS, MAX_CONNECTIONS,
+    MIN_CONNECTIONS, STRAGGLER_WINDOW_MS, TASK_FILE_VERSION,
 };
 use pico_core::core::sha256::{sha256_hex, Sha256};
 use pico_core::core::stats::humanize_bytes;
@@ -52,8 +53,7 @@ use crate::winhttp::{self, FetchError};
 /// from its `EventLoopProxy` — see [`DownloadManager::new`].
 pub type NotifyFn = Arc<dyn Fn() + Send + Sync>;
 
-/// Segment fetch attempts before the task fails (the brief's
-/// "retry the segment up to 3 attempts").
+/// Segment fetch attempts before the task fails.
 const MAX_ATTEMPTS: u32 = 3;
 /// First retry backoff; each later retry doubles it
 /// (500 ms × 2^n), slept in 100 ms slices so pause/cancel stay
@@ -61,8 +61,8 @@ const MAX_ATTEMPTS: u32 = 3;
 const RETRY_BASE_MS: u64 = 500;
 const RETRY_SLICE_MS: u64 = 100;
 /// Supervisor progress-tick cadence; also the SpeedMeter
-/// sampling cadence. Progress notifications are throttled to
-/// this same 250 ms (the brief's per-task progress cap).
+/// sampling cadence. Progress notifications are throttled
+/// to this same 250 ms per task.
 const TICK_MS: u64 = 250;
 const MID_PHASE_PERSIST_MS: u64 = 5_000;
 /// Sink sentinel: a ranged response body ran past the end of
@@ -93,8 +93,23 @@ const STRAGGLER_ERROR: &str = "segment crawled below its fair share — connecti
 /// whose task record is gone is deleted at startup only
 /// when it has sat untouched this long, so a second Pico
 /// process starting alongside (or a record being rewritten
-/// this instant) is never swept mid-flight.
+/// this instant) is never swept mid-flight. Age is never
+/// ownership on its own: the sweep only reaps names in the
+/// persisted orphan registry (see `sweep_orphan_parts`), so
+/// another program's partial — or a user file that merely
+/// ends in `.part` — is never deleted for being old.
 const ORPHAN_PART_GRACE_MS: u64 = 24 * 60 * 60 * 1000;
+/// The orphan registry file in the task state dir: one
+/// `.part` file name per line under a version header,
+/// recorded when Pico creates the part and pruned when the
+/// task finalizes, cancels, or is deleted. It is the sweep's
+/// only proof that a `.part` is Pico's to reap.
+const ORPHAN_REGISTRY_FILE: &str = "orphan-registry.txt";
+const ORPHAN_REGISTRY_HEADER: &str = "pico-orphan-registry-v1";
+/// Registry sanity caps: a registry past either bound is
+/// corrupt, and a corrupt registry reaps nothing.
+const ORPHAN_REGISTRY_MAX_BYTES: u64 = 1024 * 1024;
+const ORPHAN_REGISTRY_MAX_ENTRIES: usize = 10_000;
 /// Unfinished tasks (queued, downloading, paused, failed —
 /// everything holding or awaiting disk) cap at 100; total
 /// records at 1,000.
@@ -102,8 +117,15 @@ const MAX_UNFINISHED_TASKS: usize = 100;
 const MAX_TASK_RECORDS: usize = 1000;
 /// Unknown-total growth guard: the sink
 /// re-checks the volume's free space every 32 MiB and fails
-/// the task before the reserve is eaten.
+/// the task before the reserve is eaten. When the free-space
+/// figure itself is unavailable the guard checks every
+/// 4 MiB instead: unknown free space is a reason to look
+/// more often, not less. Known-total downloads keep the
+/// same reserve margin past their own remaining bytes, on
+/// top of the remaining bytes other running tasks still
+/// have to write.
 const DISK_CHECK_EVERY: u64 = 32 * 1024 * 1024;
+const DISK_CHECK_EVERY_UNKNOWN_FREE: u64 = 4 * 1024 * 1024;
 const DISK_RESERVE_BYTES: u64 = 256 * 1024 * 1024;
 /// Cross-process task ownership (claim files in the task
 /// state dir): a claim whose heartbeat is older than this
@@ -114,6 +136,12 @@ const DISK_RESERVE_BYTES: u64 = 256 * 1024 * 1024;
 /// become claimable seconds after it dies, not hours.
 const CLAIM_STALE_MS: u64 = 10_000;
 const CLAIM_HEARTBEAT_MS: u64 = 1_000;
+/// A claim heartbeat further than this ahead of now is
+/// stale, not fresh: a clock rollback or a crafted claim
+/// must not make a task foreign forever. The allowance
+/// absorbs ordinary clock skew between the heartbeat write
+/// and the reader.
+const CLAIM_CLOCK_SKEW_MS: u64 = 60_000;
 
 use pico_core::core::now_ms;
 
@@ -231,6 +259,11 @@ struct TaskRuntime {
     /// visible (views/snapshot) but every mutating verb and
     /// every persist for it is a no-op in this process.
     foreign: bool,
+    /// Downloaded count the `.part` was last fsynced at:
+    /// progress persists sync first, but only when progress
+    /// advanced past this watermark, so the cadence stays
+    /// one sync per persisted advance.
+    synced_downloaded: u64,
 }
 
 struct Inner {
@@ -264,6 +297,12 @@ struct Shared {
     /// The one speed-limit bucket every worker draws from.
     /// Rate is bytes/sec (kbps × 1024); 0 = off.
     bucket: Arc<Mutex<TokenBucket>>,
+    /// Set at the top of `pause_all_and_persist`: the claim
+    /// heartbeat checks it before every claim write, so a
+    /// beat that lands during (or after) the shutdown
+    /// release can never rewrite or recreate a claim this
+    /// process just handed back.
+    shutting_down: AtomicBool,
 }
 
 /// What the chrome renders for one task (built by `views()`).
@@ -361,13 +400,13 @@ impl DownloadManager {
         let mut tasks: HashMap<u64, TaskRuntime> = HashMap::new();
         let mut order: Vec<u64> = Vec::new();
         let mut max_id: u64 = 0;
-        // F17: owned Failed tasks whose persisted retry
+        // Owned Failed tasks whose persisted retry
         // deadline is re-armed once the Shared exists.
         let mut pending_retries: Vec<(u64, u32, u64)> = Vec::new();
         for mut state in loaded {
             max_id = max_id.max(state.id);
             order.push(state.id);
-            // F1: claim each loaded task. A task whose claim
+            // Claim each loaded task. A task whose claim
             // is held fresh by another live process is
             // FOREIGN: loaded for visibility, never mutated
             // or persisted from here. A non-terminal task
@@ -395,7 +434,7 @@ impl DownloadManager {
                 foreign = true;
             }
             if !foreign {
-                // F12: a Paused-at-100% task whose final file
+                // A Paused-at-100% task whose final file
                 // is already on disk at full length finished
                 // during a previous shutdown's finalize tail.
                 if promote_if_final_present(&mut state, &downloads_dir, None) {
@@ -407,11 +446,11 @@ impl DownloadManager {
                         &process_token,
                     );
                     crate::log::info(&format!(
-                        "download reconciled complete on load: {}",
-                        state.file_name
+                        "download reconciled complete on load: task {}",
+                        state.id
                     ));
                 }
-                // F17: the persisted retry deadline is
+                // The persisted retry deadline is
                 // mirrored into the runtime and its timer
                 // re-armed just after the insert below, via
                 // the same helper the heartbeat's re-claim
@@ -437,6 +476,7 @@ impl DownloadManager {
                     retry_restart,
                     refreshing: false,
                     foreign,
+                    synced_downloaded: 0,
                 },
             );
             if !foreign {
@@ -451,7 +491,17 @@ impl DownloadManager {
         // only on disk (foreign claims, task files the
         // loader quarantined or capped away).
         max_id = max_id.max(scan_disk_max_id(&state_dir));
-        sweep_orphan_parts(&downloads_dir, &tasks, now_ms());
+        let live_keys: std::collections::HashSet<String> = tasks
+            .values()
+            .map(|rt| name_key(&rt.state.file_name))
+            .collect();
+        sweep_orphan_parts(
+            &state_dir,
+            std::slice::from_ref(&downloads_dir),
+            &live_keys,
+            now_ms(),
+            false,
+        );
         // A configured max_concurrent of 0 falls back
         // to the core constant; anything else clamps to the
         // settings range 1..=5. A speed limit of 0 is off.
@@ -489,10 +539,11 @@ impl DownloadManager {
                 }),
                 notify,
                 bucket,
+                shutting_down: AtomicBool::new(false),
             }),
         };
         spawn_claim_heartbeat(&manager.shared);
-        // F17: re-arm the retry timers collected above.
+        // Re-arm the retry timers collected above.
         for (id, attempt, deadline) in pending_retries {
             spawn_retry_timer(manager.shared.clone(), id, attempt, deadline);
         }
@@ -565,7 +616,7 @@ impl DownloadManager {
         // up unbounded records, state files and queued work.
         // (Checked again after the claims below, in case a
         // racing add landed meanwhile.)
-        let (downloads_dir, legacy_dir, state_dir, next_id_hint, taken_names, connections) = {
+        let (downloads_dir, legacy_dir, state_dir, next_id_hint, taken_name_keys, connections) = {
             let inner = lock(&self.shared.inner);
             if inner.order.len() >= MAX_TASK_RECORDS {
                 crate::log::info("download refused: task record cap reached");
@@ -593,12 +644,12 @@ impl DownloadManager {
                 inner
                     .tasks
                     .values()
-                    .map(|t| t.state.file_name.clone())
+                    .map(|t| name_key(&t.state.file_name))
                     .collect::<std::collections::HashSet<String>>(),
                 connections,
             )
         };
-        // F1: claim the id and reserve the target name
+        // Claim the id and reserve the target name
         // BEFORE anything is persisted, against the disk,
         // this manager's tasks, and other processes' fresh
         // name reservations.
@@ -610,8 +661,8 @@ impl DownloadManager {
             &raw_name,
             |candidate| {
                 name_taken_in_dirs(&downloads_dir, legacy_dir.as_deref(), candidate)
-                    || taken_names.contains(candidate)
-                    || foreign_names.contains(candidate)
+                    || taken_name_keys.contains(&name_key(candidate))
+                    || foreign_names.contains(&name_key(candidate))
             },
         ) else {
             crate::log::info("download refused: too many files with this name");
@@ -669,6 +720,7 @@ impl DownloadManager {
                 retry_restart: false,
                 refreshing: false,
                 foreign: false,
+                synced_downloaded: 0,
             },
         );
         inner.order.push(id);
@@ -697,7 +749,7 @@ impl DownloadManager {
             _ => file_name_from_url(url),
         };
         let host = url_host(url).unwrap_or_else(|| "unknown host".to_string());
-        let (downloads_dir, legacy_dir, state_dir, next_id_hint, taken_names, connections) = {
+        let (downloads_dir, legacy_dir, state_dir, next_id_hint, taken_name_keys, connections) = {
             let inner = lock(&self.shared.inner);
             if inner.order.len() >= MAX_TASK_RECORDS {
                 crate::log::info("download rejected record refused: task record cap reached");
@@ -720,12 +772,12 @@ impl DownloadManager {
                 inner
                     .tasks
                     .values()
-                    .map(|t| t.state.file_name.clone())
+                    .map(|t| name_key(&t.state.file_name))
                     .collect::<std::collections::HashSet<String>>(),
                 inner.default_connections,
             )
         };
-        // F1: same claim-before-persist as `add`.
+        // Same claim-before-persist as `add`.
         let foreign_names = foreign_reserved_names(&state_dir, &self.shared.process_token);
         let Some((id, name)) = claim_new_task_identity(
             &state_dir,
@@ -734,8 +786,8 @@ impl DownloadManager {
             &raw_name,
             |candidate| {
                 name_taken_in_dirs(&downloads_dir, legacy_dir.as_deref(), candidate)
-                    || taken_names.contains(candidate)
-                    || foreign_names.contains(candidate)
+                    || taken_name_keys.contains(&name_key(candidate))
+                    || foreign_names.contains(&name_key(candidate))
             },
         ) else {
             crate::log::info("download rejected record refused: too many files with this name");
@@ -793,6 +845,7 @@ impl DownloadManager {
                 retry_restart: false,
                 refreshing: false,
                 foreign: false,
+                synced_downloaded: 0,
             },
         );
         inner.order.push(id);
@@ -823,18 +876,14 @@ impl DownloadManager {
     /// is the intended semantics (progress only ever claims
     /// written, confirmed bytes).
     pub fn pause(&self, id: u64) {
-        // F1: a foreign task is read-only in this process.
-        if lock(&self.shared.inner)
-            .tasks
-            .get(&id)
-            .is_some_and(|rt| rt.foreign)
-        {
-            return;
-        }
         let mut park_now: Option<TaskState> = None;
         {
             let mut inner = lock(&self.shared.inner);
-            if let Some(rt) = inner.tasks.get_mut(&id) {
+            // A foreign task is read-only in this process,
+            // checked in the same lock hold that mutates:
+            // the heartbeat can flip ownership between a
+            // separate check and the mutation.
+            if let Some(rt) = inner.tasks.get_mut(&id).filter(|rt| !rt.foreign) {
                 match rt.state.status {
                     TaskStatus::Queued => {
                         rt.state.status = TaskStatus::Paused;
@@ -869,6 +918,11 @@ impl DownloadManager {
             }
         }
         if let Some(state) = park_now {
+            // The persisted Paused map claims these bytes:
+            // the `.part` is durable before the record is.
+            let (downloads_dir, legacy_dir) = downloads_dirs(&self.shared);
+            let part = part_path_resolved(&downloads_dir, legacy_dir.as_deref(), &state.file_name);
+            sync_part_before_persist(&self.shared, id, &state, &part);
             persist_task(&self.shared, &state);
             log_host(&self.shared, id, "download paused");
             bump_and_notify(&self.shared);
@@ -879,22 +933,16 @@ impl DownloadManager {
     /// Resume a Paused or Failed task (it re-enters the queue;
     /// the scheduler starts it when a slot frees).
     pub fn resume(&self, id: u64) {
-        // F1: a foreign task is read-only in this process.
-        if lock(&self.shared.inner)
-            .tasks
-            .get(&id)
-            .is_some_and(|rt| rt.foreign)
-        {
-            return;
-        }
         let mut queued: Option<TaskState> = None;
         let mut reconciled: Option<TaskState> = None;
         {
             let mut inner = lock(&self.shared.inner);
             let downloads_dir = inner.downloads_dir.clone();
             let legacy_dir = inner.legacy_downloads_dir.clone();
-            if let Some(rt) = inner.tasks.get_mut(&id) {
-                // F12: a Paused-at-100% task whose final file
+            // Foreign = read-only here, checked in the
+            // mutation's own lock hold (see `pause`).
+            if let Some(rt) = inner.tasks.get_mut(&id).filter(|rt| !rt.foreign) {
+                // A Paused-at-100% task whose final file
                 // is already complete on disk is Complete,
                 // not resumable work — promote it instead of
                 // re-downloading under a deduped name.
@@ -952,20 +1000,16 @@ impl DownloadManager {
     /// under the lock, the `.part` is removed outside it, and
     /// the fresh state is persisted before scheduling.
     pub fn restart(&self, id: u64) {
-        // F1: a foreign task is read-only in this process.
-        if lock(&self.shared.inner)
-            .tasks
-            .get(&id)
-            .is_some_and(|rt| rt.foreign)
-        {
-            return;
-        }
         let mut work: Option<(TaskState, PathBuf)> = None;
         {
             let mut inner = lock(&self.shared.inner);
             let downloads_dir = inner.downloads_dir.clone();
             let legacy_dir = inner.legacy_downloads_dir.clone();
-            if let Some(rt) = inner.tasks.get_mut(&id) {
+            // Foreign = read-only here, checked in the
+            // mutation's own lock hold (see `pause`): the
+            // `.part` removal below must never run against
+            // a task whose ownership just flipped away.
+            if let Some(rt) = inner.tasks.get_mut(&id).filter(|rt| !rt.foreign) {
                 if matches!(
                     rt.state.status,
                     TaskStatus::Queued | TaskStatus::Paused | TaskStatus::Failed
@@ -976,6 +1020,7 @@ impl DownloadManager {
                         &rt.state.file_name,
                     );
                     rt.state.segments.clear();
+                    rt.synced_downloaded = 0;
                     rt.state.total = None;
                     rt.state.etag = None;
                     rt.state.last_modified = None;
@@ -986,6 +1031,7 @@ impl DownloadManager {
                     rt.state.auto_retries = 0;
                     set_runtime_retry(rt, 0, false);
                     rt.live_downloaded = 0;
+                    rt.synced_downloaded = 0;
                     rt.live_planner = None;
                     rt.control = Control::Run;
                     work = Some((rt.state.clone(), part));
@@ -993,7 +1039,8 @@ impl DownloadManager {
             }
         }
         if let Some((state, part)) = work {
-            let _ = std::fs::remove_file(&part);
+            let state_dir = lock(&self.shared.inner).state_dir.clone();
+            remove_part_file(&state_dir, &part);
             persist_task(&self.shared, &state);
             log_host(&self.shared, id, "download restarted");
             bump_and_notify(&self.shared);
@@ -1016,18 +1063,12 @@ impl DownloadManager {
             return;
         }
         let new_url = strip_url_userinfo(new_url);
-        // F1: a foreign task is read-only in this process.
-        if lock(&self.shared.inner)
-            .tasks
-            .get(&id)
-            .is_some_and(|rt| rt.foreign)
-        {
-            return;
-        }
         let mut start: Option<(TaskState, Vec<CookiePair>)> = None;
         {
             let mut inner = lock(&self.shared.inner);
-            if let Some(rt) = inner.tasks.get_mut(&id) {
+            // Foreign = read-only here, checked in the
+            // mutation's own lock hold (see `pause`).
+            if let Some(rt) = inner.tasks.get_mut(&id).filter(|rt| !rt.foreign) {
                 if rt.refreshing {
                     return;
                 }
@@ -1057,18 +1098,15 @@ impl DownloadManager {
     /// bookkeeping). Failed / Paused / Queued: the `.part`
     /// is removed with the record.
     pub fn delete_file(&self, id: u64) {
-        // F1: a foreign task is read-only in this process.
-        if lock(&self.shared.inner)
-            .tasks
-            .get(&id)
-            .is_some_and(|rt| rt.foreign)
-        {
-            return;
-        }
         enum After {
             Nothing,
             RemoveNow {
                 file: PathBuf,
+                // A `.part` removal also drops its orphan
+                // registry entry; a finished file's removal
+                // must not (its name may end in `.part`
+                // itself).
+                is_part: bool,
                 host: String,
                 name: String,
             },
@@ -1077,13 +1115,20 @@ impl DownloadManager {
             let mut inner = lock(&self.shared.inner);
             let downloads_dir = inner.downloads_dir.clone();
             let legacy_dir = inner.legacy_downloads_dir.clone();
+            // Foreign = read-only here, checked in the
+            // same lock hold that removes the record (see
+            // `pause`): the file deletion below must never
+            // run against a task whose ownership just
+            // flipped to another process.
             match inner.tasks.get(&id) {
+                Some(rt) if rt.foreign => After::Nothing,
                 Some(rt) => {
                     if matches!(rt.state.status, TaskStatus::Downloading) {
                         After::Nothing
                     } else {
                         let host =
                             url_host(&rt.state.url).unwrap_or_else(|| "unknown host".to_string());
+                        let is_part = !matches!(rt.state.status, TaskStatus::Complete);
                         let file = if matches!(rt.state.status, TaskStatus::Complete) {
                             resolve_task_file(
                                 &downloads_dir,
@@ -1100,15 +1145,30 @@ impl DownloadManager {
                         let name = rt.state.file_name.clone();
                         inner.tasks.remove(&id);
                         inner.order.retain(|t| *t != id);
-                        After::RemoveNow { file, host, name }
+                        After::RemoveNow {
+                            file,
+                            is_part,
+                            host,
+                            name,
+                        }
                     }
                 }
                 None => After::Nothing,
             }
         };
-        if let After::RemoveNow { file, host, name } = after {
-            let _ = std::fs::remove_file(file);
+        if let After::RemoveNow {
+            file,
+            is_part,
+            host,
+            name,
+        } = after
+        {
             let state_dir = lock(&self.shared.inner).state_dir.clone();
+            if is_part {
+                remove_part_file(&state_dir, &file);
+            } else {
+                let _ = std::fs::remove_file(file);
+            }
             delete_task_file(&state_dir, id);
             release_task_claims(&self.shared, id, &name);
             crate::log::info(&format!("download deleted: {host}"));
@@ -1188,10 +1248,10 @@ impl DownloadManager {
         if ids.is_empty() {
             return;
         }
-        for part in &parts {
-            let _ = std::fs::remove_file(part);
-        }
         let state_dir = lock(&self.shared.inner).state_dir.clone();
+        for part in &parts {
+            remove_part_file(&state_dir, part);
+        }
         for (id, name) in ids.iter().zip(names.iter()) {
             delete_task_file(&state_dir, *id);
             release_task_claims(&self.shared, *id, name);
@@ -1266,14 +1326,6 @@ impl DownloadManager {
 
     /// Cancel a task. Complete: only the record is removed — the finished file stays.
     pub fn cancel(&self, id: u64) {
-        // F1: a foreign task is read-only in this process.
-        if lock(&self.shared.inner)
-            .tasks
-            .get(&id)
-            .is_some_and(|rt| rt.foreign)
-        {
-            return;
-        }
         enum After {
             Nothing,
             RemoveNow {
@@ -1286,7 +1338,13 @@ impl DownloadManager {
             let mut inner = lock(&self.shared.inner);
             let downloads_dir = inner.downloads_dir.clone();
             let legacy_dir = inner.legacy_downloads_dir.clone();
+            // Foreign = read-only here, checked in the
+            // same lock hold that removes the record (see
+            // `pause`): the `.part`/record deletion below
+            // must never run against a task whose ownership
+            // just flipped to another process.
             match inner.tasks.get_mut(&id) {
+                Some(rt) if rt.foreign => After::Nothing,
                 Some(rt) => {
                     // A running task is cancelled HERE, in the
                     // manager, in this lock hold — its
@@ -1325,10 +1383,10 @@ impl DownloadManager {
             }
         };
         if let After::RemoveNow { part, host, name } = after {
-            if let Some(part) = part {
-                let _ = std::fs::remove_file(part);
-            }
             let state_dir = lock(&self.shared.inner).state_dir.clone();
+            if let Some(part) = part {
+                remove_part_file(&state_dir, &part);
+            }
             delete_task_file(&state_dir, id);
             release_task_claims(&self.shared, id, &name);
             crate::log::info(&format!("download cancelled: {host}"));
@@ -1342,19 +1400,13 @@ impl DownloadManager {
     /// supervisor re-plans the not-yet-started ranges at its
     /// next tick; paused/failed → the plan at resume.
     pub fn set_connections(&self, id: u64, n: u32) {
-        // F1: a foreign task is read-only in this process.
-        if lock(&self.shared.inner)
-            .tasks
-            .get(&id)
-            .is_some_and(|rt| rt.foreign)
-        {
-            return;
-        }
         let n = clamp_connections(n);
         let mut persist: Option<TaskState> = None;
         {
             let mut inner = lock(&self.shared.inner);
-            if let Some(rt) = inner.tasks.get_mut(&id) {
+            // Foreign = read-only here, checked in the
+            // mutation's own lock hold (see `pause`).
+            if let Some(rt) = inner.tasks.get_mut(&id).filter(|rt| !rt.foreign) {
                 if rt.state.connections != n {
                     rt.state.connections = n;
                     if matches!(rt.state.status, TaskStatus::Downloading) {
@@ -1418,7 +1470,7 @@ impl DownloadManager {
             // remaining, ceil, min 1) — its own slot;
             // `detail_text` below always
             // stays the byte-progress detail.
-            // F17/F20: the deadline source is the runtime
+            // The deadline source is the runtime
             // mirror for owned tasks; for a FOREIGN task the
             // persisted record is the only source (its owner
             // keeps it current), so its row still shows the
@@ -1546,11 +1598,27 @@ impl DownloadManager {
     /// downloads never land there; only lookups for EXISTING
     /// task files use it.
     pub fn set_legacy_downloads_dir(&self, dir: Option<PathBuf>) {
-        let mut inner = lock(&self.shared.inner);
-        inner.legacy_downloads_dir =
-            dir.filter(|p| !p.as_os_str().is_empty() && *p != inner.downloads_dir);
-        if let Some(legacy) = inner.legacy_downloads_dir.clone() {
-            sweep_orphan_parts(&legacy, &inner.tasks, now_ms());
+        let sweep = {
+            let mut inner = lock(&self.shared.inner);
+            inner.legacy_downloads_dir =
+                dir.filter(|p| !p.as_os_str().is_empty() && *p != inner.downloads_dir);
+            inner.legacy_downloads_dir.clone().map(|legacy| {
+                let live_keys: std::collections::HashSet<String> = inner
+                    .tasks
+                    .values()
+                    .map(|rt| name_key(&rt.state.file_name))
+                    .collect();
+                (
+                    inner.state_dir.clone(),
+                    vec![inner.downloads_dir.clone(), legacy],
+                    live_keys,
+                )
+            })
+        };
+        // The sweep does disk IO (and takes the registry
+        // lock): it runs after the manager lock is dropped.
+        if let Some((state_dir, dirs, live_keys)) = sweep {
+            sweep_orphan_parts(&state_dir, &dirs, &live_keys, now_ms(), true);
         }
     }
 
@@ -1566,12 +1634,19 @@ impl DownloadManager {
     /// the disk state is exact, because progress only ever
     /// advances after bytes are written.
     pub fn pause_all_and_persist(&self) {
+        // First, before any snapshot or release: the claim
+        // heartbeat must not write another claim from here
+        // on. The flushes below can take over a second, and
+        // a beat landing after the release would recreate
+        // the claims — a quick reopen would then see its
+        // own downloads as foreign until they went stale.
+        self.shared.shutting_down.store(true, Ordering::SeqCst);
         let mut owned_claims: Vec<(u64, String)> = Vec::new();
         let snapshots: Vec<TaskState> = {
             let mut inner = lock(&self.shared.inner);
             let mut out = Vec::with_capacity(inner.tasks.len());
             for rt in inner.tasks.values_mut() {
-                // F1: a foreign task is not ours to park or
+                // A foreign task is not ours to park or
                 // persist — its owner handles its shutdown.
                 if rt.foreign {
                     continue;
@@ -1604,7 +1679,17 @@ impl DownloadManager {
             }
             out
         };
+        let (downloads_dir, legacy_dir) = downloads_dirs(&self.shared);
         for state in &snapshots {
+            // Each unfinished task's `.part` is fsynced
+            // before its snapshot persists, so a power loss
+            // at shutdown cannot leave a record claiming
+            // bytes that became zeros.
+            if !matches!(state.status, TaskStatus::Complete) {
+                let part =
+                    part_path_resolved(&downloads_dir, legacy_dir.as_deref(), &state.file_name);
+                sync_part_before_persist(&self.shared, state.id, state, &part);
+            }
             persist_task(&self.shared, state);
         }
         // A crash cannot do this — that is what the stale
@@ -1657,42 +1742,247 @@ fn sync_part_file(part: &Path) {
     }
 }
 
-/// The grace is the safety: a concurrently starting second
-/// process's fresh `.part` (or one whose record is being
-/// rewritten this instant) is never old enough to reap.
-fn sweep_orphan_parts(downloads_dir: &Path, tasks: &HashMap<u64, TaskRuntime>, now: u64) {
-    let live: std::collections::HashSet<&str> = tasks
-        .values()
-        .map(|rt| rt.state.file_name.as_str())
-        .collect();
-    let Ok(entries) = std::fs::read_dir(downloads_dir) else {
+/// Fsync the `.part` before a progress persist, but only
+/// when progress advanced past the last sync's watermark:
+/// the persisted segment map must never claim bytes a power
+/// loss can take back, and the cadence stays one sync per
+/// persisted advance instead of one per tick.
+fn sync_part_before_persist(shared: &Arc<Shared>, id: u64, state: &TaskState, part: &Path) {
+    let downloaded = state.downloaded();
+    if downloaded == 0 {
+        return;
+    }
+    let advanced = {
+        let inner = lock(&shared.inner);
+        inner
+            .tasks
+            .get(&id)
+            .is_some_and(|rt| rt.synced_downloaded < downloaded)
+    };
+    if !advanced || !part.exists() {
+        return;
+    }
+    sync_part_file(part);
+    let mut inner = lock(&shared.inner);
+    if let Some(rt) = inner.tasks.get_mut(&id) {
+        rt.synced_downloaded = rt.synced_downloaded.max(downloaded);
+    }
+}
+
+/// The log-safe shape of a file name: its extension class
+/// (`.bin`) or `no extension`. Log lines carry this plus a
+/// size or a task id, never the name itself — a downloaded
+/// file's name can be a token or a sensitive document title.
+fn extension_class(name: &str) -> String {
+    match name.rsplit_once('.') {
+        Some((stem, ext))
+            if !stem.is_empty()
+                && !ext.is_empty()
+                && ext.chars().count() <= 10
+                && ext.chars().all(|c| c.is_ascii_alphanumeric()) =>
+        {
+            format!(".{}", ext.to_ascii_lowercase())
+        }
+        _ => "no extension".to_string(),
+    }
+}
+
+fn orphan_registry_path(state_dir: &Path) -> PathBuf {
+    state_dir.join(ORPHAN_REGISTRY_FILE)
+}
+
+/// One registry entry is one plain `.part` file name: no
+/// path separators, no controls, a non-empty stem. Anything
+/// else in the file makes the whole registry corrupt.
+fn orphan_registry_entry_is_valid(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 1024
+        && name
+            .strip_suffix(".part")
+            .is_some_and(|stem| !stem.is_empty())
+        && !name.contains(['/', '\\'])
+        && !name.chars().any(char::is_control)
+}
+
+/// Load the orphan registry: the `.part` names Pico proves
+/// it created. `None` is absent OR corrupt — the sweep
+/// treats both the same way and deletes nothing, because
+/// without the registry there is no ownership proof.
+fn load_orphan_registry(state_dir: &Path) -> Option<std::collections::HashSet<String>> {
+    let path = orphan_registry_path(state_dir);
+    let meta = std::fs::metadata(&path).ok()?;
+    if meta.len() > ORPHAN_REGISTRY_MAX_BYTES {
+        return None;
+    }
+    let text = std::fs::read_to_string(&path).ok()?;
+    let mut lines = text.lines();
+    if lines.next() != Some(ORPHAN_REGISTRY_HEADER) {
+        return None;
+    }
+    let mut out = std::collections::HashSet::new();
+    for line in lines {
+        if !orphan_registry_entry_is_valid(line) {
+            return None;
+        }
+        out.insert(line.to_string());
+        if out.len() > ORPHAN_REGISTRY_MAX_ENTRIES {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+/// Persist the registry atomically (temp sibling, fsync,
+/// durable replace), entries sorted for a stable file.
+fn write_orphan_registry(state_dir: &Path, entries: &std::collections::HashSet<String>) {
+    static REGISTRY_SEQ: AtomicU64 = AtomicU64::new(0);
+    let mut names: Vec<&String> = entries.iter().collect();
+    names.sort();
+    let mut text = String::from(ORPHAN_REGISTRY_HEADER);
+    text.push('\n');
+    for name in names {
+        text.push_str(name);
+        text.push('\n');
+    }
+    let seq = REGISTRY_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = state_dir.join(format!(
+        "{ORPHAN_REGISTRY_FILE}.tmp-{}-{seq}",
+        std::process::id()
+    ));
+    let written = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&tmp)
+        .and_then(|mut f| {
+            f.write_all(text.as_bytes())?;
+            f.sync_all()
+        });
+    if written.is_err()
+        || pico_core::core::persist::durable_replace(&tmp, &orphan_registry_path(state_dir))
+            .is_err()
+    {
+        let _ = std::fs::remove_file(&tmp);
+        crate::log::error("download orphan registry save failed");
+    }
+}
+
+/// Record a `.part` name Pico is about to create. The
+/// registry lock serializes the read-modify-write across
+/// processes; when it cannot be held the update proceeds
+/// anyway — a lost entry only means that orphan is never
+/// reaped, never that a foreign file is deleted. A corrupt
+/// registry is replaced with a fresh one holding just the
+/// new entry: the forgotten entries' parts simply survive.
+fn register_orphan_part(state_dir: &Path, part_name: &str) {
+    if !orphan_registry_entry_is_valid(part_name) {
+        return;
+    }
+    let _lock = SaveLock::acquire_named(state_dir, "orphan-registry.lock");
+    let mut entries = load_orphan_registry(state_dir).unwrap_or_default();
+    if entries.iter().any(|e| name_key(e) == name_key(part_name)) {
+        return;
+    }
+    entries.insert(part_name.to_string());
+    write_orphan_registry(state_dir, &entries);
+}
+
+/// Drop a `.part` name from the registry when its task
+/// finalizes, cancels, or is deleted. An absent or corrupt
+/// registry is left exactly as it is.
+fn unregister_orphan_part(state_dir: &Path, part_name: &str) {
+    let _lock = SaveLock::acquire_named(state_dir, "orphan-registry.lock");
+    let Some(mut entries) = load_orphan_registry(state_dir) else {
         return;
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        let Some(stem) = name.strip_suffix(".part") else {
-            continue;
-        };
-        if live.contains(stem) {
-            continue;
+    let before = entries.len();
+    entries.retain(|e| name_key(e) != name_key(part_name));
+    if entries.len() != before {
+        write_orphan_registry(state_dir, &entries);
+    }
+}
+
+/// Remove a task's `.part` and its registry entry together:
+/// every path that deletes a part goes through here, so the
+/// registry never vouches for a file Pico already removed.
+fn remove_part_file(state_dir: &Path, part: &Path) {
+    let _ = std::fs::remove_file(part);
+    if let Some(name) = part.file_name().and_then(|n| n.to_str()) {
+        unregister_orphan_part(state_dir, name);
+    }
+}
+
+/// Reap orphaned `.part` files Pico can prove it created.
+/// The downloads folder is the user's general folder, so age
+/// alone is never ownership: only names in the persisted
+/// orphan registry are candidates, only past the 24-hour
+/// grace, and only when no live task — this manager's, a
+/// task record still on disk, or a fresh name reservation
+/// from another process — holds the name. An absent or
+/// corrupt registry deletes nothing. Entries whose file is
+/// gone from every swept folder are pruned only when
+/// `prune_gone` says `dirs` is every folder a part can
+/// live in: the startup sweep knows only the downloads
+/// folder (the legacy folder is set after construction),
+/// and pruning there would forget a legacy orphan before
+/// its folder is ever swept.
+fn sweep_orphan_parts(
+    state_dir: &Path,
+    dirs: &[PathBuf],
+    live_keys: &std::collections::HashSet<String>,
+    now: u64,
+    prune_gone: bool,
+) {
+    if dirs.is_empty() {
+        return;
+    }
+    let _lock = SaveLock::acquire_named(state_dir, "orphan-registry.lock");
+    let Some(entries) = load_orphan_registry(state_dir) else {
+        return;
+    };
+    let mut live: std::collections::HashSet<String> = live_keys.clone();
+    for task in load_tasks(state_dir) {
+        live.insert(name_key(&task.file_name));
+    }
+    // An empty token matches no claim, so this returns every
+    // fresh reservation: a name another live process holds
+    // is never swept from under it.
+    live.extend(foreign_reserved_names(state_dir, ""));
+    let mut kept = std::collections::HashSet::new();
+    let mut changed = false;
+    for entry in &entries {
+        let stem = entry.strip_suffix(".part").unwrap_or(entry);
+        if !live.contains(&name_key(stem)) {
+            for dir in dirs {
+                let path = dir.join(entry);
+                let Ok(meta) = std::fs::metadata(&path) else {
+                    continue;
+                };
+                let mtime_ms = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map_or(now, |d| d.as_millis() as u64);
+                if now.saturating_sub(mtime_ms) < ORPHAN_PART_GRACE_MS {
+                    continue;
+                }
+                let size = meta.len();
+                if std::fs::remove_file(&path).is_ok() {
+                    crate::log::info(&format!(
+                        "download orphan .part reaped: {size} bytes ({})",
+                        extension_class(stem)
+                    ));
+                }
+            }
         }
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        let mtime_ms = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map_or(now, |d| d.as_millis() as u64);
-        if now.saturating_sub(mtime_ms) < ORPHAN_PART_GRACE_MS {
-            continue;
+        if !prune_gone || dirs.iter().any(|dir| dir.join(entry).exists()) {
+            kept.insert(entry.clone());
+        } else {
+            changed = true;
         }
-        if std::fs::remove_file(&path).is_ok() {
-            crate::log::info(&format!("download orphan .part reaped: {name}"));
-        }
+    }
+    if changed {
+        write_orphan_registry(state_dir, &kept);
     }
 }
 
@@ -1720,7 +2010,13 @@ fn claim_path(state_dir: &Path, id: u64) -> PathBuf {
 }
 
 fn name_claim_path(state_dir: &Path, name: &str) -> PathBuf {
-    state_dir.join(format!("name-{}.nclaim", sha256_hex(name.as_bytes())))
+    // The hash folds case: `File.bin` and `file.bin` are one
+    // name on the downloads filesystem, so they share one
+    // reservation file.
+    state_dir.join(format!(
+        "name-{}.nclaim",
+        sha256_hex(name_key(name).as_bytes())
+    ))
 }
 
 #[derive(Debug, Clone)]
@@ -1761,19 +2057,30 @@ fn read_claim(path: &Path) -> Option<ClaimInfo> {
         .and_then(|t| parse_claim(&t))
 }
 
+/// Is a heartbeat stale at `now`: older than the stale
+/// horizon, or implausibly far in the future. A heartbeat
+/// ahead of now by more than the skew allowance is a clock
+/// rollback or a crafted claim — without this arm it would
+/// saturate the age at zero and never go stale.
+fn heartbeat_stale(heartbeat_ms: u64, now: u64) -> bool {
+    heartbeat_ms > now.saturating_add(CLAIM_CLOCK_SKEW_MS)
+        || now.saturating_sub(heartbeat_ms) > CLAIM_STALE_MS
+}
+
 /// Is the claim at `path` reapable: stale heartbeat, or an
 /// unparseable file whose mtime is older than the stale
 /// horizon (a torn write from a live process has a fresh
-/// mtime and is never reaped).
+/// mtime and is never reaped). A future mtime past the skew
+/// allowance is stale for the same reason a future
+/// heartbeat is.
 fn claim_file_stale(path: &Path, now: u64) -> bool {
     match read_claim(path) {
-        Some(info) => now.saturating_sub(info.heartbeat_ms) > CLAIM_STALE_MS,
+        Some(info) => heartbeat_stale(info.heartbeat_ms, now),
         None => std::fs::metadata(path)
             .and_then(|m| m.modified())
-            .is_ok_and(|t| {
-                t.duration_since(UNIX_EPOCH)
-                    .is_ok_and(|d| now.saturating_sub(d.as_millis() as u64) > CLAIM_STALE_MS)
-            }),
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .is_some_and(|d| heartbeat_stale(d.as_millis() as u64, now)),
     }
 }
 
@@ -1803,7 +2110,7 @@ fn try_claim(state_dir: &Path, path: &Path, token: &str, id: u64, name: &str) ->
             let _ = std::fs::write(path, claim_content(token, now, id, name));
             true
         }
-        Some(info) if now.saturating_sub(info.heartbeat_ms) <= CLAIM_STALE_MS => false,
+        Some(info) if !heartbeat_stale(info.heartbeat_ms, now) => false,
         _ => {
             if !claim_file_stale(path, now) {
                 return false;
@@ -1903,8 +2210,10 @@ fn scan_disk_max_id(state_dir: &Path) -> u64 {
     max_id
 }
 
-/// File names reserved by FRESH name claims from other
-/// processes (our own claims are excluded by token).
+/// Folded name keys reserved by FRESH name claims from
+/// other processes (our own claims are excluded by token).
+/// Callers compare `name_key(candidate)` against the set:
+/// a reservation for `File.bin` also reserves `file.bin`.
 fn foreign_reserved_names(state_dir: &Path, our_token: &str) -> std::collections::HashSet<String> {
     let now = now_ms();
     let mut out = std::collections::HashSet::new();
@@ -1920,10 +2229,10 @@ fn foreign_reserved_names(state_dir: &Path, our_token: &str) -> std::collections
             }
             if let Some(info) = read_claim(&path) {
                 if info.token != our_token
-                    && now.saturating_sub(info.heartbeat_ms) <= CLAIM_STALE_MS
+                    && !heartbeat_stale(info.heartbeat_ms, now)
                     && !info.name.is_empty()
                 {
-                    out.insert(info.name);
+                    out.insert(name_key(&info.name));
                 }
             }
         }
@@ -1940,10 +2249,13 @@ type ClaimJob = (u64, String, TaskStatus);
 /// The claim heartbeat: while the manager lives, refresh
 /// every owned task's claim (and name reservation) so a
 /// live owner never goes stale. Holds only a Weak<Shared>,
-/// so the thread exits when the manager is dropped. If a
-/// claim file now carries another token, the claim was
-/// stale-broken and re-claimed: the task is marked foreign
-/// rather than fought over.
+/// so the thread exits when the manager is dropped; it
+/// also exits once shutdown begins, because from that
+/// point no claim may be written again (see
+/// `Shared::shutting_down`). If a claim file now carries
+/// another token, the claim was stale-broken and
+/// re-claimed: the task is marked foreign rather than
+/// fought over.
 fn spawn_claim_heartbeat(shared: &Arc<Shared>) {
     let weak = Arc::downgrade(shared);
     std::thread::spawn(move || loop {
@@ -1951,173 +2263,220 @@ fn spawn_claim_heartbeat(shared: &Arc<Shared>) {
         let Some(shared) = weak.upgrade() else {
             return;
         };
-        let (state_dir, jobs, foreign_jobs): (PathBuf, Vec<ClaimJob>, Vec<ClaimJob>) = {
-            let inner = lock(&shared.inner);
-            let snapshot = |want_foreign: bool| {
-                inner
-                    .tasks
-                    .values()
-                    .filter(|rt| rt.foreign == want_foreign)
-                    .map(|rt| (rt.state.id, rt.state.file_name.clone(), rt.state.status))
-                    .collect::<Vec<ClaimJob>>()
-            };
-            (inner.state_dir.clone(), snapshot(false), snapshot(true))
+        if shared.shutting_down.load(Ordering::SeqCst) {
+            return;
+        }
+        claim_heartbeat_beat(&shared);
+    });
+}
+
+/// One heartbeat pass: refresh owned claims, mark tasks
+/// whose claim another process took as foreign, and
+/// re-claim foreign tasks whose owner is gone. Split out
+/// of the thread loop so tests can drive a beat directly
+/// (in particular, a beat after the shutdown release).
+fn claim_heartbeat_beat(shared: &Arc<Shared>) {
+    if shared.shutting_down.load(Ordering::SeqCst) {
+        return;
+    }
+    let (state_dir, jobs, foreign_jobs): (PathBuf, Vec<ClaimJob>, Vec<ClaimJob>) = {
+        let inner = lock(&shared.inner);
+        let snapshot = |want_foreign: bool| {
+            inner
+                .tasks
+                .values()
+                .filter(|rt| rt.foreign == want_foreign)
+                .map(|rt| (rt.state.id, rt.state.file_name.clone(), rt.state.status))
+                .collect::<Vec<ClaimJob>>()
         };
-        let mut lost_any = false;
-        for (id, name, status) in &jobs {
-            // (path, is_name_claim): the two claim kinds are
-            // re-verified differently when a claim file has
-            // gone missing (see the None arm).
-            let mut paths = vec![(claim_path(&state_dir, *id), false)];
-            if !matches!(status, TaskStatus::Complete) {
-                paths.push((name_claim_path(&state_dir, name), true));
+        (inner.state_dir.clone(), snapshot(false), snapshot(true))
+    };
+    // Owned Complete records are heartbeated too (their id
+    // claim only; the name reservation was released at
+    // finalize). Excluding them let the claim go stale
+    // while this process still owned the record, so a
+    // second window reclaimed it and both processes could
+    // delete or persist the same record. The refresh is
+    // throttled below so a long history is not rewritten
+    // every second.
+    let mut lost_any = false;
+    for (id, name, status) in &jobs {
+        // (path, is_name_claim): the two claim kinds are
+        // re-verified differently when a claim file has
+        // gone missing (see the None arm).
+        let mut paths = vec![(claim_path(&state_dir, *id), false)];
+        if !matches!(status, TaskStatus::Complete) {
+            paths.push((name_claim_path(&state_dir, name), true));
+        }
+        for (path, is_name_claim) in paths {
+            // Shutdown may have begun after the snapshot:
+            // no claim write of any kind from here on, or
+            // the shutdown release is undone.
+            if shared.shutting_down.load(Ordering::SeqCst) {
+                return;
             }
-            for (path, is_name_claim) in paths {
-                match read_claim(&path) {
-                    Some(info) if info.token == shared.process_token => {
+            match read_claim(&path) {
+                Some(info) if info.token == shared.process_token => {
+                    // A Complete record's claim only needs
+                    // to stay inside the stale horizon:
+                    // rewrite it once it is half-way there
+                    // (or implausibly far in the future,
+                    // which peers already judge stale), not
+                    // on every beat.
+                    let now = now_ms();
+                    let due = !matches!(status, TaskStatus::Complete)
+                        || info.heartbeat_ms > now.saturating_add(CLAIM_CLOCK_SKEW_MS)
+                        || now.saturating_sub(info.heartbeat_ms) > CLAIM_STALE_MS / 2;
+                    if due {
                         let _ = std::fs::write(
                             &path,
-                            claim_content(&shared.process_token, now_ms(), *id, name),
+                            claim_content(&shared.process_token, now, *id, name),
                         );
                     }
-                    Some(_) => {
-                        // The claim now carries another
-                        // process's token: ownership is lost.
-                        // Flipping the flag alone would leave
-                        // this process's supervisor writing
-                        // the shared `.part`, so the flip
-                        // also stops the run (control +
-                        // generation gate) — the task is
-                        // parked here, not merely labelled.
-                        if mark_task_foreign(&shared, *id) {
-                            lost_any = true;
-                        }
+                }
+                Some(_) => {
+                    // The claim now carries another
+                    // process's token: ownership is lost.
+                    // Flipping the flag alone would leave
+                    // this process's supervisor writing
+                    // the shared `.part`, so the flip
+                    // also stops the run (control +
+                    // generation gate) — the task is
+                    // parked here, not merely labelled.
+                    if mark_task_foreign(shared, *id) {
+                        lost_any = true;
                     }
-                    None => {
-                        // A missing claim is recreated only when
-                        // the task this snapshot was taken from is
-                        // still there to own it: the snapshot is a
-                        // second old, and in that second the task
-                        // may have been cancelled, cleared, or
-                        // completed (its claims released on
-                        // purpose). An id claim needs the task to
-                        // still exist; a name claim additionally
-                        // needs the task to still hold that name
-                        // and to not be Complete.
-                        let current_name: Option<String> = {
-                            let inner = lock(&shared.inner);
-                            match inner.tasks.get(id) {
-                                Some(rt) if !rt.foreign => {
-                                    if is_name_claim {
-                                        if rt.state.file_name == *name
-                                            && !matches!(rt.state.status, TaskStatus::Complete)
-                                        {
-                                            Some(rt.state.file_name.clone())
-                                        } else {
-                                            None
-                                        }
-                                    } else {
+                }
+                None => {
+                    // A missing claim is recreated only when
+                    // the task this snapshot was taken from is
+                    // still there to own it: the snapshot is a
+                    // second old, and in that second the task
+                    // may have been cancelled, cleared, or
+                    // completed (its claims released on
+                    // purpose). An id claim needs the task to
+                    // still exist; a name claim additionally
+                    // needs the task to still hold that name
+                    // and to not be Complete.
+                    let current_name: Option<String> = {
+                        let inner = lock(&shared.inner);
+                        match inner.tasks.get(id) {
+                            Some(rt) if !rt.foreign => {
+                                if is_name_claim {
+                                    if rt.state.file_name == *name
+                                        && !matches!(rt.state.status, TaskStatus::Complete)
+                                    {
                                         Some(rt.state.file_name.clone())
+                                    } else {
+                                        None
                                     }
+                                } else {
+                                    Some(rt.state.file_name.clone())
                                 }
-                                _ => None,
                             }
-                        };
-                        if let Some(current_name) = current_name {
-                            write_claim_new(
-                                &path,
-                                &claim_content(&shared.process_token, now_ms(), *id, &current_name),
-                            );
+                            _ => None,
                         }
+                    };
+                    if let Some(current_name) = current_name {
+                        if shared.shutting_down.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        write_claim_new(
+                            &path,
+                            &claim_content(&shared.process_token, now_ms(), *id, &current_name),
+                        );
                     }
                 }
             }
         }
-        // Re-claim: a task that loaded (or flipped) foreign
-        // is not foreign forever. When its owner's claim
-        // file has gone missing or stale — the owner exited
-        // without releasing, or crashed — this process
-        // tries to claim it, and on success the task
-        // becomes owned again with its persisted retry
-        // state restored exactly as load restores it.
-        let mut reclaimed_any = false;
-        let mut retry_rearms: Vec<(u64, u32, u64)> = Vec::new();
-        for (id, name, status) in &foreign_jobs {
-            let id_path = claim_path(&state_dir, *id);
-            let claimable = |path: &Path| -> bool {
-                // Missing, or present but stale: worth a
-                // try_claim attempt. A fresh claim (ours or
-                // a peer's) is not.
-                !path.exists() || claim_file_stale(path, now_ms())
-            };
-            if !claimable(&id_path) {
-                continue;
-            }
-            if !try_claim(&state_dir, &id_path, &shared.process_token, *id, name) {
-                continue;
-            }
-            let needs_name = !matches!(status, TaskStatus::Complete);
-            if needs_name
-                && !try_claim(
-                    &state_dir,
-                    &name_claim_path(&state_dir, name),
-                    &shared.process_token,
-                    *id,
-                    name,
-                )
-            {
-                // The name is held elsewhere: hand the id
-                // claim back and stay foreign.
-                release_claim(&id_path, &shared.process_token);
-                continue;
-            }
-            let rearmed = {
-                let mut inner = lock(&shared.inner);
-                match inner.tasks.get_mut(id) {
-                    Some(rt) if rt.foreign => {
-                        rt.foreign = false;
-                        restore_persisted_retry(rt)
-                    }
-                    _ => None,
+    }
+    // Re-claim: a task that loaded (or flipped) foreign
+    // is not foreign forever. When its owner's claim
+    // file has gone missing or stale — the owner exited
+    // without releasing, or crashed — this process
+    // tries to claim it, and on success the task
+    // becomes owned again with its persisted retry
+    // state restored exactly as load restores it.
+    let mut reclaimed_any = false;
+    let mut retry_rearms: Vec<(u64, u32, u64)> = Vec::new();
+    for (id, name, status) in &foreign_jobs {
+        if shared.shutting_down.load(Ordering::SeqCst) {
+            return;
+        }
+        let id_path = claim_path(&state_dir, *id);
+        let claimable = |path: &Path| -> bool {
+            // Missing, or present but stale: worth a
+            // try_claim attempt. A fresh claim (ours or
+            // a peer's) is not.
+            !path.exists() || claim_file_stale(path, now_ms())
+        };
+        if !claimable(&id_path) {
+            continue;
+        }
+        if !try_claim(&state_dir, &id_path, &shared.process_token, *id, name) {
+            continue;
+        }
+        let needs_name = !matches!(status, TaskStatus::Complete);
+        if needs_name
+            && !try_claim(
+                &state_dir,
+                &name_claim_path(&state_dir, name),
+                &shared.process_token,
+                *id,
+                name,
+            )
+        {
+            // The name is held elsewhere: hand the id
+            // claim back and stay foreign.
+            release_claim(&id_path, &shared.process_token);
+            continue;
+        }
+        let rearmed = {
+            let mut inner = lock(&shared.inner);
+            match inner.tasks.get_mut(id) {
+                Some(rt) if rt.foreign => {
+                    rt.foreign = false;
+                    restore_persisted_retry(rt)
                 }
-            };
-            // If the task vanished or was un-foreigned by
-            // someone else meanwhile, the claims just taken
-            // belong to no live task here: hand them back.
-            let still_foreign_or_gone = {
-                let inner = lock(&shared.inner);
-                inner.tasks.get(id).is_none_or(|rt| rt.foreign)
-            };
-            if still_foreign_or_gone {
-                release_task_claims(&shared, *id, name);
-                continue;
+                _ => None,
             }
-            crate::log::info(&format!(
-                "download ownership re-claimed: task {id} is owned by this process again"
-            ));
-            reclaimed_any = true;
-            if let Some(pending) = rearmed {
-                retry_rearms.push(pending);
-            }
+        };
+        // If the task vanished or was un-foreigned by
+        // someone else meanwhile, the claims just taken
+        // belong to no live task here: hand them back.
+        let still_foreign_or_gone = {
+            let inner = lock(&shared.inner);
+            inner.tasks.get(id).is_none_or(|rt| rt.foreign)
+        };
+        if still_foreign_or_gone {
+            release_task_claims(shared, *id, name);
+            continue;
         }
-        for (id, attempt, deadline) in retry_rearms {
-            spawn_retry_timer(shared.clone(), id, attempt, deadline);
+        crate::log::info(&format!(
+            "download ownership re-claimed: task {id} is owned by this process again"
+        ));
+        reclaimed_any = true;
+        if let Some(pending) = rearmed {
+            retry_rearms.push(pending);
         }
-        if lost_any || reclaimed_any {
-            // The notify callback is supplied from outside
-            // this module: a panicking one must not kill
-            // this thread, because a dead heartbeat means
-            // claims silently go stale and ownership is
-            // lost without this process ever learning of
-            // it. Catch the unwind, log it, keep beating.
-            let notified = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                bump_and_notify(&shared);
-            }));
-            if notified.is_err() {
-                crate::log::error("download claim heartbeat: notify callback panicked (ignored)");
-            }
+    }
+    for (id, attempt, deadline) in retry_rearms {
+        spawn_retry_timer(shared.clone(), id, attempt, deadline);
+    }
+    if lost_any || reclaimed_any {
+        // The notify callback is supplied from outside
+        // this module: a panicking one must not kill
+        // this thread, because a dead heartbeat means
+        // claims silently go stale and ownership is
+        // lost without this process ever learning of
+        // it. Catch the unwind, log it, keep beating.
+        let notified = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            bump_and_notify(shared);
+        }));
+        if notified.is_err() {
+            crate::log::error("download claim heartbeat: notify callback panicked (ignored)");
         }
-    });
+    }
 }
 
 /// Claim a fresh task identity for `add`/`add_failed`:
@@ -2151,7 +2510,9 @@ fn claim_new_task_identity(
     let mut attempted: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut candidate = raw_name.to_string();
     for _ in 0..10_000 {
-        candidate = dedupe_file_name(&candidate, |c| attempted.contains(c) || exists(c));
+        candidate = dedupe_file_name(&candidate, |c| {
+            attempted.contains(&name_key(c)) || exists(c)
+        });
         if try_claim(
             state_dir,
             &name_claim_path(state_dir, &candidate),
@@ -2161,21 +2522,25 @@ fn claim_new_task_identity(
         ) {
             return Some((id, candidate));
         }
-        attempted.insert(candidate.clone());
+        attempted.insert(name_key(&candidate));
     }
     release_claim(&claim_path(state_dir, id), token);
     None
 }
 
-/// F12 reconciliation: a Paused task whose progress map is
+/// Reconciliation: a Paused task whose progress map is
 /// full and whose FINAL file already exists at exactly the
 /// total length was, in truth, completed — its supervisor
 /// renamed the `.part` away but died (shutdown in the
 /// finalize tail) before persisting Complete. Recognize it
 /// instead of re-downloading the whole file under a
-/// deduped name. When the record carries an expected
-/// SHA-256, the final file must match it before promotion;
-/// a mismatch never promotes.
+/// deduped name. Length alone is weak evidence, though:
+/// promotion requires the `.part` to be ABSENT (the rename
+/// really happened), or an expected SHA-256 the final file
+/// matches. When both files exist without a hash to judge
+/// by, the same-length final file may be an outside file,
+/// and the task stays Paused for finalize/dedupe to sort
+/// out honestly. A hash mismatch never promotes.
 fn promote_if_final_present(
     state: &mut TaskState,
     downloads_dir: &Path,
@@ -2195,6 +2560,10 @@ fn promote_if_final_present(
         return false;
     };
     if meta.len() != total {
+        return false;
+    }
+    let part_path = resolve_task_part_file(downloads_dir, legacy_dir, &state.file_name);
+    if part_path.exists() && state.sha256.is_none() {
         return false;
     }
     if let Some(expected) = state.sha256.clone() {
@@ -2478,18 +2847,77 @@ fn free_disk_bytes(_dir: &Path) -> Option<u64> {
     None
 }
 
+/// Does `free` cover this task's remaining `need` plus the
+/// reserve margin, after the bytes other running tasks
+/// still have to write are spoken for? A task with nothing
+/// left to write needs no space and always passes.
+fn disk_space_sufficient(free: u64, need: u64, reserved_by_others: u64) -> bool {
+    need == 0 || need.saturating_add(DISK_RESERVE_BYTES) <= free.saturating_sub(reserved_by_others)
+}
+
+/// Remaining bytes other Downloading tasks still have to
+/// write, for the preallocate disk check. A task still in
+/// its probe (no bytes yet) reserves nothing here: two
+/// tasks probing at once would otherwise each count the
+/// other's whole file and both fail, when the first to
+/// start writing is the one the second must account for.
+/// Once a task has bytes, its remainder is spoken for.
+fn reserved_bytes_by_others(shared: &Arc<Shared>, id: u64) -> u64 {
+    let inner = lock(&shared.inner);
+    inner
+        .tasks
+        .values()
+        .filter(|rt| rt.state.id != id && matches!(rt.state.status, TaskStatus::Downloading))
+        .filter_map(|rt| {
+            let total = rt.state.total?;
+            let downloaded = rt.live_downloaded.max(rt.state.downloaded());
+            if downloaded == 0 {
+                None
+            } else {
+                Some(total.saturating_sub(downloaded))
+            }
+        })
+        .fold(0u64, u64::saturating_add)
+}
+
+/// The byte ranges the resume spot-check samples, as
+/// inclusive `(start, end)` pairs: the head of the FIRST
+/// downloaded segment range and the tail of the LAST one,
+/// each at most 4 KiB. Multi-connection progress is not a
+/// contiguous prefix, so the samples come from the actual
+/// segment map — sampling at `downloaded - probe_len`
+/// could land in a gap and restart an honest partial.
+fn spot_check_ranges(segments: &[Segment]) -> Vec<(u64, u64)> {
+    const PROBE_LEN: u64 = 4096;
+    let downloaded: Vec<&Segment> = segments.iter().filter(|s| s.done > 0).collect();
+    let (Some(first), Some(last)) = (downloaded.first(), downloaded.last()) else {
+        return Vec::new();
+    };
+    let head_len = first.done.min(PROBE_LEN);
+    let head = (first.start, first.start.saturating_add(head_len) - 1);
+    let tail_len = last.done.min(PROBE_LEN);
+    let tail_end = last.start.saturating_add(last.done);
+    let tail = (tail_end - tail_len, tail_end - 1);
+    if head == tail {
+        vec![head]
+    } else {
+        vec![head, tail]
+    }
+}
+
 /// Validator-free resume spot-check
 /// when a task resumes with progress but NEITHER side
 /// produced a validator to compare, total-size equality is
 /// the only identity check HTTP offers — and a same-size
 /// replacement would splice silently. Before trusting the
-/// partial file, re-fetch its first and last downloaded
-/// chunks (≤ 4 KiB each) and compare them against the
-/// `.part` on disk. Any mismatch, short read or transport
-/// failure answers "do not trust" and the caller restarts
-/// the task from zero. (A change confined to the un-sampled
-/// middle remains undetectable — that is precisely what
-/// validators exist for; this bounds the silent case.)
+/// partial file, re-fetch the edges of its downloaded
+/// segment ranges (≤ 4 KiB each, see `spot_check_ranges`)
+/// and compare them against the `.part` on disk. Any
+/// mismatch, short read or transport failure answers "do
+/// not trust" and the caller restarts the task from zero.
+/// (A change confined to the un-sampled middle remains
+/// undetectable — that is precisely what validators exist
+/// for; this bounds the silent case.)
 fn resume_spot_check(shared: &Arc<Shared>, id: u64, state: &TaskState, part: &Path) -> bool {
     use std::io::Read;
     let downloaded = state.downloaded();
@@ -2526,11 +2954,10 @@ fn resume_spot_check(shared: &Arc<Shared>, id: u64, state: &TaskState, part: &Pa
         f.read_exact(&mut buf).ok()?;
         Some(buf)
     };
-    let probe_len = downloaded.min(4096);
-    let ranges = [
-        (0u64, probe_len - 1),
-        (downloaded - probe_len, downloaded - 1),
-    ];
+    let ranges = spot_check_ranges(&state.segments);
+    if ranges.is_empty() {
+        return false;
+    }
     for (start, end_incl) in ranges {
         let len = end_incl - start + 1;
         let (Some(wire), Some(disk)) = (fetch_chunk(start, end_incl), read_disk(start, len)) else {
@@ -2577,6 +3004,14 @@ fn fail_task_with_class(
     let host = url_host(&state.url).unwrap_or_else(|| "unknown host".to_string());
     let mut state = state;
     preserve_live_connections(shared, id, &mut state);
+    // The Failed record keeps the progress map for resume:
+    // the `.part` bytes it claims are durable before either
+    // persist below.
+    {
+        let (downloads_dir, legacy_dir) = downloads_dirs(shared);
+        let part = part_path_resolved(&downloads_dir, legacy_dir.as_deref(), &state.file_name);
+        sync_part_before_persist(shared, id, &state, &part);
+    }
     let class = class_override.unwrap_or_else(|| classify_failure(&error));
     let policy = retry_policy_with_retry_after(class, state.auto_retries, retry_after_ms);
     match policy {
@@ -2593,7 +3028,7 @@ fn fail_task_with_class(
             state.error_hint = None;
             state.status = TaskStatus::Failed;
             let retry_not_before = now_ms().saturating_add(after_ms);
-            // F17: the deadline and restart flag are part of
+            // The deadline and restart flag are part of
             // the persisted record, set here on the state
             // itself (and mirrored into the runtime below),
             // so a restart re-arms this exact retry.
@@ -2700,6 +3135,7 @@ fn promote_retry(shared: &Arc<Shared>, id: u64, expected: u32) {
                         &rt.state.file_name,
                     );
                     rt.state.segments.clear();
+                    rt.synced_downloaded = 0;
                     rt.state.total = None;
                     rt.state.etag = None;
                     rt.state.last_modified = None;
@@ -2720,7 +3156,8 @@ fn promote_retry(shared: &Arc<Shared>, id: u64, expected: u32) {
         return;
     };
     if let Some(part) = part {
-        let _ = std::fs::remove_file(part);
+        let state_dir = lock(&shared.inner).state_dir.clone();
+        remove_part_file(&state_dir, &part);
     }
     persist_task(shared, &state);
     log_host(shared, id, "download auto-retry queued");
@@ -2801,10 +3238,29 @@ fn refresh_link_thread(
             } else {
                 rt.state.url = new_url;
                 rt.state.total = probe.facts.total;
-                rt.state.etag = probe.facts.etag.clone();
-                rt.state.last_modified = probe.facts.last_modified;
+                // A validator the new URL states but the
+                // old file never proved says nothing about
+                // the partial bytes on disk: keeping it would
+                // let the next resume waive its spot-check
+                // against a possibly different same-size
+                // file. Clear both validators on such a
+                // rebind; the resume spot-check then runs,
+                // and the supervisor adopts the probe's
+                // validators only after it passes. A restart
+                // rebind keeps them: there are no partial
+                // bytes left to splice.
+                if matches!(decision, RefreshDecision::RebindResume)
+                    && refresh_validators_unverified(&snapshot, &probe.facts)
+                {
+                    rt.state.etag = None;
+                    rt.state.last_modified = None;
+                } else {
+                    rt.state.etag = probe.facts.etag.clone();
+                    rt.state.last_modified = probe.facts.last_modified;
+                }
                 let part = if matches!(decision, RefreshDecision::RebindRestart) {
                     rt.state.segments.clear();
+                    rt.synced_downloaded = 0;
                     Some(part_path_resolved(
                         &downloads_dir,
                         legacy_dir.as_deref(),
@@ -2835,7 +3291,8 @@ fn refresh_link_thread(
         return;
     };
     if let Some(part) = part {
-        let _ = std::fs::remove_file(part);
+        let state_dir = lock(&shared.inner).state_dir.clone();
+        remove_part_file(&state_dir, &part);
     }
     persist_task(&shared, &state);
     log_host(&shared, id, "download link refreshed");
@@ -2941,7 +3398,10 @@ fn run_task(shared: Arc<Shared>, id: u64, tok: u64) {
     if state.downloaded() == 0 && !part.exists() {
         if let Some(raw) = &probe.disposition_name {
             let candidate = sanitize_file_name(raw);
-            if candidate != state.file_name {
+            // A case variant of the locked name is the same
+            // name: renaming to it would claim and then
+            // release the one folded reservation.
+            if name_key(&candidate) != name_key(&state.file_name) {
                 // The dedupe consults the same three
                 // sources `add` consults: the folders, this
                 // manager's task names, and other processes'
@@ -2959,11 +3419,10 @@ fn run_task(shared: Arc<Shared>, id: u64, tok: u64) {
                             &downloads_dir,
                             inner.legacy_downloads_dir.as_deref(),
                             cand,
-                        ) || foreign_names.contains(cand)
-                            || inner
-                                .tasks
-                                .values()
-                                .any(|t| t.state.id != id && t.state.file_name == cand)
+                        ) || foreign_names.contains(&name_key(cand))
+                            || inner.tasks.values().any(|t| {
+                                t.state.id != id && name_key(&t.state.file_name) == name_key(cand)
+                            })
                     });
                     // Dedupe exhaustion returns a
                     // still-taken name — keep the current name
@@ -2972,11 +3431,10 @@ fn run_task(shared: Arc<Shared>, id: u64, tok: u64) {
                         &downloads_dir,
                         inner.legacy_downloads_dir.as_deref(),
                         &renamed,
-                    ) || foreign_names.contains(&renamed)
-                        || inner
-                            .tasks
-                            .values()
-                            .any(|t| t.state.id != id && t.state.file_name == renamed)
+                    ) || foreign_names.contains(&name_key(&renamed))
+                        || inner.tasks.values().any(|t| {
+                            t.state.id != id && name_key(&t.state.file_name) == name_key(&renamed)
+                        })
                     {
                         state.file_name.clone()
                     } else {
@@ -3071,7 +3529,8 @@ fn run_task(shared: Arc<Shared>, id: u64, tok: u64) {
         }
     }
     if matches!(decision, ResumeDecision::Restart) {
-        let _ = std::fs::remove_file(&part);
+        let state_dir = lock(&shared.inner).state_dir.clone();
+        remove_part_file(&state_dir, &part);
         state.segments = Vec::new();
     }
     // Validators and total track the probe: on Resume they
@@ -3104,17 +3563,34 @@ fn run_task(shared: Arc<Shared>, id: u64, tok: u64) {
     }
 
     // ---- Preallocate / verify the .part file. ----
+    // The part name enters the orphan registry BEFORE the
+    // file is created: the registry is the sweep's proof
+    // that this `.part` is Pico's, and registering first
+    // means a crash in the create window leaves at most a
+    // registry entry with no file, which the sweep prunes.
+    {
+        let state_dir = lock(&shared.inner).state_dir.clone();
+        register_orphan_part(&state_dir, &format!("{}.part", state.file_name));
+    }
     if let Some(total) = probed_total {
         if let Some(free) = free_disk_bytes(part.parent().unwrap_or(&downloads_dir)) {
-            let on_disk = std::fs::metadata(&part).map_or(0, |m| m.len());
-            if total.saturating_sub(on_disk) > free {
+            // The bytes still to write are the honest need:
+            // a pre-sized `.part` may be sparse, so its
+            // length reserves nothing. The check keeps the
+            // reserve margin past this task's need and
+            // accounts for the remaining bytes other running
+            // tasks still have to write, so concurrent tasks
+            // cannot each pass against the same free bytes.
+            let need = total.saturating_sub(state.downloaded());
+            let reserved = reserved_bytes_by_others(&shared, id);
+            if !disk_space_sufficient(free, need, reserved) {
                 fail_or_wind_down(
                     &shared,
                     id,
                     state,
                     format!(
                         "not enough disk space: the file needs {} more, {} free",
-                        humanize_bytes(total.saturating_sub(on_disk)),
+                        humanize_bytes(need),
                         humanize_bytes(free)
                     ),
                     tok,
@@ -3160,6 +3636,10 @@ fn run_task(shared: Arc<Shared>, id: u64, tok: u64) {
         if let Some(rt) = inner.tasks.get_mut(&id) {
             rt.state = state.clone();
             rt.live_downloaded = state.downloaded();
+            // A restart decision zeroed the map: the sync
+            // watermark follows it down, or the next
+            // progress persist would skip its fsync.
+            rt.synced_downloaded = rt.synced_downloaded.min(state.downloaded());
         }
     }
     persist_task(&shared, &state);
@@ -3212,12 +3692,27 @@ fn run_task(shared: Arc<Shared>, id: u64, tok: u64) {
                     );
                     return;
                 }
+                // A pause/cancel that retired this run owns
+                // the task now: truncating the `.part` or
+                // overwriting the manager's Paused snapshot
+                // with this zeroed Downloading one would lose
+                // the progress and strand the task. The
+                // generation is checked immediately before
+                // the truncation and again before the
+                // shared-state write and persist below.
+                if !run_current(&shared, id, tok) {
+                    return;
+                }
                 restarted = true;
                 force_single = true;
                 // Restart as ONE stream from zero: truncate the.
                 // part, fresh 1-segment plan (total is known —
                 // ranged mode implies it).
                 let total = state.total.unwrap_or(0);
+                {
+                    let state_dir = lock(&shared.inner).state_dir.clone();
+                    register_orphan_part(&state_dir, &format!("{}.part", state.file_name));
+                }
                 let truncated = OpenOptions::new()
                     .write(true)
                     .create(true)
@@ -3233,12 +3728,16 @@ fn run_task(shared: Arc<Shared>, id: u64, tok: u64) {
                     end: total,
                     done: 0,
                 }];
+                if !run_current(&shared, id, tok) {
+                    return;
+                }
                 preserve_live_connections(&shared, id, &mut state);
                 {
                     let mut inner = lock(&shared.inner);
                     if let Some(rt) = inner.tasks.get_mut(&id) {
                         rt.state = state.clone();
                         rt.live_downloaded = 0;
+                        rt.synced_downloaded = 0;
                     }
                 }
                 persist_task(&shared, &state);
@@ -3370,6 +3869,11 @@ fn run_phase(
                 last_mid_downloaded = downloaded;
                 let mut snapshot = state.clone();
                 lock(&planner).sync_into(&mut snapshot);
+                // Bytes durable before the record claiming
+                // them: a power loss must not leave the
+                // persisted map vouching for zero-filled
+                // holes in the pre-sized `.part`.
+                sync_part_before_persist(shared, id, &snapshot, part);
                 persist_task(shared, &snapshot);
             }
         }
@@ -3538,12 +4042,11 @@ fn wind_down_stopped(
                 inner.tasks.remove(&id);
                 inner.order.retain(|t| *t != id);
             }
-            let _ = std::fs::remove_file(part_path_resolved(
-                &downloads_dir,
-                legacy_dir.as_deref(),
-                &state.file_name,
-            ));
             let state_dir = lock(&shared.inner).state_dir.clone();
+            remove_part_file(
+                &state_dir,
+                &part_path_resolved(&downloads_dir, legacy_dir.as_deref(), &state.file_name),
+            );
             delete_task_file(&state_dir, id);
             release_task_claims(shared, id, &state.file_name);
             let host = url_host(&state.url).unwrap_or_else(|| "unknown host".to_string());
@@ -3606,49 +4109,172 @@ fn finalize_gate_alive(shared: &Arc<Shared>, id: u64, tok: u64) -> bool {
         && !task_is_foreign(shared, id)
 }
 
+/// The `Zone.Identifier` alternate-data-stream content
+/// that marks a downloaded file as coming from the
+/// internet zone: `ZoneId=3`, plus the referrer and host
+/// URLs when the task carries them. Only origin + path
+/// are written: the query and fragment are stripped, so
+/// a signed URL's token never lands in the stream (the
+/// stream travels with the file wherever it is copied).
+/// A value with control characters (a CR/LF could forge
+/// extra stream lines) is skipped whole, never sanitized
+/// into a different URL.
+fn zone_identifier_content(referer: Option<&str>, url: Option<&str>) -> String {
+    let mut out = String::from("[ZoneTransfer]\r\nZoneId=3\r\n");
+    fn clean(value: Option<&str>) -> Option<&str> {
+        let value = value
+            .filter(|v| !v.is_empty() && v.len() <= 8192 && !v.chars().any(char::is_control))?;
+        let end = value.find(['?', '#']).unwrap_or(value.len());
+        let stripped = &value[..end];
+        if stripped.is_empty() {
+            None
+        } else {
+            Some(stripped)
+        }
+    }
+    if let Some(referrer) = clean(referer) {
+        out.push_str(&format!("ReferrerUrl={referrer}\r\n"));
+    }
+    if let Some(host) = clean(url) {
+        out.push_str(&format!("HostUrl={host}\r\n"));
+    }
+    out
+}
+
+/// Stamp the finished file with its mark of the web, so
+/// the operating system's zone checks apply when the user
+/// opens it — Pico fetched the bytes itself, so nothing
+/// else stamps the file. Best-effort: a failure is logged
+/// (task id only) and never fails the download. The stream
+/// is written after the finalize rename and before the
+/// name claim is released.
+#[cfg(windows)]
+fn write_zone_identifier(path: &Path, id: u64, referer: Option<&str>, url: &str) {
+    let mut ads = path.as_os_str().to_os_string();
+    ads.push(":Zone.Identifier");
+    if let Err(e) = std::fs::write(&ads, zone_identifier_content(referer, Some(url))) {
+        crate::log::error(&format!(
+            "download mark-of-the-web write failed (task {id}): {e}"
+        ));
+    }
+}
+
+#[cfg(not(windows))]
+fn write_zone_identifier(_path: &Path, _id: u64, referer: Option<&str>, url: &str) {
+    // No alternate data streams off Windows; the content
+    // builder still runs so it stays compiled and tested.
+    let _ = zone_identifier_content(referer, Some(url));
+}
+
+/// Rename without replacing an existing destination: the
+/// finalize rename must never overwrite a file that landed
+/// at the target after the last existence check. Windows
+/// moves write-through WITHOUT the replace flag, so an
+/// existing destination fails with already-exists and the
+/// caller dedupes to a fresh name. Transient opener races
+/// retry through the shared replace-retry policy; the
+/// already-exists answer is not transient and returns at
+/// once.
+fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    pico_core::core::persist::replace_with_retry(|| rename_no_replace_once(from, to))
+}
+
+#[cfg(windows)]
+fn rename_no_replace_once(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_WRITE_THROUGH};
+    let wide = |p: &Path| -> Vec<u16> {
+        p.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    };
+    let from_w = wide(from);
+    let to_w = wide(to);
+    // SAFETY: both buffers are NUL-terminated wide strings
+    // that outlive the call; the flag is the documented
+    // write-through move without replace-existing, so an
+    // existing destination is an error, never an overwrite.
+    let ok = unsafe { MoveFileExW(from_w.as_ptr(), to_w.as_ptr(), MOVEFILE_WRITE_THROUGH) };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(windows))]
+fn rename_no_replace_once(from: &Path, to: &Path) -> std::io::Result<()> {
+    // The host fallback guards with an existence check; the
+    // Windows move above is the atomic no-replace form the
+    // shipped build relies on.
+    if to.exists() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "destination exists",
+        ));
+    }
+    std::fs::rename(from, to)
+}
+
 /// Take a name claim for a finalize target, deduping
 /// against the final folder, other processes' fresh name
-/// reservations, and every name already attempted in this
-/// call. Returns the name actually claimed, or `None`
+/// reservations, every sibling task's reserved name in
+/// this manager, and every name already attempted (the
+/// `skip` set carries folded keys). All comparisons fold
+/// case. Returns the name actually claimed, or `None`
 /// when no candidate could be claimed. For the task's
 /// reserved name this is a refresh of the claim it
 /// already holds; for a re-deduped name it is the
 /// reservation the rename will rely on — without it,
 /// another process could claim the same target during
 /// the long fsync/hash stages and be overwritten by the
-/// rename.
+/// rename. The claim token is per-process, so without the
+/// sibling check a re-deduped candidate could claim a
+/// sibling task's name and steal it.
 fn claim_final_name(
-    state_dir: &Path,
-    token: &str,
+    shared: &Arc<Shared>,
     id: u64,
     start: &str,
     final_dir: &Path,
     skip: &std::collections::HashSet<String>,
 ) -> Option<String> {
-    let foreign_names = foreign_reserved_names(state_dir, token);
+    let (state_dir, sibling_keys) = {
+        let inner = lock(&shared.inner);
+        let sibling_keys: std::collections::HashSet<String> = inner
+            .tasks
+            .values()
+            .filter(|rt| rt.state.id != id)
+            .map(|rt| name_key(&rt.state.file_name))
+            .collect();
+        (inner.state_dir.clone(), sibling_keys)
+    };
+    let foreign_names = foreign_reserved_names(&state_dir, &shared.process_token);
+    let taken = |cand: &str, attempted: &std::collections::HashSet<String>| {
+        attempted.contains(&name_key(cand))
+            || final_dir.join(cand).exists()
+            || foreign_names.contains(&name_key(cand))
+            || sibling_keys.contains(&name_key(cand))
+    };
     let mut attempted: std::collections::HashSet<String> = skip.clone();
     let mut candidate = start.to_string();
     for _ in 0..10_000 {
-        candidate = dedupe_file_name(&candidate, |cand| {
-            attempted.contains(cand)
-                || final_dir.join(cand).exists()
-                || foreign_names.contains(cand)
-        });
-        if final_dir.join(&candidate).exists() {
+        candidate = dedupe_file_name(&candidate, |cand| taken(cand, &attempted));
+        if taken(&candidate, &attempted) {
             // Dedupe exhaustion: the last tried name is
             // still taken, so there is nothing to claim.
             return None;
         }
         if try_claim(
-            state_dir,
-            &name_claim_path(state_dir, &candidate),
-            token,
+            &state_dir,
+            &name_claim_path(&state_dir, &candidate),
+            &shared.process_token,
             id,
             &candidate,
         ) {
             return Some(candidate);
         }
-        attempted.insert(candidate.clone());
+        attempted.insert(name_key(&candidate));
     }
     None
 }
@@ -3728,8 +4354,7 @@ fn finalize_complete(shared: &Arc<Shared>, id: u64, mut state: TaskState, part: 
     // onto someone else's file.
     let state_dir = lock(&shared.inner).state_dir.clone();
     let final_name = match claim_final_name(
-        &state_dir,
-        &shared.process_token,
+        shared,
         id,
         &final_name,
         &final_dir,
@@ -3755,7 +4380,7 @@ fn finalize_complete(shared: &Arc<Shared>, id: u64, mut state: TaskState, part: 
     // holes. The record of completion must never become
     // durable before the data it describes.
     sync_part_file(part);
-    // F8: the fsync was a long stage — if a pause/cancel
+    // The fsync was a long stage — if a pause/cancel
     // landed during it, the manager's word stands and this
     // run persists nothing.
     if !finalize_gate_alive(shared, id, tok) {
@@ -3779,88 +4404,78 @@ fn finalize_complete(shared: &Arc<Shared>, id: u64, mut state: TaskState, part: 
             }
         }
     }
-    // F8: re-check after the expected-hash verify (itself
+    // Re-check after the expected-hash verify (itself
     // a full-file read), and again immediately before the
     // rename — the last point where stopping is free.
     if !finalize_gate_alive(shared, id, tok) {
         crate::log::info("download finalize aborted before rename: run retired");
         return;
     }
-    // Last-moment re-check: a file may have appeared at
-    // the target while the stages above ran, and the
-    // rename below replaces an existing destination —
-    // overwriting a file that is not ours must never
-    // happen. Pick a fresh deduped name we can claim
-    // instead; when that is impossible, fail safely with
-    // the `.part` kept, exactly like the claim failure
-    // above.
+    // The rename never replaces an existing destination:
+    // a file that appeared at the target while the stages
+    // above ran is not ours to overwrite. The move is
+    // write-through on Windows, so a power loss in this
+    // window cannot roll it back and leave a Complete
+    // record naming a final file that does not exist. An
+    // already-exists answer dedupes to a fresh claimed
+    // name and retries, bounded; when no fresh name can be
+    // claimed, completion fails safely with the `.part`
+    // kept, exactly like the claim failure above. The fsync
+    // of the `.part` above stays first: the record of
+    // completion must never become durable before the data
+    // it describes.
     let mut final_name = final_name;
     let mut final_path = final_path;
-    if final_path.exists() {
-        let mut skip = std::collections::HashSet::new();
-        skip.insert(final_name.clone());
-        match claim_final_name(
-            &state_dir,
-            &shared.process_token,
-            id,
-            &final_name,
-            &final_dir,
-            &skip,
-        ) {
-            Some(fresh) => {
-                if fresh != final_name && final_name != state.file_name {
-                    release_claim(
-                        &name_claim_path(&state_dir, &final_name),
-                        &shared.process_token,
-                    );
-                }
-                final_name = fresh;
-                final_path = final_dir.join(&final_name);
-                if final_path.exists() {
-                    fail_task(
-                        shared,
-                        id,
-                        state,
-                        "cannot move finished file: target appeared during finalize".to_string(),
-                        tok,
-                    );
-                    return;
+    let mut skip: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut rename_attempts = 0u32;
+    loop {
+        rename_attempts += 1;
+        match rename_no_replace(part, &final_path) {
+            Ok(()) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && rename_attempts < 16 => {
+                skip.insert(name_key(&final_name));
+                match claim_final_name(shared, id, &final_name, &final_dir, &skip) {
+                    Some(fresh) => {
+                        if fresh != final_name && final_name != state.file_name {
+                            release_claim(
+                                &name_claim_path(&state_dir, &final_name),
+                                &shared.process_token,
+                            );
+                        }
+                        final_name = fresh;
+                        final_path = final_dir.join(&final_name);
+                    }
+                    None => {
+                        fail_task(
+                            shared,
+                            id,
+                            state,
+                            "cannot move finished file: target appeared during finalize"
+                                .to_string(),
+                            tok,
+                        );
+                        return;
+                    }
                 }
             }
-            None => {
+            Err(e) => {
                 fail_task(
                     shared,
                     id,
                     state,
-                    "cannot move finished file: target appeared during finalize".to_string(),
+                    format!("cannot move finished file: {e}"),
                     tok,
                 );
                 return;
             }
         }
     }
-    // The rename goes through the durable machinery like
-    // every other publish step — a bare rename carries no
-    // write-through promise on Windows, so a power loss in
-    // this window could roll the rename back and leave a
-    // Complete record naming a final file that does not
-    // exist while the `.part` leaks (its stem is claimed by
-    // the Complete task, so the orphan sweep would never
-    // reap it). The destination was dedupe- claimed free
-    // just above, so the helper's replace semantics never
-    // overwrite anything here. The fsync of the `.part`
-    // above stays first: the record of completion must
-    // never become durable before the data it describes.
-    if let Err(e) = pico_core::core::persist::durable_rename(part, &final_path) {
-        fail_task(
-            shared,
-            id,
-            state,
-            format!("cannot move finished file: {e}"),
-            tok,
-        );
-        return;
-    }
+    // The finished file carries its mark of the web from
+    // here, stamped after the rename and before the name
+    // claim is released below. The `.part` is gone, so its
+    // orphan registry entry goes with it.
+    write_zone_identifier(&final_path, id, state.referer.as_deref(), &state.url);
+    unregister_orphan_part(&state_dir, &format!("{}.part", state.file_name));
     let reserved_name = state.file_name.clone();
     state.file_name = final_name;
     // SHA-256 of the finished file, streamed in 64 KiB chunks
@@ -3870,12 +4485,12 @@ fn finalize_complete(shared: &Arc<Shared>, id: u64, mut state: TaskState, part: 
     // stands — the hash is a courtesy for the page's copy
     // button, never a completion gate.
     let computed_sha256 = verified_sha256.or_else(|| sha256_of_file(&final_path));
-    // F8: the final hash was the longest stage. If the gate
+    // The final hash was the longest stage. If the gate
     // died during it, do NOT persist Complete: a cancel
     // already removed the record (the finished file stays
     // on disk, as a cancel of a Complete task leaves it),
     // and a pause already persisted Paused — whose record
-    // the F12 load/resume reconciliation will promote from
+    // the load/resume reconciliation will promote from
     // this very final file instead of re-downloading.
     if !finalize_gate_alive(shared, id, tok) {
         crate::log::info("download finalize aborted after final hash: run retired");
@@ -3916,7 +4531,7 @@ fn finalize_complete(shared: &Arc<Shared>, id: u64, mut state: TaskState, part: 
         }
     }
     persist_task(shared, &state);
-    // F1: terminal — the final file itself reserves the
+    // Terminal — the final file itself reserves the
     // name from here; the task claim stays while loaded.
     {
         let state_dir = lock(&shared.inner).state_dir.clone();
@@ -3926,7 +4541,10 @@ fn finalize_complete(shared: &Arc<Shared>, id: u64, mut state: TaskState, part: 
             &shared.process_token,
         );
     }
-    crate::log::info(&format!("download completed: {name} ({size})"));
+    crate::log::info(&format!(
+        "download completed: task {id} ({size}, {})",
+        extension_class(&name)
+    ));
     bump_and_notify(shared);
     schedule(shared);
 }
@@ -4023,7 +4641,7 @@ fn worker_loop(
     }
 }
 
-/// Fetch one claimed segment, with the brief's retry policy:
+/// Fetch one claimed segment, with the retry policy:
 /// up to 3 attempts, backoff 500 ms × 2^n slept in 100 ms
 /// slices (control honored throughout). Writes go through the
 /// worker's OWN file handle, seek-per-chunk; `planner.progress`
@@ -4124,7 +4742,11 @@ fn fetch_segment(
             }
         };
         let mut written: u64 = 0;
-        let mut disk_since_check: u64 = 0;
+        // The guard checks on the first chunk, then on its
+        // cadence: an unknown free-space figure shortens
+        // the cadence instead of disabling the guard.
+        let mut disk_since_check: u64 = DISK_CHECK_EVERY;
+        let mut disk_check_every: u64 = DISK_CHECK_EVERY;
         let disk_dir = ctx
             .part_path
             .parent()
@@ -4260,12 +4882,14 @@ fn fetch_segment(
             // unbounded by design, so the volume is the bound.
             if ctx.total.is_none() {
                 disk_since_check = disk_since_check.saturating_add(bytes.len() as u64);
-                if disk_since_check >= DISK_CHECK_EVERY {
+                if disk_since_check >= disk_check_every {
                     disk_since_check = 0;
-                    if let Some(free) = free_disk_bytes(&disk_dir) {
-                        if free < DISK_RESERVE_BYTES {
+                    match free_disk_bytes(&disk_dir) {
+                        Some(free) if free < DISK_RESERVE_BYTES => {
                             return Err("disk nearly full — download stopped".to_string());
                         }
+                        Some(_) => disk_check_every = DISK_CHECK_EVERY,
+                        None => disk_check_every = DISK_CHECK_EVERY_UNKNOWN_FREE,
                     }
                 }
             }
@@ -4591,6 +5215,7 @@ mod tests {
                     retry_restart: false,
                     refreshing: false,
                     foreign: false,
+                    synced_downloaded: 0,
                 },
             );
             inner.order.push(id);
@@ -4661,7 +5286,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// A stalling HTTP endpoint for T2/T3: a loopback
+    /// A stalling HTTP endpoint: a loopback
     /// server that ANSWERs every request with the headers
     /// of a 10 MB file (200 + Content-Length, no
     /// Accept-Ranges → the probe completes and the plan is
@@ -4717,7 +5342,7 @@ mod tests {
     /// resume/cancel/set_connections/persist from the
     /// second process are all no-ops.
     #[test]
-    fn lane_a_second_manager_sees_foreign_and_cannot_mutate() {
+    fn second_manager_sees_foreign_and_cannot_mutate() {
         let (root, downloads_dir, state_dir) = test_dirs("foreign");
         let seeded = bare_state(5, "shared.bin", TaskStatus::Paused);
         save_task(&state_dir, &seeded).expect("seed task");
@@ -4786,7 +5411,7 @@ mod tests {
     /// reserve different target names for the same
     /// suggested file name.
     #[test]
-    fn lane_a_ids_and_names_differ_across_managers() {
+    fn ids_and_names_differ_across_managers() {
         let (root, downloads_dir, state_dir) = test_dirs("idsnames");
         let mgr1 = test_manager(downloads_dir.clone(), state_dir.clone(), 3);
         let (port, _held) = stall_server();
@@ -4814,7 +5439,7 @@ mod tests {
     /// stale horizon belongs to a dead owner and can be
     /// claimed by a new manager.
     #[test]
-    fn lane_a_stale_claim_can_be_claimed() {
+    fn stale_claim_can_be_claimed() {
         let (root, downloads_dir, state_dir) = test_dirs("stale");
         let seeded = bare_state(9, "stale.bin", TaskStatus::Paused);
         save_task(&state_dir, &seeded).expect("seed task");
@@ -4849,7 +5474,7 @@ mod tests {
     /// task leaves Failed without a manual resume),
     /// preserving the spent retry budget.
     #[test]
-    fn lane_a_retry_deadline_survives_restart() {
+    fn retry_deadline_survives_restart() {
         let (root, downloads_dir, state_dir) = test_dirs("retryfuture");
         let mut seeded = bare_state(3, "retry.bin", TaskStatus::Failed);
         seeded.auto_retries = 1;
@@ -4903,7 +5528,7 @@ mod tests {
     /// Complete on load; with an expected SHA-256 that does
     /// NOT match the final file, it is not promoted.
     #[test]
-    fn lane_a_final_present_reconciles_on_load() {
+    fn final_present_reconciles_on_load() {
         let (root, downloads_dir, state_dir) = test_dirs("reconcile");
         let mut done = bare_state(11, "finished.bin", TaskStatus::Paused);
         done.segments = vec![Segment {
@@ -4940,7 +5565,7 @@ mod tests {
     /// file that lands after load promotes the task
     /// instead of re-downloading it under a deduped name.
     #[test]
-    fn lane_a_final_present_reconciles_on_resume() {
+    fn final_present_reconciles_on_resume() {
         let (root, downloads_dir, state_dir) = test_dirs("reconcileresume");
         let mut seeded = bare_state(13, "late.bin", TaskStatus::Paused);
         seeded.segments = vec![Segment {
@@ -4970,7 +5595,7 @@ mod tests {
     /// the task claim), and a finalize attempted with a
     /// retired generation persists nothing.
     #[test]
-    fn lane_a_finalize_gate_and_normal_path() {
+    fn finalize_gate_and_normal_path() {
         let (root, downloads_dir, state_dir) = test_dirs("finalize");
         let mgr = test_manager(downloads_dir.clone(), state_dir.clone(), 3);
         let id = 21;
@@ -5003,6 +5628,7 @@ mod tests {
                     retry_restart: false,
                     refreshing: false,
                     foreign: false,
+                    synced_downloaded: 0,
                 },
             );
             inner.order.push(id);
@@ -5063,6 +5689,7 @@ mod tests {
                     retry_restart: false,
                     refreshing: false,
                     foreign: false,
+                    synced_downloaded: 0,
                 },
             );
             inner.order.push(id2);
@@ -5173,7 +5800,7 @@ mod tests {
     }
 
     #[test]
-    fn round3_ownership_loss_stops_the_run() {
+    fn ownership_loss_stops_the_run() {
         let (root, downloads_dir, state_dir) = test_dirs("ownloss");
         let mgr = test_manager(downloads_dir.clone(), state_dir.clone(), 3);
         let id = 41;
@@ -5206,6 +5833,7 @@ mod tests {
                     retry_restart: false,
                     refreshing: false,
                     foreign: false,
+                    synced_downloaded: 0,
                 },
             );
             inner.order.push(id);
@@ -5243,7 +5871,7 @@ mod tests {
     }
 
     #[test]
-    fn round3_pause_all_releases_owned_claims() {
+    fn pause_all_releases_owned_claims() {
         let (root, downloads_dir, state_dir) = test_dirs("shutdownrelease");
         let seeded = bare_state(43, "bye.bin", TaskStatus::Paused);
         save_task(&state_dir, &seeded).expect("seed task");
@@ -5265,11 +5893,58 @@ mod tests {
             !name_claim_path(&state_dir, "bye.bin").exists(),
             "a graceful exit releases the name claim"
         );
+        // A heartbeat beat landing after the release (the
+        // exit flushes outlasted the beat interval) must
+        // not rewrite or recreate either claim, or a quick
+        // reopen would see its own download as foreign.
+        claim_heartbeat_beat(&mgr.shared);
+        assert!(
+            !claim_path(&state_dir, 43).exists(),
+            "a beat after shutdown does not recreate the task claim"
+        );
+        assert!(
+            !name_claim_path(&state_dir, "bye.bin").exists(),
+            "a beat after shutdown does not recreate the name claim"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn round3_foreign_task_reclaimed_after_owner_dies() {
+    fn complete_record_claim_is_heartbeated_not_stealable() {
+        let (root, downloads_dir, state_dir) = test_dirs("completeclaim");
+        let seeded = bare_state(47, "done.bin", TaskStatus::Complete);
+        save_task(&state_dir, &seeded).expect("seed task");
+        let mgr = test_manager(downloads_dir.clone(), state_dir.clone(), 3);
+        // Age the owned Complete claim past the refresh
+        // throttle but inside the stale horizon, then beat:
+        // the heartbeat must refresh it, or it would go
+        // stale while this process still owns the record
+        // and a second window could reclaim it.
+        let aged = now_ms().saturating_sub(CLAIM_STALE_MS / 2 + 1_000);
+        std::fs::write(
+            claim_path(&state_dir, 47),
+            claim_content(&mgr.shared.process_token, aged, 47, "done.bin"),
+        )
+        .expect("age the claim");
+        claim_heartbeat_beat(&mgr.shared);
+        let claim = read_claim(&claim_path(&state_dir, 47)).expect("claim still present");
+        assert_eq!(claim.token, mgr.shared.process_token);
+        assert!(
+            claim.heartbeat_ms > aged,
+            "the beat refreshed the Complete record's claim"
+        );
+        // And a second manager therefore sees it foreign.
+        let mgr2 = test_manager(downloads_dir, state_dir.clone(), 3);
+        let view = mgr2.views().into_iter().find(|v| v.id == 47).expect("view");
+        assert!(
+            view.foreign,
+            "a live owner's Complete record is not reclaimable"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn foreign_task_reclaimed_after_owner_dies() {
         let (root, downloads_dir, state_dir) = test_dirs("reclaim");
         let seeded = bare_state(44, "again.bin", TaskStatus::Paused);
         save_task(&state_dir, &seeded).expect("seed task");
@@ -5308,7 +5983,7 @@ mod tests {
     }
 
     #[test]
-    fn round3_finalize_rededuped_name_is_claimed_not_overwritten() {
+    fn finalize_rededuped_name_is_claimed_not_overwritten() {
         let (root, downloads_dir, state_dir) = test_dirs("finrededupe");
         let mgr = test_manager(downloads_dir.clone(), state_dir.clone(), 3);
         let id = 45;
@@ -5344,6 +6019,7 @@ mod tests {
                     retry_restart: false,
                     refreshing: false,
                     foreign: false,
+                    synced_downloaded: 0,
                 },
             );
             inner.order.push(id);
@@ -5373,7 +6049,7 @@ mod tests {
     }
 
     #[test]
-    fn round3_refresh_outcome_dropped_for_foreign_task() {
+    fn refresh_outcome_dropped_for_foreign_task() {
         let (root, downloads_dir, state_dir) = test_dirs("refreshforeign");
         let mgr = test_manager(downloads_dir, state_dir.clone(), 3);
         let id = 46;
@@ -5396,6 +6072,7 @@ mod tests {
                     retry_restart: false,
                     refreshing: true,
                     foreign: true,
+                    synced_downloaded: 0,
                 },
             );
             inner.order.push(id);
@@ -5414,11 +6091,380 @@ mod tests {
     }
 
     #[test]
-    fn round3_save_lock_reports_held() {
+    fn save_lock_reports_held() {
         let (root, _downloads_dir, state_dir) = test_dirs("lockheld");
         let guard = SaveLock::acquire(&state_dir);
         assert!(guard.is_held(), "an uncontended acquire holds the lock");
         drop(guard);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn write_old_part(path: &Path) {
+        std::fs::write(path, b"partial").expect("part file");
+        let f = std::fs::File::options()
+            .write(true)
+            .open(path)
+            .expect("open part");
+        f.set_modified(
+            std::time::SystemTime::now() - Duration::from_millis(ORPHAN_PART_GRACE_MS + 3_600_000),
+        )
+        .expect("age part");
+    }
+
+    #[test]
+    fn orphan_sweep_reaps_only_registered_old_parts() {
+        let (root, downloads_dir, state_dir) = test_dirs("orphansweep");
+        // A registered old orphan: Pico created it, its
+        // record is gone, the grace passed — reaped.
+        write_old_part(&downloads_dir.join("orphan.bin.part"));
+        register_orphan_part(&state_dir, "orphan.bin.part");
+        // An unregistered old .part: another program's
+        // partial, or a user file — never touched.
+        write_old_part(&downloads_dir.join("foreign.bin.part"));
+        // A registered part a live task still holds.
+        write_old_part(&downloads_dir.join("live.bin.part"));
+        register_orphan_part(&state_dir, "live.bin.part");
+        // A registered entry whose file is already gone:
+        // pruned from the registry.
+        register_orphan_part(&state_dir, "gone.bin.part");
+        let live: std::collections::HashSet<String> = [name_key("live.bin")].into_iter().collect();
+        sweep_orphan_parts(
+            &state_dir,
+            std::slice::from_ref(&downloads_dir),
+            &live,
+            now_ms(),
+            true,
+        );
+        assert!(
+            !downloads_dir.join("orphan.bin.part").exists(),
+            "registered old orphan is reaped"
+        );
+        assert!(
+            downloads_dir.join("foreign.bin.part").exists(),
+            "unregistered .part survives however old it is"
+        );
+        assert!(
+            downloads_dir.join("live.bin.part").exists(),
+            "a live task's part is untouched"
+        );
+        let registry = load_orphan_registry(&state_dir).expect("registry readable");
+        assert!(
+            registry.contains("live.bin.part"),
+            "the live entry stays registered"
+        );
+        assert!(
+            !registry.contains("gone.bin.part"),
+            "entries whose file is gone are pruned"
+        );
+        assert!(
+            !registry.contains("orphan.bin.part"),
+            "the reaped entry is pruned"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn orphan_sweep_without_a_trusted_registry_deletes_nothing() {
+        // Absent registry.
+        let (root, downloads_dir, state_dir) = test_dirs("orphanabsent");
+        write_old_part(&downloads_dir.join("old.bin.part"));
+        sweep_orphan_parts(
+            &state_dir,
+            std::slice::from_ref(&downloads_dir),
+            &std::collections::HashSet::new(),
+            now_ms(),
+            true,
+        );
+        assert!(
+            downloads_dir.join("old.bin.part").exists(),
+            "no registry, no ownership proof, no deletion"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Corrupt registry.
+        let (root, downloads_dir, state_dir) = test_dirs("orphancorrupt");
+        write_old_part(&downloads_dir.join("old.bin.part"));
+        std::fs::write(
+            orphan_registry_path(&state_dir),
+            "not a registry\nold.bin.part\n",
+        )
+        .expect("plant corrupt registry");
+        sweep_orphan_parts(
+            &state_dir,
+            std::slice::from_ref(&downloads_dir),
+            &std::collections::HashSet::new(),
+            now_ms(),
+            true,
+        );
+        assert!(
+            downloads_dir.join("old.bin.part").exists(),
+            "a corrupt registry deletes nothing"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Fresh registered part: inside the grace, kept.
+        let (root, downloads_dir, state_dir) = test_dirs("orphanfresh");
+        std::fs::write(downloads_dir.join("fresh.bin.part"), b"partial").expect("fresh part");
+        register_orphan_part(&state_dir, "fresh.bin.part");
+        sweep_orphan_parts(
+            &state_dir,
+            std::slice::from_ref(&downloads_dir),
+            &std::collections::HashSet::new(),
+            now_ms(),
+            true,
+        );
+        assert!(
+            downloads_dir.join("fresh.bin.part").exists(),
+            "the 24-hour grace still protects a fresh part"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn zone_identifier_content_marks_the_internet_zone() {
+        assert_eq!(
+            zone_identifier_content(
+                Some("https://example.com/page"),
+                Some("https://cdn.example.com/file.exe")
+            ),
+            "[ZoneTransfer]\r\nZoneId=3\r\nReferrerUrl=https://example.com/page\r\nHostUrl=https://cdn.example.com/file.exe\r\n"
+        );
+        assert_eq!(
+            zone_identifier_content(None, None),
+            "[ZoneTransfer]\r\nZoneId=3\r\n"
+        );
+        assert_eq!(
+            zone_identifier_content(
+                Some("https://example.com/\r\nZoneId=0"),
+                Some("https://cdn.example.com/file.exe")
+            ),
+            "[ZoneTransfer]\r\nZoneId=3\r\nHostUrl=https://cdn.example.com/file.exe\r\n",
+            "a control-bearing value is skipped whole, never forged into the stream"
+        );
+        assert_eq!(
+            zone_identifier_content(
+                Some("https://example.com/page?session=secret#frag"),
+                Some("https://cdn.example.com/file.exe?sig=token123&exp=999")
+            ),
+            "[ZoneTransfer]\r\nZoneId=3\r\nReferrerUrl=https://example.com/page\r\nHostUrl=https://cdn.example.com/file.exe\r\n",
+            "query and fragment are stripped: a signed URL's token never enters the stream"
+        );
+        assert_eq!(
+            zone_identifier_content(None, Some("https://cdn.example.com/file.exe#part")),
+            "[ZoneTransfer]\r\nZoneId=3\r\nHostUrl=https://cdn.example.com/file.exe\r\n",
+            "a fragment alone is stripped too"
+        );
+    }
+
+    #[test]
+    fn add_dedupes_case_variant_names() {
+        let (root, downloads_dir, state_dir) = test_dirs("caseadd");
+        let mgr = test_manager(downloads_dir, state_dir.clone(), 3);
+        let (port, _held) = stall_server();
+        let url = format!("http://127.0.0.1:{port}/file.bin");
+        let id1 = mgr
+            .add(&url, Some("File.bin"), Vec::new(), 0, None)
+            .expect("first add");
+        let id2 = mgr
+            .add(&url, Some("file.bin"), Vec::new(), 0, None)
+            .expect("second add");
+        assert_eq!(mgr.name_of(id1).as_deref(), Some("File.bin"));
+        assert_eq!(
+            mgr.name_of(id2).as_deref(),
+            Some("file (1).bin"),
+            "case variants collide: they are one name on disk"
+        );
+        assert_eq!(
+            name_claim_path(&state_dir, "File.bin"),
+            name_claim_path(&state_dir, "file.bin"),
+            "case variants share one name reservation"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn promote_requires_the_part_gone_or_a_matching_hash() {
+        let (root, downloads_dir, _state_dir) = test_dirs("promote");
+        let mut state = bare_state(31, "both.bin", TaskStatus::Paused);
+        state.segments = vec![Segment {
+            start: 0,
+            end: 100,
+            done: 100,
+        }];
+        std::fs::write(downloads_dir.join("both.bin"), vec![7u8; 100]).expect("final");
+        std::fs::write(downloads_dir.join("both.bin.part"), vec![7u8; 100]).expect("part");
+        assert!(
+            !promote_if_final_present(&mut state, &downloads_dir, None),
+            "both files present without a hash: no promotion on length alone"
+        );
+        assert_eq!(state.status, TaskStatus::Paused);
+        state.sha256 = Some(sha256_hex(&[7u8; 100]));
+        assert!(
+            promote_if_final_present(&mut state, &downloads_dir, None),
+            "both files present with a matching hash: promotion is proven"
+        );
+        assert_eq!(state.status, TaskStatus::Complete);
+
+        let mut gone = bare_state(32, "gone.bin", TaskStatus::Paused);
+        gone.segments = vec![Segment {
+            start: 0,
+            end: 100,
+            done: 100,
+        }];
+        std::fs::write(downloads_dir.join("gone.bin"), vec![3u8; 100]).expect("final");
+        assert!(
+            promote_if_final_present(&mut gone, &downloads_dir, None),
+            "part absent at full length: the rename really happened"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn future_heartbeat_counts_as_stale() {
+        let now = 1_000_000_000u64;
+        assert!(!heartbeat_stale(now, now), "a current heartbeat is fresh");
+        assert!(
+            !heartbeat_stale(now + CLAIM_CLOCK_SKEW_MS, now),
+            "skew inside the allowance is fresh"
+        );
+        assert!(
+            heartbeat_stale(now + CLAIM_CLOCK_SKEW_MS + 1, now),
+            "a heartbeat implausibly ahead of now is stale"
+        );
+        assert!(
+            heartbeat_stale(now - CLAIM_STALE_MS - 1, now),
+            "an old heartbeat is stale"
+        );
+        let (root, _downloads_dir, state_dir) = test_dirs("futureclaim");
+        let path = claim_path(&state_dir, 51);
+        std::fs::write(
+            &path,
+            claim_content("crafted", now_ms() + 3_600_000, 51, "x.bin"),
+        )
+        .expect("plant future claim");
+        assert!(
+            claim_file_stale(&path, now_ms()),
+            "a crafted future claim is reapable, not foreign forever"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn spot_check_samples_actual_segment_edges() {
+        let segments = vec![
+            Segment {
+                start: 0,
+                end: 100,
+                done: 100,
+            },
+            Segment {
+                start: 100,
+                end: 200,
+                done: 0,
+            },
+            Segment {
+                start: 200,
+                end: 300,
+                done: 50,
+            },
+        ];
+        assert_eq!(
+            spot_check_ranges(&segments),
+            vec![(0, 99), (200, 249)],
+            "head of the first downloaded range, tail of the last — never the gap"
+        );
+        let large = vec![
+            Segment {
+                start: 0,
+                end: 10_000,
+                done: 10_000,
+            },
+            Segment {
+                start: 20_000,
+                end: 30_000,
+                done: 10_000,
+            },
+        ];
+        assert_eq!(
+            spot_check_ranges(&large),
+            vec![(0, 4095), (25_904, 29_999)],
+            "samples cap at 4 KiB at the segment edges"
+        );
+        assert!(spot_check_ranges(&[]).is_empty());
+    }
+
+    #[test]
+    fn claim_final_name_never_takes_a_sibling_name() {
+        let (root, downloads_dir, state_dir) = test_dirs("siblingclaim");
+        let seeded = bare_state(61, "sibling.bin", TaskStatus::Paused);
+        save_task(&state_dir, &seeded).expect("seed sibling");
+        let mgr = test_manager(downloads_dir.clone(), state_dir, 3);
+        let claimed = claim_final_name(
+            &mgr.shared,
+            999,
+            "sibling.bin",
+            &downloads_dir,
+            &std::collections::HashSet::new(),
+        );
+        assert_eq!(
+            claimed.as_deref(),
+            Some("sibling (1).bin"),
+            "a sibling task's reserved name is never claimed"
+        );
+        let claimed_case = claim_final_name(
+            &mgr.shared,
+            998,
+            "SIBLING.BIN",
+            &downloads_dir,
+            &std::collections::HashSet::new(),
+        );
+        assert_eq!(
+            claimed_case.as_deref(),
+            Some("SIBLING (1).BIN"),
+            "the sibling check folds case"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rename_no_replace_never_overwrites() {
+        let (root, downloads_dir, _state_dir) = test_dirs("renamenoreplace");
+        let part = downloads_dir.join("file.bin.part");
+        let dest = downloads_dir.join("file.bin");
+        std::fs::write(&part, b"ours").expect("part");
+        std::fs::write(&dest, b"theirs").expect("existing dest");
+        let err = rename_no_replace(&part, &dest).expect_err("existing dest refuses");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            std::fs::read(&dest).expect("dest intact"),
+            b"theirs",
+            "the existing file was not overwritten"
+        );
+        assert!(part.exists(), "the part stays for the deduped retry");
+        let free = downloads_dir.join("file (1).bin");
+        rename_no_replace(&part, &free).expect("free dest renames");
+        assert_eq!(std::fs::read(&free).expect("renamed"), b"ours");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn disk_space_check_keeps_the_reserve_and_counts_others() {
+        let need = 100 * 1024 * 1024;
+        assert!(
+            disk_space_sufficient(0, 0, u64::MAX),
+            "nothing to write always passes"
+        );
+        assert!(
+            disk_space_sufficient(need + DISK_RESERVE_BYTES, need, 0),
+            "need plus reserve exactly fits"
+        );
+        assert!(
+            !disk_space_sufficient(need + DISK_RESERVE_BYTES - 1, need, 0),
+            "eating into the reserve refuses"
+        );
+        assert!(
+            !disk_space_sufficient(need + DISK_RESERVE_BYTES, need, 1),
+            "another task's remaining bytes are spoken for"
+        );
     }
 }

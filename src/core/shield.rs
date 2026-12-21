@@ -58,9 +58,16 @@ use std::sync::{Mutex, RwLock};
 /// coverage of the lists measures 341,567 bytes, so the
 /// old ceiling cut the last 10 hosts. 344,000 restores the
 /// every-host guarantee with ~2.4 KB of headroom.
-/// The most of a request URL the generic (AC needle)
-/// scan reads in `decide_with_method`.
-/// Host-anchored matching is unaffected.
+/// The most of a request URL pattern matching reads in
+/// `decide_with_method` and `rewritten_url`: the generic
+/// (AC needle) scan, host-anchored rules and
+/// always-candidate rules all match against at most this
+/// prefix. The cap is the generic scan's long-standing
+/// budget, applied uniformly so no matching path is linear
+/// in a page-minted URL length; a pattern whose match lies
+/// wholly past the cap does not fire (the fail-open
+/// direction for block rules), and end-of-string pattern
+/// semantics never trigger at the cap boundary itself.
 pub const GENERIC_SCAN_CAP: usize = 16 * 1024;
 pub const COSMETIC_SCRIPT_BUDGET: usize = 344_000;
 pub const SCRIPTLET_SCRIPT_BUDGET: usize = 220_000;
@@ -509,8 +516,10 @@ fn is_separator_byte(b: u8) -> bool {
 }
 
 /// Try to match one segment's pieces starting exactly at `pos`;
-/// returns the end position on success.
-fn segment_match_at(pieces: &[Piece], url: &[u8], pos: usize) -> Option<usize> {
+/// returns the end position on success. `truncated` says
+/// `url` is a capped prefix of a longer URL: its end is not
+/// the string's end, so a separator does not match there.
+fn segment_match_at(pieces: &[Piece], url: &[u8], pos: usize, truncated: bool) -> Option<usize> {
     let mut p = pos;
     for piece in pieces {
         match piece {
@@ -522,9 +531,9 @@ fn segment_match_at(pieces: &[Piece], url: &[u8], pos: usize) -> Option<usize> {
                 p += lb.len();
             }
             Piece::Sep => {
-                if p == url.len() {
+                if p == url.len() && !truncated {
                     // Separator may match end-of-string.
-                } else if is_separator_byte(url[p]) {
+                } else if p < url.len() && is_separator_byte(url[p]) {
                     p += 1;
                 } else {
                     return None;
@@ -536,7 +545,12 @@ fn segment_match_at(pieces: &[Piece], url: &[u8], pos: usize) -> Option<usize> {
 }
 
 /// Find a segment match at or after `from`; returns (start, end).
-fn segment_find(pieces: &[Piece], url: &[u8], from: usize) -> Option<(usize, usize)> {
+fn segment_find(
+    pieces: &[Piece],
+    url: &[u8],
+    from: usize,
+    truncated: bool,
+) -> Option<(usize, usize)> {
     if pieces.is_empty() {
         return Some((from, from));
     }
@@ -557,7 +571,7 @@ fn segment_find(pieces: &[Piece], url: &[u8], from: usize) -> Option<(usize, usi
         if start > url.len() {
             return None;
         }
-        if let Some(end) = segment_match_at(pieces, url, start) {
+        if let Some(end) = segment_match_at(pieces, url, start, truncated) {
             return Some((start, end));
         }
         if start == url.len() {
@@ -615,8 +629,11 @@ impl Pattern {
     /// `exact_start` is set, the first segment must begin exactly
     /// at `start` (domain-anchored rules: the remainder begins
     /// right after the matched host); otherwise it may begin at
-    /// or after `start`.
-    fn matches_from(&self, url: &str, start: usize, exact_start: bool) -> bool {
+    /// or after `start`. `truncated` says `url` is a capped
+    /// prefix of a longer URL (see [`GENERIC_SCAN_CAP`]): the
+    /// prefix end is not the string end, so separator-at-end
+    /// and end-anchor semantics do not fire there.
+    fn matches_from(&self, url: &str, start: usize, exact_start: bool, truncated: bool) -> bool {
         let bytes = url.as_bytes();
         if bytes.len() < start {
             return false;
@@ -630,7 +647,7 @@ impl Pattern {
             }
             if i == 0 && (self.anchor_start || exact_start) {
                 let begin = if self.anchor_start { 0 } else { start };
-                match segment_match_at(seg, bytes, begin) {
+                match segment_match_at(seg, bytes, begin, truncated) {
                     Some(end) => pos = end,
                     None => return false,
                 }
@@ -644,8 +661,8 @@ impl Pattern {
                     if s > bytes.len() {
                         break;
                     }
-                    if let Some(end) = segment_match_at(seg, bytes, s) {
-                        if end == bytes.len() {
+                    if let Some(end) = segment_match_at(seg, bytes, s, truncated) {
+                        if end == bytes.len() && !truncated {
                             ok = true;
                             break;
                         }
@@ -660,13 +677,13 @@ impl Pattern {
                 }
                 pos = bytes.len();
             } else {
-                match segment_find(seg, bytes, pos) {
+                match segment_find(seg, bytes, pos, truncated) {
                     Some((_, end)) => pos = end,
                     None => return false,
                 }
             }
         }
-        !self.anchor_end || pos == bytes.len() || n == 0
+        !self.anchor_end || (pos == bytes.len() && !truncated) || n == 0
     }
 
     /// Does the pattern body begin with a literal `/`?
@@ -1553,6 +1570,19 @@ pub struct IncludeOutcome {
 /// or pathological list cannot recurse without bound.
 const MAX_INCLUDE_DEPTH: usize = 4;
 
+/// Default cap on total expanded `!#include` output bytes:
+/// the largest single list's download cap (see
+/// `core::lists`), so an expansion can never grow past what
+/// the biggest list may itself be. Callers with a smaller
+/// parent cap pass it through [`expand_includes_capped`].
+pub const MAX_EXPANDED_INCLUDE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Cap on the number of sublists one expansion resolves.
+/// Shipped lists include a handful; the cap bounds the
+/// fetch-and-inline work a pathological list can demand
+/// (repeated sibling includes included).
+pub const MAX_INCLUDE_COUNT: usize = 64;
+
 /// A legal `!#include` target: a bare file name in the SAME
 /// directory as the including list (uBO's rule). No path
 /// separators, no `..`, no leading dot — the resolver can only
@@ -1567,6 +1597,23 @@ fn valid_include_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
+/// The URL prefix pattern matching reads, and whether it
+/// is a truncated prefix of a longer URL. One cap for every
+/// matching path — generic scan, anchored rules,
+/// always-candidates, `$removeparam` — so per-request cost
+/// is bounded by [`GENERIC_SCAN_CAP`], never by a
+/// page-minted URL length.
+fn capped_match_view(url_lower: &str) -> (&str, bool) {
+    if url_lower.len() <= GENERIC_SCAN_CAP {
+        (url_lower, false)
+    } else {
+        (
+            &url_lower[..url_lower.floor_char_boundary(GENERIC_SCAN_CAP)],
+            true,
+        )
+    }
+}
+
 /// Expand a list text's `!#include` directives in place:
 /// each directive line is replaced by the
 /// resolved sublist's text, recursively. `resolve` maps a
@@ -1578,10 +1625,31 @@ fn valid_include_name(name: &str) -> bool {
 /// never runs (the acquisition layer then fails open to the
 /// standing cache). Guard drops (cycle / depth / bad name)
 /// return the text with that one directive removed instead.
+/// Total expanded bytes and resolved-include count are
+/// capped ([`MAX_EXPANDED_INCLUDE_BYTES`],
+/// [`MAX_INCLUDE_COUNT`]); past either cap the expansion
+/// fails whole with `None`, like a failed fetch.
 pub fn expand_includes(
     text: &str,
     resolve: &dyn Fn(&str) -> Option<String>,
 ) -> Option<IncludeOutcome> {
+    expand_includes_capped(text, resolve, MAX_EXPANDED_INCLUDE_BYTES, MAX_INCLUDE_COUNT)
+}
+
+/// [`expand_includes`] with explicit caps. The acquisition
+/// layer passes the parent list's own byte cap, so the
+/// expanded text it caches is never larger than the cache
+/// loader accepts back — an over-cap expansion fails the
+/// parent honestly and the standing cache keeps serving,
+/// instead of storing a cache the next launch rejects and
+/// re-downloads forever.
+pub fn expand_includes_capped(
+    text: &str,
+    resolve: &dyn Fn(&str) -> Option<String>,
+    max_expanded_bytes: usize,
+    max_includes: usize,
+) -> Option<IncludeOutcome> {
+    #[allow(clippy::too_many_arguments)]
     fn expand_into(
         text: &str,
         depth: usize,
@@ -1590,6 +1658,8 @@ pub fn expand_includes(
         out: &mut String,
         resolved: &mut usize,
         dropped: &mut usize,
+        max_expanded_bytes: usize,
+        max_includes: usize,
     ) -> Option<()> {
         for line in text.lines() {
             let name = line
@@ -1598,6 +1668,12 @@ pub fn expand_includes(
                 .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
                 .map(str::trim);
             let Some(name) = name else {
+                // The byte cap covers every output line,
+                // parent and sublist alike: branching includes
+                // cannot grow the expansion past it.
+                if out.len().saturating_add(line.len()).saturating_add(1) > max_expanded_bytes {
+                    return None;
+                }
                 out.push_str(line);
                 out.push('\n');
                 continue;
@@ -1609,16 +1685,29 @@ pub fn expand_includes(
                 *dropped += 1;
                 continue;
             }
+            if *resolved >= max_includes {
+                return None;
+            }
             let sub = resolve(name)?;
             *resolved += 1;
             stack.push(name.to_string());
-            let r = expand_into(&sub, depth + 1, stack, resolve, out, resolved, dropped);
+            let r = expand_into(
+                &sub,
+                depth + 1,
+                stack,
+                resolve,
+                out,
+                resolved,
+                dropped,
+                max_expanded_bytes,
+                max_includes,
+            );
             stack.pop();
             r?;
         }
         Some(())
     }
-    let mut out = String::with_capacity(text.len());
+    let mut out = String::with_capacity(text.len().min(max_expanded_bytes));
     let mut resolved = 0usize;
     let mut dropped = 0usize;
     expand_into(
@@ -1629,6 +1718,8 @@ pub fn expand_includes(
         &mut out,
         &mut resolved,
         &mut dropped,
+        max_expanded_bytes,
+        max_includes,
     )?;
     Some(IncludeOutcome {
         text: out,
@@ -2348,6 +2439,13 @@ impl ShieldEngine {
         } else {
             url
         };
+        // Every matching path below reads at most
+        // GENERIC_SCAN_CAP bytes of the URL (anchored,
+        // generic and always-candidate alike), so a
+        // page-minted 100 KB URL cannot tax each resource
+        // check linearly. A match wholly past the cap does
+        // not fire — the fail-open direction.
+        let (match_url, match_truncated) = capped_match_view(url_lower);
         let third_party = registrable_domain(&req_host) != registrable_domain(&page_host);
         let generic_blocked = self.page_flag_active(PageFlag::Genericblock, &page_host);
 
@@ -2396,7 +2494,10 @@ impl ShieldEngine {
                     return false;
                 }
             }
-            if !rule.pattern.matches_from(url, start, exact) {
+            if !rule
+                .pattern
+                .matches_from(url, start, exact, match_truncated)
+            {
                 return false;
             }
             match (rule.exception, rule.important) {
@@ -2416,7 +2517,7 @@ impl ShieldEngine {
         // the path when those contain the same text, and for an
         // IPv6 literal the first ':' sits inside the brackets.
         let after_host =
-            host_span(url_lower, &req_host).map_or(url_lower.len(), |(_, after)| after);
+            host_span(match_url, &req_host).map_or(match_url.len(), |(_, after)| after);
         let mut suffix = req_host.as_str();
         let mut stop = false;
         loop {
@@ -2435,13 +2536,13 @@ impl ShieldEngine {
                     // `after_host`, where ':' is the separator they
                     // expect.
                     let mut start = after_host;
-                    if rule.pattern.begins_with_slash() && url_lower[start..].starts_with(':') {
-                        start = match url_lower[start..].find('/') {
+                    if rule.pattern.begins_with_slash() && match_url[start..].starts_with(':') {
+                        start = match match_url[start..].find('/') {
                             Some(rel) => start + rel,
-                            None => url_lower.len(),
+                            None => match_url.len(),
                         };
                     }
-                    if consider(rule, url_lower, start, true) {
+                    if consider(rule, match_url, start, true) {
                         stop = true;
                         break;
                     }
@@ -2456,30 +2557,29 @@ impl ShieldEngine {
             }
         }
 
-        // Generic candidates via the AC needle index. the scan
-        // reads at most GENERIC_SCAN_CAP bytes of the URL.
-        // decide() had no length budget at all — its cost is
-        // linear in URL length (~110 ns/byte measured), so a
-        // page minting 100 KB request URLs (long query strings
-        // are page-controlled) taxed every resource check ~10
-        // ms on the resource path. Host-anchored rules above
-        // still see the full URL, and a candidate the scan
-        // DOES surface is still pattern-matched against the
-        // full URL below.
+        // Generic candidates via the AC needle index, over
+        // the same capped prefix the anchored pass read.
+        // Needle hits dedupe BEFORE expanding to rules: a
+        // needle repeated through a long URL surfaces its
+        // rules once, not once per occurrence.
         if !stop {
-            let scan_end = url_lower.floor_char_boundary(GENERIC_SCAN_CAP);
+            let mut needle_hits: Vec<u32> = Vec::new();
+            self.ac
+                .scan(match_url.as_bytes(), |nid| needle_hits.push(nid));
+            needle_hits.sort_unstable();
+            needle_hits.dedup();
             let mut candidates: Vec<u32> = Vec::new();
-            self.ac.scan(&url_lower.as_bytes()[..scan_end], |nid| {
+            for nid in needle_hits {
                 if let Some(rs) = self.ac_rules.get(nid as usize) {
                     candidates.extend(rs.iter().copied());
                 }
-            });
+            }
             candidates.extend(self.always.iter().copied());
             candidates.sort_unstable();
             candidates.dedup();
             for idx in candidates {
                 let rule = &self.rules[idx as usize];
-                if consider(rule, url_lower, 0, false) {
+                if consider(rule, match_url, 0, false) {
                     break;
                 }
             }
@@ -2517,6 +2617,13 @@ impl ShieldEngine {
         if self.remove_rules.is_empty() {
             return None;
         }
+        // No query string, nothing to strip: the whole rule
+        // scan is skipped. A `?` inside the fragment is not
+        // a query.
+        let before_frag = url.split('#').next().unwrap_or(url);
+        if !before_frag.contains('?') {
+            return None;
+        }
         let req_host = host_of(url)?;
         if is_local_host(&req_host) || is_internal_url(url) {
             return None;
@@ -2532,9 +2639,14 @@ impl ShieldEngine {
         } else {
             url
         };
+        // Rule patterns match against the same capped
+        // prefix decide() reads; the strip itself still runs
+        // over the full URL, so parameters past the cap are
+        // removed whenever a rule matches within it.
+        let (match_url, match_truncated) = capped_match_view(url_lower);
         let third_party = registrable_domain(&req_host) != registrable_domain(&page_host);
         let after_host =
-            host_span(url_lower, &req_host).map_or(url_lower.len(), |(_, after)| after);
+            host_span(match_url, &req_host).map_or(match_url.len(), |(_, after)| after);
         let mut specs: Vec<&RemoveParam> = Vec::new();
         let mut cancelled: Vec<&RemoveParam> = Vec::new();
         for rule in &self.remove_rules {
@@ -2569,16 +2681,19 @@ impl ShieldEngine {
                         false
                     } else {
                         let mut start = after_host;
-                        if rule.pattern.begins_with_slash() && url_lower[start..].starts_with(':') {
-                            start = match url_lower[start..].find('/') {
+                        if rule.pattern.begins_with_slash() && match_url[start..].starts_with(':') {
+                            start = match match_url[start..].find('/') {
                                 Some(rel) => start + rel,
-                                None => url_lower.len(),
+                                None => match_url.len(),
                             };
                         }
-                        rule.pattern.matches_from(url_lower, start, true)
+                        rule.pattern
+                            .matches_from(match_url, start, true, match_truncated)
                     }
                 }
-                None => rule.pattern.matches_from(url_lower, 0, false),
+                None => rule
+                    .pattern
+                    .matches_from(match_url, 0, false, match_truncated),
             };
             if !matched {
                 continue;
@@ -4271,6 +4386,101 @@ pub const SHIELD_LOG_SAMPLE: usize = 20;
 /// app logs a sample, never a mirror.
 pub const SHIELD_PRUNE_LOG_SAMPLE: usize = 20;
 
+/// Cap on per-site exemptions one layer remembers. Far
+/// past any hand-toggled count; the bound exists so a
+/// corrupted persisted set cannot grow runtime state
+/// without limit.
+pub const MAX_SITE_EXEMPTIONS: usize = 4096;
+
+/// One layer's per-site exemption set: origins
+/// (`scheme://authority`, as the app's `origin_of` spells
+/// them) where that layer stands down for the page. Shared
+/// shape for the Shield and Lite runtimes; each runtime
+/// owns its own set, so the layers exempt independently.
+/// Keys normalize by trim + ASCII lowercase on every path
+/// in and out, so a persisted set and a live origin always
+/// meet in the same spelling.
+pub(crate) struct SiteExemptions {
+    origins: Mutex<HashSet<String>>,
+}
+
+impl SiteExemptions {
+    pub(crate) fn new() -> Self {
+        Self {
+            origins: Mutex::new(HashSet::new()),
+        }
+    }
+
+    fn key(origin: &str) -> String {
+        origin.trim().to_ascii_lowercase()
+    }
+
+    pub(crate) fn site_exempt(&self, origin: &str) -> bool {
+        let key = Self::key(origin);
+        if key.is_empty() {
+            return false;
+        }
+        self.origins
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&key)
+    }
+
+    /// Flip one origin's exemption; returns the new state
+    /// (`true` = exempt, the layer is off for that site).
+    /// An empty origin never exempts; at the cap, a new
+    /// origin does not exempt either (removing one always
+    /// works).
+    pub(crate) fn toggle_site_exemption(&self, origin: &str) -> bool {
+        let key = Self::key(origin);
+        if key.is_empty() {
+            return false;
+        }
+        let mut set = self
+            .origins
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if set.remove(&key) || set.len() >= MAX_SITE_EXEMPTIONS {
+            false
+        } else {
+            set.insert(key);
+            true
+        }
+    }
+
+    /// The exempt origins, sorted for deterministic
+    /// persistence.
+    pub(crate) fn exempt_origins(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .origins
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .cloned()
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// Replace the set wholesale (state restore). Entries
+    /// normalize like live origins, empties drop, and the
+    /// cap bounds what a persisted file can install.
+    pub(crate) fn set_exempt_origins(&self, origins: Vec<String>) {
+        let mut set = HashSet::new();
+        for origin in origins {
+            let key = Self::key(&origin);
+            if key.is_empty() || set.len() >= MAX_SITE_EXEMPTIONS {
+                continue;
+            }
+            set.insert(key);
+        }
+        *self
+            .origins
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = set;
+    }
+}
+
 /// Runtime state shared between the app and every content
 /// WebView's request handler. Handlers read it lock-cheaply and
 /// never wait on compilation: until the engine lands (and
@@ -4285,10 +4495,19 @@ pub struct ShieldRuntime {
     log_sample_left: Mutex<usize>,
     prune_log_left: Mutex<usize>,
     /// Per-tab page state for party/`domain=` context and the
-    /// main-frame determination: the last committed URL and the
+    /// main-frame determination: the last committed URL, the
     /// last main-frame navigation target (from NavigationStarting,
-    /// which WebView2 raises for the main frame only).
-    page_urls: Mutex<HashMap<u64, (String, String)>>,
+    /// which WebView2 raises for the main frame only), and
+    /// whether that target is still LIVE (its navigation in
+    /// flight). The live flag is what lets Lite's provisional
+    /// watch exemption read the pending target without a stale
+    /// target exempting a page the tab already left: commit/SPA
+    /// adoption syncs pending to committed and clears it, and a
+    /// failed or download-swallowed navigation settles it.
+    page_urls: Mutex<HashMap<u64, (String, String, bool)>>,
+    /// Origins where the Shield stands down for the page
+    /// (per-site exemption; persisted by the app).
+    exempt: SiteExemptions,
 }
 
 impl Default for ShieldRuntime {
@@ -4308,7 +4527,29 @@ impl ShieldRuntime {
             log_sample_left: Mutex::new(SHIELD_LOG_SAMPLE),
             prune_log_left: Mutex::new(SHIELD_PRUNE_LOG_SAMPLE),
             page_urls: Mutex::new(HashMap::new()),
+            exempt: SiteExemptions::new(),
         }
+    }
+
+    /// Is the Shield exempt (off) for this page origin?
+    pub fn site_exempt(&self, origin: &str) -> bool {
+        self.exempt.site_exempt(origin)
+    }
+
+    /// Flip this origin's Shield exemption; returns the
+    /// new state (`true` = exempt/off for that site).
+    pub fn toggle_site_exemption(&self, origin: &str) -> bool {
+        self.exempt.toggle_site_exemption(origin)
+    }
+
+    /// The Shield-exempt origins, sorted, for persistence.
+    pub fn exempt_origins(&self) -> Vec<String> {
+        self.exempt.exempt_origins()
+    }
+
+    /// Restore the Shield-exempt origins from persistence.
+    pub fn set_exempt_origins(&self, origins: Vec<String>) {
+        self.exempt.set_exempt_origins(origins)
     }
 
     pub fn install(&self, engine: ShieldEngine, script: String) {
@@ -4385,12 +4626,18 @@ impl ShieldRuntime {
             .map_or(0, |m| m.get(&tab).copied().unwrap_or(0))
     }
 
+    /// Record a committed/adopted page URL. Pending syncs to
+    /// it and stops being live: the navigation it named has
+    /// landed (or an SPA route superseded it), so no stale
+    /// target may keep speaking for the page.
     pub fn set_page_url(&self, tab: u64, committed: &str) {
         if let Ok(mut map) = self.page_urls.lock() {
             let e = map
                 .entry(tab)
-                .or_insert_with(|| (String::new(), String::new()));
+                .or_insert_with(|| (String::new(), String::new(), false));
             e.0 = committed.to_string();
+            e.1 = committed.to_string();
+            e.2 = false;
         }
     }
 
@@ -4398,8 +4645,22 @@ impl ShieldRuntime {
         if let Ok(mut map) = self.page_urls.lock() {
             let e = map
                 .entry(tab)
-                .or_insert_with(|| (String::new(), String::new()));
+                .or_insert_with(|| (String::new(), String::new(), false));
             e.1 = url.to_string();
+            e.2 = true;
+        }
+    }
+
+    /// The pending target's navigation ended without a commit
+    /// (failed/refused, or swallowed as a download): it stops
+    /// being live, so it no longer speaks for the page. The
+    /// URL itself stays for the main-frame determination,
+    /// which must never lose the last target mid-flight.
+    pub fn settle_pending_main(&self, tab: u64) {
+        if let Ok(mut map) = self.page_urls.lock() {
+            if let Some(e) = map.get_mut(&tab) {
+                e.2 = false;
+            }
         }
     }
 
@@ -4407,8 +4668,24 @@ impl ShieldRuntime {
     pub fn page_state(&self, tab: u64) -> (String, String) {
         self.page_urls.lock().map_or_else(
             |_| (String::new(), String::new()),
-            |m| m.get(&tab).cloned().unwrap_or_default(),
+            |m| {
+                m.get(&tab)
+                    .map(|(c, p, _)| (c.clone(), p.clone()))
+                    .unwrap_or_default()
+            },
         )
+    }
+
+    /// Is this tab's page watch-shaped right now (committed,
+    /// or a live pending target)? Lite's provisional
+    /// exemption fact; see
+    /// `core::lite::effective_page_watch_shaped`.
+    pub fn page_watch_shaped(&self, tab: u64) -> bool {
+        self.page_urls.lock().is_ok_and(|m| {
+            m.get(&tab).is_some_and(|(committed, pending, live)| {
+                crate::core::lite::effective_page_watch_shaped(committed, pending, *live)
+            })
+        })
     }
 
     pub fn forget_tab(&self, tab: u64) {
@@ -4418,5 +4695,208 @@ impl ShieldRuntime {
         if let Ok(mut map) = self.per_tab.lock() {
             map.remove(&tab);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn engine(list: &str) -> ShieldEngine {
+        ShieldEngine::compile(&[list])
+    }
+
+    #[test]
+    fn page_state_pending_liveness_follows_the_navigation() {
+        // Lite's provisional watch fact rides this state:
+        // a live pending watch target exempts before commit,
+        // commit/SPA adoption syncs pending to the page the
+        // tab is on, and a settled (failed/download) target
+        // stops speaking for the page.
+        let rt = ShieldRuntime::new(true);
+        let home = "https://www.youtube.com/";
+        let watch = "https://www.youtube.com/watch?v=AAA";
+        rt.set_page_url(1, home);
+        assert!(!rt.page_watch_shaped(1));
+        // NavigationStarting to a watch page: live pending.
+        rt.set_pending_main(1, watch);
+        assert!(rt.page_watch_shaped(1), "in-flight watch target");
+        assert_eq!(rt.page_state(1), (home.to_string(), watch.to_string()));
+        // Commit adoption syncs both halves.
+        rt.set_page_url(1, watch);
+        assert!(rt.page_watch_shaped(1));
+        assert_eq!(rt.page_state(1), (watch.to_string(), watch.to_string()));
+        // SPA route back home: adoption syncs, exemption ends
+        // with the dying page — no stale pending watch.
+        rt.set_page_url(1, home);
+        assert!(!rt.page_watch_shaped(1), "SPA home adoption");
+        // A watch navigation that fails settles: the home
+        // page that stayed is not exempt.
+        rt.set_pending_main(1, watch);
+        assert!(rt.page_watch_shaped(1));
+        rt.settle_pending_main(1);
+        assert!(!rt.page_watch_shaped(1), "settled failed navigation");
+        // The settled target URL remains for the main-frame
+        // determination.
+        assert_eq!(rt.page_state(1).1, watch);
+        // Unknown tab: no exemption.
+        assert!(!rt.page_watch_shaped(99));
+    }
+
+    #[test]
+    fn removeparam_strips_when_query_present_and_skips_without() {
+        let e = engine("||tracker.example^$removeparam=utm_source");
+        let page = "https://news.example/";
+        assert_eq!(
+            e.rewritten_url(
+                "https://tracker.example/p?utm_source=x&id=7",
+                page,
+                ResourceType::Document,
+                Some("GET"),
+            ),
+            Some("https://tracker.example/p?id=7".to_string()),
+            "query present: the strip still happens"
+        );
+        assert_eq!(
+            e.rewritten_url(
+                "https://tracker.example/p",
+                page,
+                ResourceType::Document,
+                Some("GET"),
+            ),
+            None,
+            "no query: nothing to strip"
+        );
+        assert_eq!(
+            e.rewritten_url(
+                "https://tracker.example/p#frag?utm_source=x",
+                page,
+                ResourceType::Document,
+                Some("GET"),
+            ),
+            None,
+            "a ? inside the fragment is not a query"
+        );
+    }
+
+    #[test]
+    fn pattern_matching_reads_only_the_capped_prefix() {
+        let page = "https://news.example/";
+        // Anchored rule matching within the cap blocks even
+        // when the URL runs far past it.
+        let e = engine("||ads.example.com/banner-ad.js");
+        let long_tail = format!(
+            "https://ads.example.com/banner-ad.js?x={}",
+            "a".repeat(GENERIC_SCAN_CAP * 2)
+        );
+        assert!(e.decide(&long_tail, page, ResourceType::Script).is_block());
+        // The same anchored match lying wholly past the cap
+        // does not fire (fail-open), and neither does a
+        // generic needle past the cap.
+        let past_cap = format!(
+            "https://ads.example.com/{}/banner-ad.js",
+            "a".repeat(GENERIC_SCAN_CAP)
+        );
+        assert!(!e.decide(&past_cap, page, ResourceType::Script).is_block());
+        let e = engine("/banner-ad.");
+        assert!(!e
+            .decide(
+                &past_cap.replace("ads.example.com", "cdn.example"),
+                page,
+                ResourceType::Script
+            )
+            .is_block());
+        // Always-candidate rule (literal too short for the
+        // needle index): same cap.
+        let e = engine("*ad*");
+        assert!(e
+            .decide("https://cdn.example/ad", page, ResourceType::Script)
+            .is_block());
+        let past = format!("https://cdn.example/{}/ad", "x".repeat(GENERIC_SCAN_CAP));
+        assert!(!e.decide(&past, page, ResourceType::Script).is_block());
+    }
+
+    #[test]
+    fn cap_boundary_is_not_a_fake_string_end() {
+        // The capped prefix ends exactly after `/track`; the
+        // real URL continues with a non-separator. Neither an
+        // end-anchored pattern nor a trailing separator may
+        // treat the cap boundary as the string's end.
+        let page = "https://news.example/";
+        let head = "https://cdn.example/";
+        let pad = GENERIC_SCAN_CAP - head.len() - "/track".len();
+        let url = format!("{head}{}/trackmore", "a".repeat(pad));
+        assert_eq!(url.len(), GENERIC_SCAN_CAP + 4);
+        for rule in ["/track|", "/track^"] {
+            let e = engine(rule);
+            assert!(
+                !e.decide(&url, page, ResourceType::Script).is_block(),
+                "{rule} must not match at the cap boundary"
+            );
+            // The same rule on a URL that really ends there
+            // still matches.
+            assert!(e
+                .decide("https://cdn.example/track", page, ResourceType::Script)
+                .is_block());
+        }
+    }
+
+    #[test]
+    fn include_expansion_caps_fail_the_expansion_whole() {
+        let resolve = |name: &str| -> Option<String> { Some(format!("||{name}.example^\n")) };
+        let parent = "||main.example^\n!#include a.txt\n!#include b.txt\n";
+        // Under both caps: expands.
+        let out =
+            expand_includes_capped(parent, &resolve, 4096, 8).expect("under the caps expands");
+        assert_eq!(out.resolved, 2);
+        // Byte cap below the expanded size: fails whole.
+        assert!(expand_includes_capped(parent, &resolve, 32, 8).is_none());
+        // Include-count cap below the directive count: fails
+        // whole, before resolving past the cap.
+        assert!(expand_includes_capped(parent, &resolve, 4096, 1).is_none());
+        // The default-capped entry point still expands.
+        assert!(expand_includes(parent, &resolve).is_some());
+        // Branching growth is bounded by the byte cap even
+        // when every sublist is small: many repeats of one
+        // sibling cannot expand past it.
+        let many = "!#include a.txt\n".repeat(100);
+        assert!(expand_includes_capped(&many, &resolve, 512, MAX_INCLUDE_COUNT).is_none());
+    }
+
+    #[test]
+    fn site_exemptions_toggle_persist_and_stay_independent() {
+        let shield = ShieldRuntime::new(true);
+        let lite = crate::core::lite::LiteRuntime::new(true);
+        let origin = "https://news.example";
+        assert!(!shield.site_exempt(origin));
+        assert!(shield.toggle_site_exemption(origin), "now exempt/off");
+        assert!(shield.site_exempt(origin));
+        assert!(!lite.site_exempt(origin), "layers exempt independently");
+        assert!(!shield.toggle_site_exemption(origin), "back on");
+        assert!(!shield.site_exempt(origin));
+        // Persistence round-trip: sorted, normalized,
+        // empties and duplicates dropped.
+        shield.set_exempt_origins(vec![
+            "https://b.example".to_string(),
+            " HTTPS://A.EXAMPLE ".to_string(),
+            "https://b.example".to_string(),
+            String::new(),
+        ]);
+        assert_eq!(
+            shield.exempt_origins(),
+            vec![
+                "https://a.example".to_string(),
+                "https://b.example".to_string()
+            ]
+        );
+        assert!(shield.site_exempt("https://a.example"));
+        // Lite's twin behaves the same on its own set.
+        assert!(lite.toggle_site_exemption(origin));
+        assert_eq!(lite.exempt_origins(), vec![origin.to_string()]);
+        lite.set_exempt_origins(Vec::new());
+        assert!(!lite.site_exempt(origin));
+        // An empty origin never exempts.
+        assert!(!shield.toggle_site_exemption(""));
+        assert!(!shield.site_exempt(""));
     }
 }

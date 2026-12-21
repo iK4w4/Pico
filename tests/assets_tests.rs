@@ -113,7 +113,7 @@ fn assembled_pages_carry_the_display_version_and_no_stale_literal() {
         assert!(
             !template.contains(DISPLAY_VERSION),
             "{name} template carries DISPLAY_VERSION ({DISPLAY_VERSION}) as a literal — \
-             it must hold only the token (03-F6)"
+             it must hold only the token"
         );
     }
 }
@@ -1144,8 +1144,9 @@ fn palette_purity_no_old_hexes() {
 /// mark, icon buttons on hover, the filter/teleport/palette
 /// buttons in their active state, the picker cards, the
 /// start page's primary cards on hover, the
-/// savings band's tiles on hover, and the Downloads
-/// button while its panel is open. Resting surfaces never
+/// savings band's tiles on hover, the Downloads
+/// button while its panel is open, and the 0.44 surfaces'
+/// hover/focus/latch states. Resting surfaces never
 /// glow (that would kill the material).
 #[test]
 fn glow_lives_only_at_the_approved_sites() {
@@ -1192,9 +1193,14 @@ fn glow_lives_only_at_the_approved_sites() {
     // above and nothing else. (The generated theme blocks
     // DEFINE --glow; they never reference var(--glow).)
     let total = style.matches("var(--glow").count() + start.matches("var(--glow").count();
+    // 26 chrome + 1 start: the original set plus the 0.44
+    // surfaces' hover/focus/latch glows (find bar, tab search,
+    // site panel latches + zoom stepper, permission prompt,
+    // zoom indicator, site button) — the .nbtn pattern, still
+    // never a resting surface.
     assert_eq!(
-        total, 17,
-        "glow reference count drifted from the approved set (16 chrome + 1 start)"
+        total, 27,
+        "glow reference count drifted from the approved set (26 chrome + 1 start)"
     );
 }
 
@@ -1246,13 +1252,12 @@ fn navbar_clusters_stand_in_order() {
     );
 }
 
-/// Lane C polish pins: the shared sheet carries the [hidden]
-/// guard (02 F1), the palette-dot ring token (01 F13) and the
-/// scrollbar tokens (02 F9); the chrome's three panels share
-/// the extracted .panel base (01 structural) hung at the one
-/// 80px anchor (01 F3).
+/// The shared sheet carries the [hidden] guard, the
+/// palette-dot ring token and the scrollbar tokens; the
+/// chrome's three panels share the extracted .panel base
+/// hung at the one 80px anchor.
 #[test]
-fn lane_c_polish_pins() {
+fn shared_sheet_and_panel_base_pins() {
     assert!(
         SHARED_CSS.contains("[hidden] { display: none !important; }"),
         "the shared sheet must carry the [hidden] guard"
@@ -1289,9 +1294,12 @@ fn lane_c_polish_pins() {
 #[test]
 fn round3_strip_and_chrome_pins() {
     let style = chrome_style_block();
+    // The strip owns the middle space (flex: 1 1 auto): a
+    // shrink-to-fit strip sizes from tab CONTENT, not the
+    // 200px flex-basis, and squeezed every tab to ~129px.
     assert!(
-        rule_body(&style, "#tabstrip").contains("flex: 0 1 auto"),
-        "#tabstrip must be shrink-to-fit (flex: 0 1 auto)"
+        rule_body(&style, "#tabstrip").contains("flex: 1 1 auto"),
+        "#tabstrip must own the middle space (flex: 1 1 auto) so tabs keep their 200px basis"
     );
     assert!(
         rule_body(&style, ".tab {").contains("flex: 0 1 200px"),
@@ -1370,4 +1378,169 @@ fn injected_page_scripts_parse_under_node() {
             String::from_utf8_lossy(&out.stderr)
         );
     }
+}
+
+/// The chrome keydown handler must test the SHIFT variants of a
+/// Ctrl chord BEFORE the plain one, or the plain branch swallows
+/// them. `Ctrl+Shift+W` (close window) and `Ctrl+Shift+R`
+/// (reader) sat AFTER their plain `Ctrl+W` / `Ctrl+R` branches
+/// in the same `else if` chain, so they were dead code in
+/// chrome focus — the browser closed a tab instead of the
+/// window and reloaded instead of entering reader mode.
+/// (`Ctrl+Shift+O` already preceded `Ctrl+O`.) Plain branches
+/// refuse Shift/Alt and Shift branches refuse Alt, matching
+/// the content-focus forwarder's exact-chord semantics, so an
+/// AltGr keystroke (Ctrl+Alt on some layouts) can never fire a
+/// chord while typing. This test pins the ordering and the
+/// refusals so a future edit cannot re-break them.
+#[test]
+fn chrome_chords_test_shift_before_plain() {
+    let html = assemble_chrome_html();
+    let pos = |needle: &str| {
+        html.find(needle)
+            .unwrap_or_else(|| panic!("{needle} missing from chrome html"))
+    };
+    // Ctrl+Shift+W must be tested before Ctrl+W.
+    assert!(
+        pos("ev.shiftKey && !ev.altKey && (ev.key === \"w\" || ev.key === \"W\")")
+            < pos("!ev.shiftKey && !ev.altKey && (ev.key === \"w\" || ev.key === \"W\")"),
+        "Ctrl+Shift+W must precede Ctrl+W or it is shadowed"
+    );
+    // Ctrl+Shift+O must be tested before Ctrl+O.
+    assert!(
+        pos("ev.shiftKey && !ev.altKey && (ev.key === \"o\" || ev.key === \"O\")")
+            < pos("!ev.shiftKey && !ev.altKey && (ev.key === \"o\" || ev.key === \"O\")"),
+        "Ctrl+Shift+O must precede Ctrl+O or it is shadowed"
+    );
+    // Ctrl+Shift+R must be tested before Ctrl+R.
+    assert!(
+        pos("ev.shiftKey && !ev.altKey && (ev.key === \"r\" || ev.key === \"R\")")
+            < pos("!ev.shiftKey && !ev.altKey && (ev.key === \"r\" || ev.key === \"R\")"),
+        "Ctrl+Shift+R must precede Ctrl+R or it is shadowed"
+    );
+    // The plain branches must refuse Shift and Alt.
+    for key in ["t", "w", "l", "r", "j", "d", "h", "f", "p", "n", "o", "u"] {
+        let upper = key.to_uppercase();
+        let plain = format!(
+            "!ev.shiftKey && !ev.altKey && (ev.key === \"{key}\" || ev.key === \"{upper}\")"
+        );
+        assert!(
+            html.contains(&plain),
+            "plain Ctrl+{key} branch must refuse Shift/Alt: {plain}"
+        );
+    }
+    // Non-letter plain chords refuse Alt too (Shift stays
+    // allowed where the key value already encodes it: zoom
+    // `+`, digits on layouts that shift for them).
+    for needle in [
+        "!ev.altKey && ev.key === \"Tab\"",
+        "!ev.altKey && (ev.key === \"+\" || ev.key === \"=\")",
+        "!ev.altKey && ev.key === \"-\"",
+        "!ev.altKey && ev.key === \"0\"",
+        "!ev.altKey && ev.key >= \"1\" && ev.key <= \"9\"",
+        "!ev.altKey && ev.key === \"PageDown\"",
+        "!ev.altKey && ev.key === \"PageUp\"",
+        // F11 is the bare key only, as in content focus.
+        "!mod && !ev.shiftKey && !ev.altKey && ev.key === \"F11\"",
+        // Alt+Arrow/Home navigation requires Ctrl NOT down.
+        "ev.altKey && !mod && ev.key === \"ArrowLeft\"",
+        "ev.altKey && !mod && ev.key === \"ArrowRight\"",
+        "ev.altKey && !mod && ev.key === \"Home\"",
+    ] {
+        assert!(html.contains(needle), "chord guard missing: {needle}");
+    }
+}
+
+/// Notice/panel honesty pins: a blocked popup opens only
+/// from the pill click (popup_open), never from the dismiss
+/// verb expiry and panel-open retirement send; successes
+/// render the check, not the warning triangle; the download
+/// toast click opens Downloads as its title says; closed
+/// tab-search rows reopen their own entry by id; the site
+/// panel renders an explicit no-site state; the answer row
+/// starts selected; the theme tooltip names the real next
+/// state; permission answers echo the prompt token.
+#[test]
+fn chrome_notice_and_panel_honesty_pins() {
+    let html = assemble_chrome_html();
+    for needle in [
+        "send({ t: \"popup_open\" })",
+        "shellNoticeKind === \"popup\"",
+        "send({ t: \"shell_notice_dismiss\" })",
+        "shellNotice.success",
+        "toast.classList.toggle(\"warn\", !shellNotice.success)",
+        "sendDl({ action: \"open-page\" })",
+        "send({ t: \"reopen_closed_at\", id: t.id })",
+        "No site for this page",
+        "document.getElementById(\"site-clear\").disabled = true",
+        "suggestSel = hasAnswer ? 0 : -1",
+        "s.themePref === \"dark\" ? \"Follow Windows theme\"",
+        "token: permToken",
+        "send({ t: \"view_source\" })",
+        ".tab.pinned.muted .tab-mute",
+        ".dl-row[data-status=\"failed\"] .dl-status { color: var(--warn); }",
+        ".dl-row[data-status=\"done\"] .dl-fill { background: var(--ok); }",
+        "disarmSiteClear",
+    ] {
+        assert!(html.contains(needle), "chrome pin missing: {needle}");
+    }
+    // The dismiss path must not carry the open verb: the
+    // auto-expire timer and panel-open retirement both call
+    // dismissShellNotice(true), and only the click handler
+    // sends popup_open (exactly one send site).
+    assert_eq!(
+        html.matches("popup_open").count(),
+        2,
+        "popup_open: comment + one send"
+    );
+}
+
+/// Destructive confirms: history clear-range, downloads
+/// Clear all and per-row Delete file all arm first and
+/// fire on the second click; a paused/failed row's
+/// unknown-total bar does not pulse.
+#[test]
+fn destructive_confirms_arm_before_firing() {
+    let history = assemble_history_html("{}");
+    for needle in [
+        "id=\"hist-range-clear\"",
+        "Click again to clear ",
+        "pendingRange",
+    ] {
+        assert!(history.contains(needle), "history pin missing: {needle}");
+    }
+    // The select change itself must not post the verb.
+    let change = history
+        .find("hist-range\").addEventListener(\"change\"")
+        .expect("range change handler");
+    let confirm = history[change..]
+        .find("rangeClearEl.addEventListener")
+        .map(|i| change + i)
+        .expect("range confirm handler");
+    let after = &history[change..confirm];
+    assert!(
+        !after.contains("history-clear-range"),
+        "select change must arm, not fire"
+    );
+
+    let downloads = assemble_downloads_html("{}");
+    for needle in [
+        "Click again to clear all",
+        "clearAllArmed",
+        ".dlp-fill.unknown",
+        "armedDeleteId",
+        "dl-delete-file",
+    ] {
+        assert!(
+            downloads.contains(needle),
+            "downloads pin missing: {needle}"
+        );
+    }
+    // Indeterminate pulses only while bytes can move.
+    assert!(
+        downloads.contains(
+            "fillIndet: w === null && (task.status === \"downloading\" || task.status === \"queued\")"
+        ),
+        "indeterminate must stop for paused/failed"
+    );
 }

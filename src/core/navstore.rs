@@ -132,11 +132,17 @@ pub struct Suggestion {
     pub kind: SuggestionKind,
 }
 
-/// One deletion tombstone the canonical key of an
-/// entry the user deleted, and when (ms since the Unix
-/// epoch). Tombstones are what make a deletion survive
-/// [`merge_nav_stores`]: the merge is a union, so
-/// without them a second process holding the
+/// One deletion tombstone: the SHA-256 hex digest of
+/// the canonical key of an entry the user deleted, and
+/// when (ms since the Unix epoch). The digest, never
+/// the key itself — a tombstone outlives the entry it
+/// deletes, and storing the canonical key would keep a
+/// deleted URL (path and query included) readable in
+/// `nav.json` until the cap pruned it. The merge only
+/// ever compares keys for equality, which the digest
+/// preserves. Tombstones are what make a deletion
+/// survive [`merge_nav_stores`]: the merge is a union,
+/// so without them a second process holding the
 /// pre-deletion snapshot resurrects every
 /// cleared/removed entry on its next save.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -148,6 +154,66 @@ pub struct Tombstone {
 /// Hard cap on persisted tombstones; past it the
 /// oldest (by `at_ms`) are pruned.
 pub const MAX_TOMBSTONES: usize = 512;
+
+/// One time-range history clear ("last hour", "last
+/// day", …): history entries whose `last_visited`
+/// falls in `[from_ms, to_ms]` were deleted at
+/// `to_ms`. The record is what makes the deletion
+/// survive a merge with a stale second window — the
+/// union would otherwise resurrect every cleared
+/// entry. It is deliberately NOT a set of per-entry
+/// tombstones: tombstones are shared with bookmarks
+/// (a tombstoned key drops the bookmark too) and
+/// capped, so stamping one per cleared entry would
+/// silently delete bookmarks for recently-visited
+/// pages and, past the cap, advance the tombstone
+/// floor over entries that were never cleared. A
+/// range record touches history only, and an entry
+/// re-visited after `to_ms` survives, as it should.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryClearRange {
+    pub from_ms: u64,
+    pub to_ms: u64,
+}
+
+/// Hard cap on persisted clear ranges; normalization
+/// merges overlaps, so this only binds on crafted
+/// files or years of range clears.
+pub const MAX_HISTORY_CLEAR_RANGES: usize = 32;
+
+/// Normalize clear ranges in place: drop empty
+/// (`from_ms > to_ms`) and watermark-covered ranges,
+/// sort, merge overlapping/adjacent, cap at
+/// [`MAX_HISTORY_CLEAR_RANGES`] keeping the newest.
+fn normalize_history_clear_ranges(ranges: &mut Vec<HistoryClearRange>, cleared_at: u64) {
+    ranges.retain(|r| r.from_ms <= r.to_ms && r.to_ms > cleared_at);
+    ranges.sort_by(|a, b| {
+        a.from_ms
+            .cmp(&b.from_ms)
+            .then_with(|| a.to_ms.cmp(&b.to_ms))
+    });
+    let mut merged: Vec<HistoryClearRange> = Vec::with_capacity(ranges.len());
+    for r in ranges.drain(..) {
+        match merged.last_mut() {
+            Some(last) if r.from_ms <= last.to_ms.saturating_add(1) => {
+                last.to_ms = last.to_ms.max(r.to_ms);
+            }
+            _ => merged.push(r),
+        }
+    }
+    if merged.len() > MAX_HISTORY_CLEAR_RANGES {
+        merged.drain(..merged.len() - MAX_HISTORY_CLEAR_RANGES);
+    }
+    *ranges = merged;
+}
+
+/// Was a visit at `last_visited` deleted by one of
+/// these range clears?
+fn in_cleared_range(ranges: &[HistoryClearRange], last_visited: u64) -> bool {
+    ranges
+        .iter()
+        .any(|r| r.from_ms <= last_visited && last_visited <= r.to_ms)
+}
 
 /// The whole store. `bookmarks` is kept most-recently-
 /// added first; `history` most-recently-visited first.
@@ -175,6 +241,13 @@ pub struct NavStore {
     /// side's floor is treated as deleted and dropped.
     #[serde(default)]
     pub tombstone_floor_ms: u64,
+    /// Time-range history clears (see
+    /// [`HistoryClearRange`]). Serde-defaulted, so a
+    /// store written before ranges existed loads with
+    /// none, and an older Pico reading this file
+    /// ignores the unknown field.
+    #[serde(default)]
+    pub history_cleared_ranges: Vec<HistoryClearRange>,
 }
 
 impl Default for NavStore {
@@ -186,27 +259,80 @@ impl Default for NavStore {
             history_cleared_at: 0,
             tombstones: Vec::new(),
             tombstone_floor_ms: 0,
+            history_cleared_ranges: Vec::new(),
         }
     }
 }
 
-/// Normalize a tombstone list in place: dedupe by key
-/// keeping the max `at_ms`, sort by (`at_ms`, key) so
-/// two runs agree, and cap at [`MAX_TOMBSTONES`]
-/// pruning the oldest by `at_ms`. Returns the largest
-/// `at_ms` the cap pruned (0 when nothing was pruned),
-/// so the caller can advance its persisted
-/// `tombstone_floor_ms`: the pruned records are gone,
-/// but the floor keeps their deletion horizon
-/// enforceable in a later merge.
-fn prune_tombstones(tombstones: &mut Vec<Tombstone>) -> u64 {
-    let mut deduped: Vec<Tombstone> = Vec::with_capacity(tombstones.len());
-    for t in tombstones.drain(..) {
-        match deduped.iter_mut().find(|x| x.key == t.key) {
-            Some(existing) => existing.at_ms = existing.at_ms.max(t.at_ms),
-            None => deduped.push(t),
-        }
+/// The stored form of a tombstone key: the SHA-256 hex
+/// digest of the canonical key.
+fn tombstone_key_hash(canonical_key: &str) -> String {
+    crate::core::sha256::sha256_hex(canonical_key.as_bytes())
+}
+
+/// Is this stored tombstone key already a digest (64
+/// lowercase hex chars)? A canonical key never has
+/// that shape — it carries a scheme or a path — so the
+/// shape alone tells a current tombstone from a legacy
+/// plaintext one.
+fn is_tombstone_hash(stored: &str) -> bool {
+    stored.len() == 64
+        && stored
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Normalize one stored tombstone key to its digest: a
+/// current digest passes through, a legacy plaintext
+/// canonical key (written before tombstones hashed)
+/// hashes in place, so an old file migrates on load
+/// and its deletions keep suppressing their entries.
+fn normalized_tombstone_key(stored: &str) -> String {
+    if is_tombstone_hash(stored) {
+        stored.to_string()
+    } else {
+        tombstone_key_hash(stored)
     }
+}
+
+/// Normalize a tombstone list in place: legacy
+/// plaintext keys hash (see [`normalized_tombstone_key`]),
+/// dedupe by key keeping the max `at_ms`, sort by
+/// (`at_ms`, key) so two runs agree, and cap at
+/// [`MAX_TOMBSTONES`] pruning the oldest by `at_ms`.
+/// Returns the largest `at_ms` the cap pruned (0 when
+/// nothing was pruned), so the caller can advance its
+/// persisted `tombstone_floor_ms`: the pruned records
+/// are gone, but the floor keeps their deletion horizon
+/// enforceable in a later merge.
+///
+/// The work is bounded before it starts: a list longer
+/// than a sane multiple of the cap truncates to its
+/// last entries first (a well-formed list sorts
+/// ascending, so the tail is the newest deletions —
+/// the ones the cap keeps anyway), and dedupe runs
+/// through a hash map, so a crafted file holding
+/// hundreds of thousands of tombstones cannot hang
+/// startup in a quadratic scan. For any list within
+/// the bound the output is exact: same dedupe, same
+/// order, same cap, same pruned floor.
+fn prune_tombstones(tombstones: &mut Vec<Tombstone>) -> u64 {
+    const PRUNE_INPUT_CAP: usize = MAX_TOMBSTONES * 8;
+    if tombstones.len() > PRUNE_INPUT_CAP {
+        let excess = tombstones.len() - PRUNE_INPUT_CAP;
+        tombstones.drain(..excess);
+    }
+    let mut by_key: std::collections::HashMap<String, u64> =
+        std::collections::HashMap::with_capacity(tombstones.len());
+    for t in tombstones.drain(..) {
+        let key = normalized_tombstone_key(&t.key);
+        let slot = by_key.entry(key).or_insert(t.at_ms);
+        *slot = (*slot).max(t.at_ms);
+    }
+    let mut deduped: Vec<Tombstone> = by_key
+        .into_iter()
+        .map(|(key, at_ms)| Tombstone { key, at_ms })
+        .collect();
     deduped.sort_by(|a, b| a.at_ms.cmp(&b.at_ms).then_with(|| a.key.cmp(&b.key)));
     let mut pruned_max = 0u64;
     if deduped.len() > MAX_TOMBSTONES {
@@ -443,7 +569,7 @@ pub struct PendingVisit {
 
 /// One flushed candidate, ready to record:
 /// the URL and whether its navigation was typed /
-/// picked from the address bar (the R2 signal, stashed
+/// picked from the address bar (the typed signal, stashed
 /// at candidate time because the verdict and the flush
 /// paths run long after the address bar was submitted).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -691,7 +817,7 @@ fn verdict_is_error_visit(success: bool, http_status: i32) -> bool {
 /// score    = ceil(visits * points / sampled) + typed_visits * 100
 /// ```
 ///
-/// The typed term is R2's flat bonus (The reference model
+/// The typed term is a flat bonus (the reference model
 /// weights a typed visit ×20 a link visit; the count of typed
 /// visits is what Pico stores, so the bonus is per typed visit
 /// at the base weight). Ordering ties break on `last_visited`
@@ -748,6 +874,7 @@ impl NavStore {
         // max `at_ms`.
         let pruned_floor = prune_tombstones(&mut self.tombstones);
         self.tombstone_floor_ms = self.tombstone_floor_ms.max(pruned_floor);
+        normalize_history_clear_ranges(&mut self.history_cleared_ranges, self.history_cleared_at);
         let tombstone_at: std::collections::HashMap<&str, u64> = self
             .tombstones
             .iter()
@@ -762,7 +889,7 @@ impl NavStore {
                 continue;
             }
             let key = canonical_nav_key(&b.url);
-            if let Some(&at) = tombstone_at.get(key.as_str()) {
+            if let Some(&at) = tombstone_at.get(tombstone_key_hash(&key).as_str()) {
                 if b.added_at.min(now_ms) <= at {
                     continue;
                 }
@@ -804,13 +931,17 @@ impl NavStore {
                     .drain(..e.recent_visits.len() - MAX_RECENT_VISITS);
             }
             // A history entry survives
-            // only when visited after the clear watermark
-            // AND after its tombstone (when one exists).
+            // only when visited after the clear watermark,
+            // outside every range clear, AND after its
+            // tombstone (when one exists).
             if e.last_visited <= self.history_cleared_at {
                 continue;
             }
+            if in_cleared_range(&self.history_cleared_ranges, e.last_visited) {
+                continue;
+            }
             let key = canonical_nav_key(&e.url);
-            if let Some(&at) = tombstone_at.get(key.as_str()) {
+            if let Some(&at) = tombstone_at.get(tombstone_key_hash(&key).as_str()) {
                 if e.last_visited <= at {
                     continue;
                 }
@@ -844,7 +975,7 @@ impl NavStore {
     /// the victim set is a total, deterministic function of the
     /// store and `now_ms`. A bookmarked page's HISTORY entry
     /// may prune — the bookmark itself is a separate record and
-    /// always survives (R5).
+    /// always survives.
     fn prune_history(&mut self, now_ms: u64) {
         if self.history.len() <= MAX_HISTORY {
             return;
@@ -898,15 +1029,26 @@ impl NavStore {
             .collect()
     }
 
-    /// Record a deletion tombstone for `key` at
-    /// `now_ms`: deduped by
-    /// key keeping the max `at_ms`, capped by
-    /// [`prune_tombstones`].
+    /// Record a deletion tombstone for the canonical
+    /// `key` at `now_ms`: stored as the key's digest,
+    /// deduped by digest keeping the max `at_ms`,
+    /// capped by [`prune_tombstones`]. A legacy
+    /// plaintext tombstone for the same key counts as
+    /// the same record (the prune below hashes it, and
+    /// the dedupe there keeps the max stamp).
     fn push_tombstone(&mut self, key: &str, now_ms: u64) {
-        match self.tombstones.iter_mut().find(|t| t.key == key) {
-            Some(existing) => existing.at_ms = existing.at_ms.max(now_ms),
+        let hash = tombstone_key_hash(key);
+        match self
+            .tombstones
+            .iter_mut()
+            .find(|t| t.key == hash || t.key == key)
+        {
+            Some(existing) => {
+                existing.key = hash;
+                existing.at_ms = existing.at_ms.max(now_ms);
+            }
             None => self.tombstones.push(Tombstone {
-                key: key.to_string(),
+                key: hash,
                 at_ms: now_ms,
             }),
         }
@@ -922,8 +1064,9 @@ impl NavStore {
     /// describes a deletion this action cannot know it
     /// postdates.
     fn drop_tombstone(&mut self, key: &str, now_ms: u64) {
+        let hash = tombstone_key_hash(key);
         self.tombstones
-            .retain(|t| !(t.key == key && t.at_ms <= now_ms));
+            .retain(|t| !((t.key == hash || t.key == key) && t.at_ms <= now_ms));
     }
 
     /// Toggle one URL's bookmark. Returns the NEW state (`true`
@@ -981,6 +1124,64 @@ impl NavStore {
         true
     }
 
+    /// Import a batch of bookmarks (file order, as parsed
+    /// by `core::bookmarkio`) as one block at the front of
+    /// the list, PRESERVING file order inside the block.
+    /// Importing item by item through `toggle_bookmark`
+    /// inserted each at index 0, reversing the file, and
+    /// stamped the whole batch with one millisecond — and
+    /// since `sanitized` re-sorts by `added_at`, a shared
+    /// stamp re-ordered the block alphabetically on the
+    /// next load. Here each accepted entry gets its own
+    /// stamp, descending along file order from `now_ms`,
+    /// so the block's order survives that sort exactly.
+    /// The same gates as a single add apply per item:
+    /// recordable URLs only (secret-bearing ones are
+    /// refused), duplicates against the store and within
+    /// the batch are skipped, and the cap stops the batch
+    /// — entries past it are not added. Returns how many
+    /// were added.
+    pub fn import_bookmarks(&mut self, incoming: &[(String, String)], now_ms: u64) -> usize {
+        let mut keys: std::collections::HashSet<String> = self
+            .bookmarks
+            .iter()
+            .map(|b| canonical_nav_key(&b.url))
+            .collect();
+        let mut block: Vec<Bookmark> = Vec::new();
+        for (url, title) in incoming {
+            if self.bookmarks.len() + block.len() >= MAX_BOOKMARKS {
+                break;
+            }
+            if !is_recordable_url(url) {
+                continue;
+            }
+            let key = canonical_nav_key(url);
+            if !keys.insert(key.clone()) {
+                continue;
+            }
+            // Importing is a fresh action — it supersedes
+            // any deletion of the key.
+            self.drop_tombstone(&key, now_ms);
+            let mut title = clean_title(title);
+            if title.is_empty() {
+                title = fallback_title(url);
+            }
+            block.push(Bookmark {
+                url: url.clone(),
+                title,
+                // Distinct stamps, descending along file
+                // order: the first file entry is the
+                // block's newest, so the newest-first sort
+                // reproduces file order.
+                added_at: now_ms.saturating_sub(block.len() as u64),
+            });
+        }
+        let added = block.len();
+        block.extend(std::mem::take(&mut self.bookmarks));
+        self.bookmarks = block;
+        added
+    }
+
     /// A tombstone is pushed only when an entry was actually
     /// removed: a remove that matched nothing (a toggle's
     /// probe, a stale UI row) must not suppress another
@@ -1015,7 +1216,7 @@ impl NavStore {
         self.record_visit_full(url, title, now_ms, false, None)
     }
 
-    /// The hidden rule (R3): an entry whose visits ALL carried
+    /// The hidden rule: an entry whose visits ALL carried
     /// an HTTP error status is `unproven` — shown in history,
     /// skipped by suggestions; the first non-error visit proves
     /// it. A `None` verdict counts as proven (the
@@ -1033,7 +1234,7 @@ impl NavStore {
         self.record_visit_inner(url, title, now_ms, typed, verdict, false)
     }
 
-    /// (flow B): a verdict-less FLUSH record (tab close, app
+    /// A verdict-less FLUSH record (tab close, app
     /// close, next-navigation CommitStart). Unlike a
     /// verdict-confirmed record, a flush record must respect the
     /// `history_cleared_at` watermark: when the caller knows the
@@ -1119,7 +1320,7 @@ impl NavStore {
                 unproven: error_visit,
             },
         );
-        // Cap: prune by value (R6), never a blind tail
+        // Cap: prune by value, never a blind tail
         // truncate.
         self.prune_history(now_ms);
         true
@@ -1152,7 +1353,7 @@ impl NavStore {
     }
 
     /// Remove one history entry AND tombstone its
-    /// canonical key at `now_ms` (see `remove_bookmark` for the timestamp
+    /// canonical key's digest at `now_ms` (see `remove_bookmark` for the timestamp
     /// pattern and the only-on-actual-removal rule).
     pub fn remove_history(&mut self, url: &str, now_ms: u64) -> bool {
         let key = canonical_nav_key(url);
@@ -1178,6 +1379,42 @@ impl NavStore {
     pub fn clear_history(&mut self, now_ms: u64) {
         self.history.clear();
         self.history_cleared_at = now_ms;
+        // The watermark now covers every range that
+        // ended at or before it.
+        normalize_history_clear_ranges(&mut self.history_cleared_ranges, now_ms);
+    }
+
+    /// Clear every history entry visited at or after
+    /// `cutoff_ms` (the "last hour/day/week/month"
+    /// ranges) and record the cleared interval, so a
+    /// merge with another window's pre-clear snapshot
+    /// cannot resurrect them. Returns how many entries
+    /// were removed. The interval is recorded even
+    /// when nothing was removed locally — a stale
+    /// window may still hold entries inside it.
+    ///
+    /// The shell's range-clear used to `retain` on
+    /// `nav.history` directly, which recorded nothing
+    /// — a second Pico window still holding the old
+    /// store would merge the cleared entries straight
+    /// back in. Per-entry tombstones are the wrong
+    /// record here (see [`HistoryClearRange`]): they
+    /// are shared with bookmarks and capped.
+    pub fn clear_history_range(&mut self, cutoff_ms: u64, now_ms: u64) -> usize {
+        let before = self.history.len();
+        self.history.retain(|e| e.last_visited < cutoff_ms);
+        let removed = before - self.history.len();
+        if cutoff_ms <= now_ms {
+            self.history_cleared_ranges.push(HistoryClearRange {
+                from_ms: cutoff_ms,
+                to_ms: now_ms,
+            });
+            normalize_history_clear_ranges(
+                &mut self.history_cleared_ranges,
+                self.history_cleared_at,
+            );
+        }
+        removed
     }
 
     /// The most recent `n` history entries (the store is
@@ -1247,7 +1484,7 @@ impl NavStore {
             .map(|e| (e, frecency_score(e, now_ms)))
             .collect();
         hist.sort_by(|(a, a_score), (b, b_score)| {
-            // R2: the comparator principle —
+            // The comparator principle —
             // has-been-typed beats never-typed, ahead of
             // the frecency order itself.
             (b.typed_visits > 0)
@@ -1288,28 +1525,48 @@ pub enum NavLoadOutcome {
     Corrupt(String),
 }
 
+/// Parse a nav file's text. The parse is per-entry
+/// tolerant — one malformed entry drops, the rest of
+/// the store survives — but a JSON object carrying NONE
+/// of the known nav fields is not a nav store at all:
+/// it reads as corrupt (and quarantines) instead of as
+/// an empty store a first save would silently write
+/// over. Every file a Pico writes carries the fields,
+/// so the gate only ever refuses foreign JSON.
 fn parse_nav(text: &str) -> Option<NavStore> {
-    if let Ok(store) = serde_json::from_str::<NavStore>(text) {
-        return Some(store);
-    }
+    const KNOWN_FIELDS: [&str; 7] = [
+        "version",
+        "bookmarks",
+        "history",
+        "history_cleared_at",
+        "tombstones",
+        "tombstone_floor_ms",
+        "history_cleared_ranges",
+    ];
     let value: serde_json::Value = serde_json::from_str(text).ok()?;
-    let obj = value.as_object()?;
+    let mut obj = match value {
+        serde_json::Value::Object(obj) => obj,
+        _ => return None,
+    };
+    if !KNOWN_FIELDS.iter().any(|field| obj.contains_key(*field)) {
+        return None;
+    }
     let mut store = NavStore::default();
     if let Some(v) = obj.get("version").and_then(serde_json::Value::as_u64) {
         // A version past u32 is from no Pico; read it as the
         // newest possible so it is never mistaken for an old one.
         store.version = u32::try_from(v).unwrap_or(u32::MAX);
     }
-    if let Some(arr) = obj.get("bookmarks").and_then(|v| v.as_array()) {
+    if let Some(serde_json::Value::Array(arr)) = obj.remove("bookmarks") {
         store.bookmarks = arr
-            .iter()
-            .filter_map(|e| serde_json::from_value::<Bookmark>(e.clone()).ok())
+            .into_iter()
+            .filter_map(|e| serde_json::from_value::<Bookmark>(e).ok())
             .collect();
     }
-    if let Some(arr) = obj.get("history").and_then(|v| v.as_array()) {
+    if let Some(serde_json::Value::Array(arr)) = obj.remove("history") {
         store.history = arr
-            .iter()
-            .filter_map(|e| serde_json::from_value::<HistoryEntry>(e.clone()).ok())
+            .into_iter()
+            .filter_map(|e| serde_json::from_value::<HistoryEntry>(e).ok())
             .collect();
     }
     // The deletion record rides the
@@ -1322,10 +1579,10 @@ fn parse_nav(text: &str) -> Option<NavStore> {
     {
         store.history_cleared_at = v;
     }
-    if let Some(arr) = obj.get("tombstones").and_then(|v| v.as_array()) {
+    if let Some(serde_json::Value::Array(arr)) = obj.remove("tombstones") {
         store.tombstones = arr
-            .iter()
-            .filter_map(|e| serde_json::from_value::<Tombstone>(e.clone()).ok())
+            .into_iter()
+            .filter_map(|e| serde_json::from_value::<Tombstone>(e).ok())
             .collect();
     }
     // The prune floor rides the tolerant parse too, for
@@ -1335,6 +1592,15 @@ fn parse_nav(text: &str) -> Option<NavStore> {
         .and_then(serde_json::Value::as_u64)
     {
         store.tombstone_floor_ms = v;
+    }
+    // Range clears ride the tolerant parse too — losing
+    // them on load would resurrect the cleared interval
+    // on the next merge.
+    if let Some(serde_json::Value::Array(arr)) = obj.remove("history_cleared_ranges") {
+        store.history_cleared_ranges = arr
+            .into_iter()
+            .filter_map(|e| serde_json::from_value::<HistoryClearRange>(e).ok())
+            .collect();
     }
     Some(store)
 }
@@ -1410,16 +1676,27 @@ fn clean_stale_temps(path: &Path, now_ms: u64) {
     }
 }
 
-/// Returns the recovered store; the temp is renamed onto the
-/// real path (best-effort — the store is returned either way,
-/// and the next save rewrites the file properly).
+/// Returns the recovered store; the temp is promoted
+/// onto the real path through the durable replace
+/// (best-effort — the store is returned either way, and
+/// the next save rewrites the file properly). A temp
+/// past the size cap is skipped from its metadata,
+/// before any read: the recovery path holds the same
+/// bound the main load does, so a huge planted or
+/// crashed temp is never read whole into memory.
 fn recover_from_temp(path: &Path, now_ms: u64) -> Option<NavStore> {
     for temp in temp_siblings(path) {
+        match std::fs::metadata(&temp) {
+            Ok(meta) if meta.len() > MAX_NAV_BYTES => continue,
+            Ok(_) => {}
+            Err(_) => continue,
+        }
         let Ok(text) = std::fs::read_to_string(&temp) else {
             continue;
         };
         if let Some(store) = parse_nav(&text) {
-            let _ = std::fs::rename(&temp, path);
+            clear_readonly(path);
+            let _ = crate::core::persist::durable_replace(&temp, path);
             return Some(store.sanitized(now_ms));
         }
     }
@@ -1594,6 +1871,14 @@ pub fn merge_nav_stores(ours: &NavStore, disk: &NavStore) -> NavStore {
         true
     });
     out.history_cleared_at = ours.history_cleared_at.max(disk.history_cleared_at);
+    // Range clears union like tombstones do: a range
+    // recorded by either window deletes its interval
+    // from the merged history (history only — bookmarks
+    // are never touched by a range).
+    let mut ranges = out.history_cleared_ranges.clone();
+    ranges.extend(disk.history_cleared_ranges.iter().copied());
+    normalize_history_clear_ranges(&mut ranges, out.history_cleared_at);
+    out.history_cleared_ranges = ranges;
     out.tombstone_floor_ms = ours.tombstone_floor_ms.max(disk.tombstone_floor_ms);
     let mut tombstones = out.tombstones.clone();
     tombstones.extend(disk.tombstones.iter().cloned());
@@ -1606,15 +1891,20 @@ pub fn merge_nav_stores(ours: &NavStore, disk: &NavStore) -> NavStore {
         .map(|t| (t.key.as_str(), t.at_ms))
         .collect();
     let cleared_at = out.history_cleared_at;
+    // Tombstone keys compare as digests (the prune
+    // above hashes any legacy plaintext record from
+    // either side), so each entry hashes its canonical
+    // key for the lookup.
     out.history.retain(|e| {
         e.last_visited > cleared_at
+            && !in_cleared_range(&out.history_cleared_ranges, e.last_visited)
             && tombstone_at
-                .get(canonical_nav_key(&e.url).as_str())
+                .get(tombstone_key_hash(&canonical_nav_key(&e.url)).as_str())
                 .is_none_or(|&at| e.last_visited > at)
     });
     out.bookmarks.retain(|b| {
         tombstone_at
-            .get(canonical_nav_key(&b.url).as_str())
+            .get(tombstone_key_hash(&canonical_nav_key(&b.url)).as_str())
             .is_none_or(|&at| b.added_at > at)
     });
     out
@@ -1935,6 +2225,7 @@ mod tests {
             history_cleared_at: 0,
             tombstones: Vec::new(),
             tombstone_floor_ms: 0,
+            history_cleared_ranges: Vec::new(),
             bookmarks: vec![
                 Bookmark {
                     url: "https://shop.example/list?country_code=US".into(),
@@ -2102,7 +2393,7 @@ mod tests {
             .chain(std::iter::once(NOW))
             .collect();
         assert_eq!(frecency_score(&sampled, NOW), 1919);
-        // The typed bonus (R2): +100 per typed visit.
+        // The typed bonus: +100 per typed visit.
         let mut typed = e(3, 0);
         typed.typed_visits = 2;
         assert_eq!(frecency_score(&typed, NOW), 500);
@@ -2145,7 +2436,7 @@ mod tests {
     }
 
     #[test]
-    fn lane_d_f3_scratch_matches_reference_verdicts() {
+    fn scratch_matcher_matches_reference_verdicts() {
         // The scratch matcher must agree with the original
         // per-entry matcher on every shape, including the
         // Greek final-sigma lowering `to_lowercase` applies.
@@ -2179,6 +2470,7 @@ mod tests {
             history_cleared_at: 0,
             tombstones: Vec::new(),
             tombstone_floor_ms: 0,
+            history_cleared_ranges: Vec::new(),
             bookmarks: vec![
                 Bookmark {
                     url: "pico://start".into(),
@@ -2381,7 +2673,11 @@ mod tests {
         s.record_visit("https://b.example/", "B", NOW - 2000);
         assert!(s.remove_history("https://a.example/", NOW - 1000));
         assert_eq!(s.tombstones.len(), 1);
-        assert_eq!(s.tombstones[0].key, canonical_nav_key("https://a.example/"));
+        assert_eq!(
+            s.tombstones[0].key,
+            tombstone_key_hash(&canonical_nav_key("https://a.example/")),
+            "the tombstone stores the key's digest, never the URL"
+        );
         assert_eq!(s.tombstones[0].at_ms, NOW - 1000);
         // A remove that matches nothing pushes nothing.
         assert!(!s.remove_history("https://absent.example/", NOW));
@@ -2529,7 +2825,7 @@ mod tests {
             s.record_visit("https://clicked.example/", "Clicked", NOW - 1000);
         }
         // …and a once-typed page: typed-ness wins the
-        // tier (the comparator principle, R2).
+        // tier (the comparator principle).
         assert!(s.record_visit_full(
             "https://typed.example/",
             "Typed",
@@ -2553,7 +2849,7 @@ mod tests {
         }
         assert_eq!(s.bookmarks.len(), MAX_BOOKMARKS);
         // At the cap the new bookmark is refused and —
-        // the R5 point — the OLDEST bookmark survives.
+        // the point — the OLDEST bookmark survives.
         assert!(!s.toggle_bookmark("https://overflow.example/", "X", NOW + 10_000));
         assert_eq!(s.bookmarks.len(), MAX_BOOKMARKS);
         assert!(
@@ -2572,6 +2868,97 @@ mod tests {
             });
         }
         assert_eq!(big.sanitized(NOW).bookmarks.len(), MAX_BOOKMARKS + 5);
+    }
+
+    #[test]
+    fn import_bookmarks_preserves_file_order_with_distinct_stamps() {
+        let mut s = NavStore::default();
+        s.toggle_bookmark("https://existing.example/", "Existing", NOW - 10_000);
+        // File order is deliberately not alphabetical: a
+        // shared stamp would let the sanitizer's sort
+        // reorder the block by URL on the next load.
+        let incoming: Vec<(String, String)> = [
+            ("https://zeta.example/", "Zeta"),
+            ("https://alpha.example/", "Alpha"),
+            ("https://mid.example/", "Mid"),
+        ]
+        .iter()
+        .map(|(u, t)| (u.to_string(), t.to_string()))
+        .collect();
+        assert_eq!(s.import_bookmarks(&incoming, NOW), 3);
+        let urls: Vec<&str> = s.bookmarks.iter().map(|b| b.url.as_str()).collect();
+        assert_eq!(
+            urls,
+            [
+                "https://zeta.example/",
+                "https://alpha.example/",
+                "https://mid.example/",
+                "https://existing.example/",
+            ],
+            "the imported block leads, in file order"
+        );
+        let stamps: Vec<u64> = s.bookmarks[..3].iter().map(|b| b.added_at).collect();
+        assert_eq!(stamps, [NOW, NOW - 1, NOW - 2], "distinct stamps");
+        // The order survives a save/load round through the
+        // sanitizer's newest-first sort.
+        let loaded = s.clone().sanitized(NOW);
+        let urls: Vec<&str> = loaded.bookmarks.iter().map(|b| b.url.as_str()).collect();
+        assert_eq!(
+            urls,
+            [
+                "https://zeta.example/",
+                "https://alpha.example/",
+                "https://mid.example/",
+                "https://existing.example/",
+            ]
+        );
+    }
+
+    #[test]
+    fn import_bookmarks_skips_dupes_secrets_and_respects_the_cap() {
+        let mut s = NavStore::default();
+        s.toggle_bookmark("https://have.example/", "Have", NOW - 10_000);
+        let incoming: Vec<(String, String)> = [
+            ("https://have.example/", "Dupe of store"),
+            ("https://new.example/", "New"),
+            ("https://new.example/", "Dupe in batch"),
+            ("https://secret.example/?access_token=abc", "Secret"),
+            ("javascript:alert(1)", "Not recordable"),
+        ]
+        .iter()
+        .map(|(u, t)| (u.to_string(), t.to_string()))
+        .collect();
+        assert_eq!(
+            s.import_bookmarks(&incoming, NOW),
+            1,
+            "only the new one lands"
+        );
+        assert_eq!(s.bookmarks.len(), 2);
+        assert_eq!(s.bookmarks[0].url, "https://new.example/");
+        // At the cap the batch adds nothing and prunes
+        // nothing; one slot free admits exactly the first
+        // file entry.
+        let mut full = NavStore::default();
+        for i in 0..MAX_BOOKMARKS {
+            full.bookmarks.push(Bookmark {
+                url: format!("https://f{i}.example/"),
+                title: "F".into(),
+                added_at: NOW - i as u64,
+            });
+        }
+        let two: Vec<(String, String)> = [
+            ("https://one.example/", "One"),
+            ("https://two.example/", "Two"),
+        ]
+        .iter()
+        .map(|(u, t)| (u.to_string(), t.to_string()))
+        .collect();
+        assert_eq!(full.import_bookmarks(&two, NOW), 0);
+        assert_eq!(full.bookmarks.len(), MAX_BOOKMARKS);
+        full.bookmarks.pop();
+        assert_eq!(full.import_bookmarks(&two, NOW), 1);
+        assert_eq!(full.bookmarks[0].url, "https://one.example/");
+        assert_eq!(full.bookmarks.len(), MAX_BOOKMARKS);
     }
 
     #[test]
@@ -2687,6 +3074,183 @@ mod tests {
     }
 
     #[test]
+    fn deletion_tombstones_store_no_plaintext_url() {
+        let mut s = NavStore::default();
+        let secretish = "https://vault.example/private/report?view=full";
+        s.record_visit(secretish, "Report", NOW - 1000);
+        s.toggle_bookmark(secretish, "Report", NOW - 900);
+        assert!(s.remove_history(secretish, NOW - 800));
+        assert!(s.remove_bookmark(secretish, NOW - 700));
+        assert_eq!(s.tombstones.len(), 1, "one key, one tombstone");
+        assert!(is_tombstone_hash(&s.tombstones[0].key));
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(
+            !json.contains("vault.example"),
+            "no plaintext host survives deletion: {json}"
+        );
+        assert!(
+            !json.contains("/private/report"),
+            "no plaintext path survives deletion: {json}"
+        );
+    }
+
+    #[test]
+    fn legacy_plaintext_tombstone_migrates_and_still_suppresses() {
+        // A pre-hashing file: the tombstone key is the
+        // canonical URL itself, and a stale copy of the
+        // entry rides along. Load (sanitize) hashes the
+        // tombstone and the entry stays deleted; a merge
+        // against another stale copy keeps it deleted.
+        let dir =
+            std::env::temp_dir().join(format!("pico-navstore-legacy-tomb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("nav.json");
+        std::fs::write(
+            &path,
+            r#"{"version":2,"bookmarks":[{"url":"https://gone.example/page","title":"Gone","added_at":1000}],"history":[{"url":"https://gone.example/page","title":"Gone","last_visited":1000,"visits":3}],"tombstones":[{"key":"https://gone.example/page","at_ms":2000}]}"#,
+        )
+        .unwrap();
+        let loaded = match load_from_checked(&path, NOW) {
+            NavLoadOutcome::Loaded(loaded) => *loaded,
+            other => panic!("expected Loaded, got {other:?}"),
+        };
+        assert!(
+            loaded.history.is_empty(),
+            "the legacy tombstone suppresses history"
+        );
+        assert!(
+            loaded.bookmarks.is_empty(),
+            "the legacy tombstone suppresses bookmarks"
+        );
+        assert_eq!(loaded.tombstones.len(), 1);
+        assert!(
+            is_tombstone_hash(&loaded.tombstones[0].key),
+            "the plaintext key hashed during sanitization"
+        );
+        let json = serde_json::to_string(&loaded).unwrap();
+        assert!(
+            !json.contains("gone.example"),
+            "no plaintext after migration: {json}"
+        );
+        // Merge: a stale peer still holding the entry
+        // cannot resurrect it.
+        let mut stale = NavStore::default();
+        stale.record_visit("https://gone.example/page", "Gone", 1000);
+        let merged = merge_nav_stores(&stale, &loaded);
+        assert!(
+            merged.history.is_empty(),
+            "the migrated tombstone wins the merge"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unknown_json_object_is_corrupt_not_an_empty_store() {
+        assert!(parse_nav(r#"{"x":1}"#).is_none());
+        assert!(parse_nav("{}").is_none());
+        assert!(parse_nav("[]").is_none());
+        // Any one known field makes it a nav store,
+        // however empty.
+        assert!(parse_nav(r#"{"version":2}"#).is_some());
+        assert!(parse_nav(r#"{"history":[]}"#).is_some());
+        // Through the loader: foreign JSON quarantines
+        // instead of loading as empty history.
+        let dir =
+            std::env::temp_dir().join(format!("pico-navstore-foreign-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("nav.json");
+        std::fs::write(&path, r#"{"x":1}"#).unwrap();
+        assert!(matches!(
+            load_from_checked(&path, NOW),
+            NavLoadOutcome::Corrupt(_)
+        ));
+        assert!(!path.exists(), "the foreign file moved to quarantine");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("nav.json.corrupt")).unwrap(),
+            r#"{"x":1}"#
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oversized_temp_is_not_recovered_and_complete_temp_promotes() {
+        let dir = std::env::temp_dir().join(format!("pico-navstore-temp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("nav.json");
+        // Oversized temp: skipped from metadata, never
+        // read, never promoted.
+        let mut big = String::from(r#"{"version":2,"history":[]}"#);
+        big.push_str(&" ".repeat((MAX_NAV_BYTES as usize) + 16));
+        std::fs::write(dir.join("nav.json.4242.tmp"), big).unwrap();
+        assert_eq!(load_from_checked(&path, NOW), NavLoadOutcome::Missing);
+        assert!(!path.exists(), "the oversized temp did not promote");
+        let _ = std::fs::remove_file(dir.join("nav.json.4242.tmp"));
+        // Complete temp: recovered and promoted onto
+        // the real path (the temp becomes the file).
+        std::fs::write(
+            dir.join("nav.json.4242.tmp"),
+            r#"{"version":2,"history":[{"url":"https://a.example/","title":"A","last_visited":1000,"visits":1}]}"#,
+        )
+        .unwrap();
+        match load_from_checked(&path, NOW) {
+            NavLoadOutcome::Loaded(loaded) => assert_eq!(loaded.history.len(), 1),
+            other => panic!("expected temp recovery, got {other:?}"),
+        }
+        assert!(path.exists(), "the recovered temp promoted to nav.json");
+        assert!(
+            !dir.join("nav.json.4242.tmp").exists(),
+            "promotion moved the temp, not copied it"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_tombstones_bounds_a_crafted_oversized_list() {
+        // 50k distinct tombstones, ascending: the prune
+        // completes (hash-map dedupe, bounded input)
+        // and caps exactly — the newest MAX_TOMBSTONES
+        // survive and the floor is the largest pruned
+        // stamp.
+        let mut tombstones: Vec<Tombstone> = (0..50_000u64)
+            .map(|i| Tombstone {
+                key: tombstone_key_hash(&format!("https://d{i}.example/")),
+                at_ms: i,
+            })
+            .collect();
+        let floor = prune_tombstones(&mut tombstones);
+        assert_eq!(tombstones.len(), MAX_TOMBSTONES);
+        assert_eq!(
+            tombstones.first().map(|t| t.at_ms),
+            Some(50_000 - MAX_TOMBSTONES as u64)
+        );
+        assert_eq!(tombstones.last().map(|t| t.at_ms), Some(49_999));
+        assert_eq!(floor, 50_000 - MAX_TOMBSTONES as u64 - 1);
+        // Duplicates within the bound dedupe to the max
+        // stamp, exact semantics.
+        let mut dupes = vec![
+            Tombstone {
+                key: tombstone_key_hash("https://a.example/"),
+                at_ms: 10,
+            },
+            Tombstone {
+                key: tombstone_key_hash("https://b.example/"),
+                at_ms: 20,
+            },
+            Tombstone {
+                key: tombstone_key_hash("https://a.example/"),
+                at_ms: 30,
+            },
+        ];
+        assert_eq!(prune_tombstones(&mut dupes), 0);
+        assert_eq!(dupes.len(), 2);
+        assert_eq!(dupes[0].at_ms, 20);
+        assert_eq!(dupes[1].at_ms, 30);
+    }
+
+    #[test]
     fn remaster_pruned_tombstone_floor_blocks_resurrection() {
         // The persisted floor must still stop the merge from
         // resurrecting the entry.
@@ -2709,7 +3273,7 @@ mod tests {
             !live
                 .tombstones
                 .iter()
-                .any(|t| t.key == canonical_nav_key(victim)),
+                .any(|t| t.key == tombstone_key_hash(&canonical_nav_key(victim))),
             "the victim's tombstone scrolled out of the cap"
         );
         assert!(

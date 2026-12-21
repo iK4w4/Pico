@@ -9,7 +9,13 @@
 //!    the user chose to watch plays (see `filterpipe` and the
 //!    play-gate runtime for the chosen-video model); hover
 //!    previews and every other unsolicited playback stay dead,
-//!    and thumbnail/poster images stay Lite-blocked.
+//!    and thumbnail/poster images stay Lite-blocked. A
+//!    watch-shaped page is itself the watch intent: its
+//!    media/stream bytes are provisionally exempt before any
+//!    designation report lands (MSE players fetch segments
+//!    ahead of play(), and an empty-200 answer can kill the
+//!    player for that load), while the play gate still
+//!    guarantees exactly one element actually plays.
 //! 2. Local is sacred: a page that is loopback or Pico-internal
 //!    renders completely untouched, and so does any request to a
 //!    loopback/internal origin — the user's dev pages are never
@@ -23,7 +29,7 @@
 //! The decision function is pure; the tiny runtime (flag +
 //! counter) mirrors the Shield's shape.
 
-use crate::core::shield::ResourceType;
+use crate::core::shield::{ResourceType, SiteExemptions};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -159,6 +165,23 @@ pub fn is_watch_shaped_url(url: &str) -> bool {
         .any(|seg| WATCH_PATH_SEGMENTS.contains(&seg.to_ascii_lowercase().as_str()))
 }
 
+/// Is this tab's page watch-shaped right now, for the
+/// provisional exemption? The committed URL says what page
+/// the tab is on; a LIVE pending main-frame target (a
+/// navigation in flight, recorded synchronously at
+/// NavigationStarting) says what page it is becoming —
+/// segment fetches can race ahead of the event loop's
+/// commit adoption, so either one being watch-shaped
+/// grants the exemption. The pending half counts only
+/// while live: the runtime syncs pending to committed on
+/// every commit/SPA adoption and settles it on a failed or
+/// download-swallowed navigation, so leaving a watch page
+/// (full navigation or SPA route) cannot leave a stale
+/// exemption behind the dying page.
+pub fn effective_page_watch_shaped(committed: &str, pending: &str, pending_live: bool) -> bool {
+    is_watch_shaped_url(committed) || (pending_live && is_watch_shaped_url(pending))
+}
+
 /// The identity of a watch-shaped URL, for chosen-flag
 /// survival across same-document URL changes:
 /// the path, plus the video id — the `v` query
@@ -167,9 +190,11 @@ pub fn is_watch_shaped_url(url: &str) -> bool {
 /// presentation, not which video the page is), else the
 /// whole query string (path-id sites carry the id in the
 /// path already, and an unrecognized query shape is treated
-/// as part of the identity: churn then clears, which is the
-/// safe direction — a watch-shaped page is exempt by shape
-/// whether or not the flag stands). The fragment is never
+/// as part of the identity: churn then clears the
+/// designation, which is the safe direction — the gate
+/// re-designates under the new identity while the
+/// watch-shaped page's provisional exemption keeps its
+/// bytes flowing). The fragment is never
 /// part of the identity. `None` for URLs that are not
 /// watch-shaped.
 pub fn watch_identity(url: &str) -> Option<String> {
@@ -247,6 +272,10 @@ pub struct LiteRuntime {
     /// in one session, not to the profile.
     chosen_tabs: Mutex<HashSet<u64>>,
     chosen_log_left: Mutex<usize>,
+    /// Origins where Lite stands down for the page
+    /// (per-site exemption; persisted by the app,
+    /// independent of the Shield's set).
+    exempt: SiteExemptions,
 }
 
 impl LiteRuntime {
@@ -257,7 +286,29 @@ impl LiteRuntime {
             log_sample_left: Mutex::new(LITE_LOG_SAMPLE),
             chosen_tabs: Mutex::new(HashSet::new()),
             chosen_log_left: Mutex::new(LITE_LOG_SAMPLE),
+            exempt: SiteExemptions::new(),
         }
+    }
+
+    /// Is Lite exempt (off) for this page origin?
+    pub fn site_exempt(&self, origin: &str) -> bool {
+        self.exempt.site_exempt(origin)
+    }
+
+    /// Flip this origin's Lite exemption; returns the new
+    /// state (`true` = exempt/off for that site).
+    pub fn toggle_site_exemption(&self, origin: &str) -> bool {
+        self.exempt.toggle_site_exemption(origin)
+    }
+
+    /// The Lite-exempt origins, sorted, for persistence.
+    pub fn exempt_origins(&self) -> Vec<String> {
+        self.exempt.exempt_origins()
+    }
+
+    /// Restore the Lite-exempt origins from persistence.
+    pub fn set_exempt_origins(&self, origins: Vec<String>) {
+        self.exempt.set_exempt_origins(origins)
     }
 
     /// Record a tab's chosen-video designation. Returns true
@@ -455,6 +506,27 @@ mod tests {
         }
         // …and a real path in front of such a query still is.
         assert!(is_watch_shaped_url("https://site.example/watch?next=/feed"));
+    }
+
+    #[test]
+    fn effective_watch_shape_reads_committed_or_live_pending() {
+        let watch = "https://www.youtube.com/watch?v=AAA";
+        let home = "https://www.youtube.com/";
+        // Committed watch page: exempt, whatever pending says.
+        assert!(effective_page_watch_shaped(watch, home, true));
+        assert!(effective_page_watch_shaped(watch, "", false));
+        // Home committed, watch navigation in flight: the
+        // pending target grants it before commit adoption.
+        assert!(effective_page_watch_shaped(home, watch, true));
+        // The same target settled (failed/refused/download):
+        // no stale exemption on the page that stayed.
+        assert!(!effective_page_watch_shaped(home, watch, false));
+        // Leaving watch for home: once the home page commits
+        // (pending synced to it), nothing is exempt.
+        assert!(!effective_page_watch_shaped(home, home, false));
+        assert!(!effective_page_watch_shaped(home, home, true));
+        // Nothing known yet.
+        assert!(!effective_page_watch_shaped("", "", false));
     }
 
     #[test]

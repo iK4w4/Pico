@@ -320,7 +320,7 @@ fn pin_gate_and_reveal_wiring_exists() {
 #[test]
 fn pin_recovery_and_watchdog_wiring_exists() {
     let src = app_src();
-    // G1/R1: handlers registered, recovery decided by core.
+    // Handlers registered, recovery decided by core.
     assert!(
         src.contains("fn attach_process_failed("),
         "ProcessFailed attach exists"
@@ -357,7 +357,7 @@ fn pin_recovery_and_watchdog_wiring_exists() {
         src.contains("controller.NotifyParentWindowPositionChanged()"),
         "the controller notification is called"
     );
-    // 02 G4/R4: the watchdog is armed from activation and
+    // The watchdog is armed from activation and
     // decided by core's pure predicate.
     assert!(
         src.contains("fn arm_reveal_watchdog(&mut self, tab: u64)"),
@@ -367,7 +367,7 @@ fn pin_recovery_and_watchdog_wiring_exists() {
         src.contains("visibility::reveal_watchdog_fires("),
         "the watchdog verdict is core's pure decision"
     );
-    // 02 G3/R2: the AppUserModelID is set at startup.
+    // The AppUserModelID is set at startup.
     assert!(
         src.contains("SetCurrentProcessExplicitAppUserModelID"),
         "the explicit AppUserModelID is set"

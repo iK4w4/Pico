@@ -115,6 +115,19 @@ pub(super) fn attach_downloads_shortcut(view: &WebView, proxy: EventLoopProxy<Us
                         }
                         // Ctrl held reads as a negative i16 (the
                         // high bit is the "down" bit).
+                        // F11 needs no Ctrl: the fullscreen
+                        // chord is the bare key, exact (no
+                        // Shift/Alt/Ctrl).
+                        if vk == 0x7A
+                            && GetKeyState(i32::from(VK_CONTROL)) >= 0
+                            && GetKeyState(i32::from(VK_SHIFT)) >= 0
+                            && GetKeyState(i32::from(VK_MENU)) >= 0
+                        {
+                            args.SetHandled(true)
+                                .map_err(|e| format!("SetHandled(): {e}"))?;
+                            let _ = proxy.send_event(UserEvent::FullscreenShortcut);
+                            return Ok(());
+                        }
                         if GetKeyState(i32::from(VK_CONTROL)) >= 0 {
                             return Ok(());
                         }
@@ -142,10 +155,36 @@ pub(super) fn attach_downloads_shortcut(view: &WebView, proxy: EventLoopProxy<Us
                             0x44 if !shift_down => UserEvent::BookmarkShortcut,      // VK_D
                             0x21 if shift_down => UserEvent::MoveTabShortcut { dir: -1 }, // VK_PRIOR (PageUp)
                             0x22 if shift_down => UserEvent::MoveTabShortcut { dir: 1 }, // VK_NEXT (PageDown)
+                            0x21 if !shift_down => UserEvent::CycleTabPage { dir: -1 },
+                            0x22 if !shift_down => UserEvent::CycleTabPage { dir: 1 },
                             0x54 if shift_down => UserEvent::ReopenClosedTab, // VK_T (Ctrl+Shift+T)
                             0x54 => UserEvent::NewTabShortcut,                // VK_T (Ctrl+T)
-                            0x57 if !shift_down => UserEvent::CloseTabShortcut, // VK_W
+                            0x57 if shift_down => UserEvent::CloseWindowShortcut, // Ctrl+Shift+W
+                            0x57 => UserEvent::CloseTabShortcut,              // VK_W
                             0x4C if !shift_down => UserEvent::FocusAddressShortcut, // VK_L
+                            0x46 if !shift_down => UserEvent::FindShortcut,   // VK_F
+                            0x50 if !shift_down => UserEvent::PrintShortcut,  // VK_P
+                            0x53 if shift_down => UserEvent::ScreenshotShortcut, // Ctrl+Shift+S
+                            0x41 if shift_down => UserEvent::TabSearchShortcut, // Ctrl+Shift+A
+                            0x4E if !shift_down => UserEvent::NewWindowShortcut, // VK_N
+                            0x4F if shift_down => UserEvent::BookmarksShortcut, // Ctrl+Shift+O
+                            0x4F if !shift_down => UserEvent::OpenFileShortcut, // VK_O
+                            0x52 if shift_down => UserEvent::ReaderShortcut,  // Ctrl+Shift+R
+                            // VK_OEM_PLUS accepts Shift: on a US
+                            // layout Ctrl+Plus IS Ctrl+Shift+=,
+                            // and vetoing Shift let WebView2's
+                            // native accelerator zoom the view
+                            // behind the per-site record's back.
+                            // OEM_MINUS and 0 keep the veto:
+                            // Shift+- is "_" and Shift+0 is ")",
+                            // neither is a zoom chord.
+                            0xBB | 0x6B => UserEvent::ZoomShortcut { dir: 1 }, // VK_OEM_PLUS / NUMPAD+
+                            0xBD | 0x6D if !shift_down => UserEvent::ZoomShortcut { dir: -1 }, // VK_OEM_MINUS / NUMPAD-
+                            0x30 | 0x60 if !shift_down => UserEvent::ZoomShortcut { dir: 0 }, // 0 / NUMPAD0
+                            0x55 if !shift_down => UserEvent::ViewSourceShortcut, // VK_U
+                            0x31..=0x39 if !shift_down => UserEvent::SwitchTabIndex {
+                                index: (vk - 0x31) as usize,
+                            },
                             0x09 => UserEvent::CycleTabShortcut {
                                 dir: if shift_down { -1 } else { 1 },
                             }, // VK_TAB
@@ -1075,6 +1114,7 @@ pub(super) fn attach_shield(
         // function is the per-view wiring point for everything
         // WebView2 tells us about a content view).
         let src_proxy = proxy.clone();
+        let src_runtime = runtime.clone();
         let hist_proxy = proxy.clone();
         let handler = WebResourceRequestedEventHandler::create(Box::new(move |_wv, args| {
             let Some(args) = args else {
@@ -1143,7 +1183,15 @@ pub(super) fn attach_shield(
                         committed
                     };
                     let rtype = pico_core::core::shield::effective_rtype(ctx.0, main_frame);
-                    let page_watch_shaped = pico_core::core::lite::is_watch_shaped_url(&page_url);
+                    // Watch intent reads committed OR live
+                    // pending (the navigation target recorded
+                    // synchronously at NavigationStarting):
+                    // segment fetches race ahead of the event
+                    // loop's commit adoption, and the pending
+                    // half is settled/synced the moment the
+                    // tab leaves, so no stale exemption
+                    // outlives the dying page.
+                    let page_watch_shaped = runtime.page_watch_shaped(tab);
                     let tab_chosen = lite.is_chosen(tab);
                     let facts = pico_core::core::filterpipe::RequestFacts {
                         url: uri.clone(),
@@ -1153,9 +1201,12 @@ pub(super) fn attach_shield(
                         page_watch_shaped,
                         tab_chosen,
                     };
+                    let page_origin = super::origin_of(&facts.page_url).unwrap_or_default();
                     let filter_state = pico_core::core::filterpipe::FilterState {
                         shield_on: runtime.on.load(std::sync::atomic::Ordering::Relaxed),
                         lite_on: lite.on.load(std::sync::atomic::Ordering::Relaxed),
+                        shield_site_off: runtime.site_exempt(&page_origin),
+                        lite_site_off: lite.site_exempt(&page_origin),
                     };
                     let engine = runtime.engine_snapshot();
                     let hit = match pico_core::core::filterpipe::decide(
@@ -1266,9 +1317,16 @@ pub(super) fn attach_shield(
                             let _ = proxy.send_event(UserEvent::LiteBlocked);
                             if log_it {
                                 if let Some(host) = host_of(&uri) {
+                                    // Context flags only (host /
+                                    // type / chosen / watch):
+                                    // enough to tell a preview
+                                    // block from a chosen-video
+                                    // block in the log, never a URL.
                                     crate::log::info(&format!(
-                                        "lite block: tab={tab} host={host} type={}",
-                                        rtype.label()
+                                        "lite block: tab={tab} host={host} type={} chosen={} watch={}",
+                                        rtype.label(),
+                                        facts.tab_chosen,
+                                        facts.page_watch_shaped
                                     ));
                                 }
                             }
@@ -1281,7 +1339,16 @@ pub(super) fn attach_shield(
         }));
         // The handler reads the sender's current Source and
         // forwards it; the event loop feeds it to the tab's URL
-        // reducer.
+        // reducer. It ALSO mirrors the URL into the filter
+        // page-state synchronously, here in the callback:
+        // SourceChanged is the platform's authoritative live
+        // URL (SPA routes included), and segment fetches after
+        // an SPA route to a watch page must not race the event
+        // loop's adoption — the same empty-200 poisoning as a
+        // fresh load, one route later. The mirror is exactly
+        // the value the reducer adopts from the forwarded
+        // event; observer notes (page-controlled) never write
+        // page-state.
         let source_handler =
             webview2_com::SourceChangedEventHandler::create(Box::new(move |sender, _args| {
                 let Some(sender) = sender else {
@@ -1296,10 +1363,11 @@ pub(super) fn attach_shield(
                     if sender.Source(&mut ptr).is_ok() {
                         let url = webview2_com::take_pwstr(ptr);
                         if !url.is_empty() {
-                            let _ = src_proxy.send_event(UserEvent::SourceChanged {
-                                tab,
-                                url: pico_core::core::addr::normalize_pico_url(&url),
-                            });
+                            let url = pico_core::core::addr::normalize_pico_url(&url);
+                            if url.starts_with("http://") || url.starts_with("https://") {
+                                src_runtime.set_page_url(tab, &url);
+                            }
+                            let _ = src_proxy.send_event(UserEvent::SourceChanged { tab, url });
                         }
                     }
                 }
@@ -1341,5 +1409,329 @@ pub(super) fn attach_shield(
     _lite: Arc<LiteRuntime>,
     _stats: Arc<pico_core::core::stats::StatsBook>,
     _proxy: EventLoopProxy<UserEvent>,
+) {
+}
+
+/// Find-in-page count events: the native Find object's
+/// MatchCount/ActiveMatchIndex changes forward to the shell,
+/// which mirrors them into the find bar. Registration failure
+/// (older runtime without ICoreWebView2_28) is logged once and
+/// find falls back to the page-script path.
+#[cfg(windows)]
+pub(super) fn attach_find_counts(view: &WebView, tab: u64, proxy: EventLoopProxy<UserEvent>) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_28;
+    use webview2_com::{
+        FindActiveMatchIndexChangedEventHandler, FindMatchCountChangedEventHandler,
+    };
+    use windows_core::Interface;
+    use wry::WebViewExtWindows;
+
+    let outcome = (|| -> Result<(), String> {
+        let core = view.webview();
+        // SAFETY: cast + getter on the view's live core.
+        let find = unsafe {
+            let core28: ICoreWebView2_28 = core
+                .cast()
+                .map_err(|e| format!("ICoreWebView2_28 cast: {e}"))?;
+            core28.Find().map_err(|e| format!("Find(): {e}"))?
+        };
+        let read_counts =
+            |find: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Find| {
+                let mut count = -1i32;
+                let mut active = -1i32;
+                // SAFETY: plain out-params on the live Find object.
+                unsafe {
+                    let _ = find.MatchCount(&mut count);
+                    let _ = find.ActiveMatchIndex(&mut active);
+                }
+                (i64::from(count), i64::from(active))
+            };
+        let proxy_a = proxy.clone();
+        let handler_a =
+            FindMatchCountChangedEventHandler::create(Box::new(move |sender, _args| {
+                if let Some(find) = sender {
+                    let (count, active) = read_counts(&find);
+                    let _ = proxy_a.send_event(UserEvent::FindCounts { tab, count, active });
+                }
+                Ok(())
+            }));
+        let handler_b =
+            FindActiveMatchIndexChangedEventHandler::create(Box::new(move |sender, _args| {
+                if let Some(find) = sender {
+                    let (count, active) = read_counts(&find);
+                    let _ = proxy.send_event(UserEvent::FindCounts { tab, count, active });
+                }
+                Ok(())
+            }));
+        let mut token_a: i64 = 0;
+        let mut token_b: i64 = 0;
+        // SAFETY: handlers are kept alive by the Find object's
+        // event table once registered.
+        unsafe {
+            find.add_MatchCountChanged(&handler_a, &mut token_a)
+                .map_err(|e| format!("add_MatchCountChanged: {e}"))?;
+            find.add_ActiveMatchIndexChanged(&handler_b, &mut token_b)
+                .map_err(|e| format!("add_ActiveMatchIndexChanged: {e}"))?;
+        }
+        Ok(())
+    })();
+    if let Err(why) = outcome {
+        log::info(&format!(
+            "native find counts unavailable for tab {tab}: {why}"
+        ));
+    }
+}
+
+#[cfg(not(windows))]
+pub(super) fn attach_find_counts(_view: &WebView, _tab: u64, _proxy: EventLoopProxy<UserEvent>) {}
+
+/// HTML5 element fullscreen: when a page element (video)
+/// goes fullscreen, the shell puts the WINDOW fullscreen so
+/// the element truly fills the screen; leaving element
+/// fullscreen restores the window (unless F11 owns it).
+#[cfg(windows)]
+pub(super) fn attach_element_fullscreen(
+    view: &WebView,
+    tab: u64,
+    proxy: EventLoopProxy<UserEvent>,
+) {
+    use webview2_com::ContainsFullScreenElementChangedEventHandler;
+    use wry::WebViewExtWindows;
+
+    let outcome = (|| -> Result<(), String> {
+        let core = view.webview();
+        let handler =
+            ContainsFullScreenElementChangedEventHandler::create(Box::new(move |sender, _args| {
+                if let Some(core) = sender {
+                    let mut on = windows_core::BOOL(0);
+                    // SAFETY: plain out-param on the live core.
+                    let ok = unsafe { core.ContainsFullScreenElement(&mut on) }.is_ok();
+                    if ok {
+                        let _ = proxy.send_event(UserEvent::ElementFullscreen {
+                            tab,
+                            on: on.as_bool(),
+                        });
+                    }
+                }
+                Ok(())
+            }));
+        let mut token: i64 = 0;
+        // SAFETY: handler kept alive by the core's event table.
+        unsafe {
+            core.add_ContainsFullScreenElementChanged(&handler, &mut token)
+                .map_err(|e| format!("add_ContainsFullScreenElementChanged: {e}"))?;
+        }
+        Ok(())
+    })();
+    if let Err(why) = outcome {
+        log::info(&format!(
+            "element fullscreen unavailable for tab {tab}: {why}"
+        ));
+    }
+}
+
+#[cfg(not(windows))]
+pub(super) fn attach_element_fullscreen(
+    _view: &WebView,
+    _tab: u64,
+    _proxy: EventLoopProxy<UserEvent>,
+) {
+}
+
+/// Permission requests: camera, microphone, geolocation and
+/// notifications prompt the user (remembered per origin);
+/// clipboard-read is allowed (paste is a user act);
+/// everything else is denied by default. The handler decides
+/// synchronously for remembered/denied kinds and defers only
+/// for a prompt, holding the deferral in the shell's pending
+/// slot until the user answers.
+#[cfg(windows)]
+pub(super) fn attach_permissions(view: &WebView, tab: u64, proxy: EventLoopProxy<UserEvent>) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_STATE_ALLOW,
+        COREWEBVIEW2_PERMISSION_STATE_DENY,
+    };
+    use webview2_com::PermissionRequestedEventHandler;
+    use wry::WebViewExtWindows;
+
+    let outcome = (|| -> Result<(), String> {
+        let core = view.webview();
+        let handler = PermissionRequestedEventHandler::create(Box::new(move |_sender, args| {
+            let Some(args) = args else {
+                return Ok(());
+            };
+            // SAFETY: args are valid for this synchronous
+            // callback; every getter is documented; failures
+            // deny (the safe default) rather than allow.
+            unsafe {
+                let mut kind = COREWEBVIEW2_PERMISSION_KIND(0);
+                if args.PermissionKind(&mut kind).is_err() {
+                    let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY);
+                    return Ok(());
+                }
+                let mut uri_ptr = windows_core::PWSTR::null();
+                let uri = if args.Uri(&mut uri_ptr).is_ok() {
+                    webview2_com::take_pwstr(uri_ptr)
+                } else {
+                    String::new()
+                };
+                let origin = super::origin_of(&uri).unwrap_or_default();
+                match super::permission_decision(kind.0, &origin) {
+                    super::PermissionDecision::Allow => {
+                        let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_ALLOW);
+                    }
+                    super::PermissionDecision::Deny => {
+                        let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY);
+                    }
+                    super::PermissionDecision::Prompt(label) => match args.GetDeferral() {
+                        Ok(deferral) => {
+                            let token = super::stash_pending_permission(args, deferral);
+                            let _ = proxy.send_event(UserEvent::PermissionRequested {
+                                tab,
+                                origin,
+                                kind: label.to_string(),
+                                token,
+                            });
+                        }
+                        Err(_) => {
+                            let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY);
+                        }
+                    },
+                }
+            }
+            Ok(())
+        }));
+        let mut token: i64 = 0;
+        // SAFETY: handler kept alive by the core's event table.
+        unsafe {
+            core.add_PermissionRequested(&handler, &mut token)
+                .map_err(|e| format!("add_PermissionRequested: {e}"))?;
+        }
+        Ok(())
+    })();
+    if let Err(why) = outcome {
+        log::info(&format!("permissions unavailable for tab {tab}: {why}"));
+    }
+}
+
+#[cfg(not(windows))]
+pub(super) fn attach_permissions(_view: &WebView, _tab: u64, _proxy: EventLoopProxy<UserEvent>) {}
+
+/// New-window requests (window.open, target=_blank): the
+/// raw registration reads IsUserInitiated for the popup
+/// policy and always marks the request handled — WebView2
+/// never spawns its own window; the event arm decides
+/// (gesture opens a tab, non-gesture is blocked with a
+/// notice). The opener relationship is severed by
+/// construction: the new tab is a fresh WebView.
+#[cfg(windows)]
+pub(super) fn attach_new_window(view: &WebView, tab: u64, proxy: EventLoopProxy<UserEvent>) {
+    use webview2_com::NewWindowRequestedEventHandler;
+    use wry::WebViewExtWindows;
+
+    let outcome = (|| -> Result<(), String> {
+        let core = view.webview();
+        let handler = NewWindowRequestedEventHandler::create(Box::new(move |_sender, args| {
+            let Some(args) = args else {
+                return Ok(());
+            };
+            // SAFETY: args valid for this synchronous
+            // callback; SetHandled first so no failure below
+            // can spawn a stock window.
+            unsafe {
+                let _ = args.SetHandled(true);
+                let mut uri_ptr = windows_core::PWSTR::null();
+                if args.Uri(&mut uri_ptr).is_err() {
+                    return Ok(());
+                }
+                let url = webview2_com::take_pwstr(uri_ptr);
+                let mut initiated = windows_core::BOOL(0);
+                let user_initiated =
+                    args.IsUserInitiated(&mut initiated).is_ok() && initiated.as_bool();
+                let _ = proxy.send_event(UserEvent::NewWindow {
+                    tab,
+                    url: pico_core::core::addr::normalize_pico_url(&url),
+                    user_initiated,
+                });
+            }
+            Ok(())
+        }));
+        let mut token: i64 = 0;
+        // SAFETY: handler kept alive by the core's event table.
+        unsafe {
+            core.add_NewWindowRequested(&handler, &mut token)
+                .map_err(|e| format!("add_NewWindowRequested: {e}"))?;
+        }
+        Ok(())
+    })();
+    if let Err(why) = outcome {
+        log::info(&format!(
+            "new-window policy unavailable for tab {tab}: {why}"
+        ));
+    }
+}
+
+#[cfg(not(windows))]
+pub(super) fn attach_new_window(_view: &WebView, _tab: u64, _proxy: EventLoopProxy<UserEvent>) {}
+
+/// Register a document-start script on an EXISTING view, for
+/// its future documents: the same
+/// `AddScriptToExecuteOnDocumentCreated` registration wry
+/// performs at build time for initialization scripts (on
+/// Windows those run in every frame regardless of the
+/// main-only flag, so a late registration is frame-equivalent
+/// to a build-time one). This closes the asymmetry where a
+/// tab built with Lite/Shield off (or before the lists
+/// compiled) only got its document layer pushed at load
+/// finish — after the player had already fetched. The
+/// current document is untouched (callers still evaluate
+/// into it); registration is permanent for the view's life,
+/// so callers register at most once per view and the
+/// runtimes' own disarm flags govern the off state, exactly
+/// as for build-time scripts. The completion is async and
+/// only logs: a failure leaves the load-finish push as the
+/// mitigation, never a broken tab.
+#[cfg(windows)]
+pub(super) fn attach_doc_start_script(view: &WebView, tab: u64, label: &'static str, script: &str) {
+    use webview2_com::AddScriptToExecuteOnDocumentCreatedCompletedHandler;
+    use wry::WebViewExtWindows;
+
+    let outcome = (|| -> Result<(), String> {
+        let core = view.webview();
+        let handler = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(
+            move |result, _script_id| {
+                if let Err(e) = result {
+                    crate::log::info(&format!(
+                        "doc-start {label} registration failed for tab {tab}: {e} \
+                         (load-finish push remains)"
+                    ));
+                }
+                Ok(())
+            },
+        ));
+        let wide: Vec<u16> = script.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: registration call on the view's live core;
+        // the script is a NUL-terminated wide string valid
+        // for the call, and the handler is kept alive by the
+        // core until the completion fires.
+        unsafe {
+            core.AddScriptToExecuteOnDocumentCreated(windows_core::PCWSTR(wide.as_ptr()), &handler)
+                .map_err(|e| format!("AddScriptToExecuteOnDocumentCreated: {e}"))?;
+        }
+        Ok(())
+    })();
+    if let Err(why) = outcome {
+        log::info(&format!(
+            "doc-start {label} unavailable for tab {tab}: {why} (load-finish push remains)"
+        ));
+    }
+}
+
+#[cfg(not(windows))]
+pub(super) fn attach_doc_start_script(
+    _view: &WebView,
+    _tab: u64,
+    _label: &'static str,
+    _script: &str,
 ) {
 }
