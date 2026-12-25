@@ -1357,6 +1357,45 @@ fn cookie_capture_is_allowed_only_for_related_hosts() {
 }
 
 #[test]
+fn cookie_trailing_dot_domain_matches_both_ways() {
+    // `example.com.` is the same host as `example.com`:
+    // a trailing dot on the cookie domain, on the request
+    // host, or on both must not strand the cookie.
+    let dotted = vec![cookie("a", "example.com.", false, false)];
+    assert_eq!(
+        cookie_header(&dotted, "https://example.com/f").as_deref(),
+        Some("a=v")
+    );
+    assert_eq!(
+        cookie_header(&dotted, "https://cdn.example.com./f").as_deref(),
+        Some("a=v")
+    );
+    let plain = vec![cookie("a", "example.com", true, false)];
+    assert_eq!(
+        cookie_header(&plain, "https://example.com./f").as_deref(),
+        Some("a=v"),
+        "host-only cookie rides to the trailing-dot spelling"
+    );
+    // Sanitization stores the domain dot-free.
+    let cleaned = sanitize_cookies(dotted);
+    assert_eq!(cleaned[0].domain, "example.com");
+    // Capture allowance judges the same host alike.
+    assert!(cookie_capture_allowed(
+        "https://example.com./account",
+        "https://example.com/f.zip"
+    ));
+    assert!(cookie_capture_allowed(
+        "https://example.com/account",
+        "https://cdn.example.com./f.zip"
+    ));
+    // The dot does not widen the scope.
+    assert!(!cookie_capture_allowed(
+        "https://example.com./",
+        "https://notexample.com/f.zip"
+    ));
+}
+
+#[test]
 fn strip_url_userinfo_removes_credentials_only() {
     // The task URL was persisted
     // verbatim; an embedded password sat in the task JSON for
@@ -2650,30 +2689,45 @@ fn lock_wait_verdict_breaks_only_an_unmoved_lock_once() {
     use pico_core::core::download::{lock_wait_verdict, LockWaitVerdict};
     let t0 = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
     let t1 = t0 + std::time::Duration::from_secs(1);
-    // Unmoved across the whole wait, never broken yet:
-    // a leftover — break it and retry the claim.
+    // Unmoved across the whole wait AND older than the
+    // 30 s stale horizon: a leftover — break it and
+    // retry the claim.
+    let after_stale = t0 + std::time::Duration::from_secs(31);
     assert_eq!(
-        lock_wait_verdict(Some(t0), Some(t0), false),
+        lock_wait_verdict(Some(t0), Some(t0), false, after_stale),
         LockWaitVerdict::BreakAndRetry
+    );
+    // Unmoved but YOUNG (the waiter merely waited out its
+    // 2 s budget): never break a live holder's lock.
+    let after_wait = t0 + std::time::Duration::from_secs(2);
+    assert_eq!(
+        lock_wait_verdict(Some(t0), Some(t0), false, after_wait),
+        LockWaitVerdict::ProceedUnlocked
+    );
+    // Exactly at the horizon is not past it.
+    let at_stale = t0 + std::time::Duration::from_secs(30);
+    assert_eq!(
+        lock_wait_verdict(Some(t0), Some(t0), false, at_stale),
+        LockWaitVerdict::ProceedUnlocked
     );
     // Already broke one this acquire: no second break.
     assert_eq!(
-        lock_wait_verdict(Some(t0), Some(t0), true),
+        lock_wait_verdict(Some(t0), Some(t0), true, after_stale),
         LockWaitVerdict::ProceedUnlocked
     );
     // The mtime moved: a live claim cycle is in flight.
     assert_eq!(
-        lock_wait_verdict(Some(t0), Some(t1), false),
+        lock_wait_verdict(Some(t0), Some(t1), false, after_stale),
         LockWaitVerdict::ProceedUnlocked
     );
     // Nothing observed (or the file vanished mid-wait):
     // no evidence to break on.
     assert_eq!(
-        lock_wait_verdict(None, Some(t0), false),
+        lock_wait_verdict(None, Some(t0), false, after_stale),
         LockWaitVerdict::ProceedUnlocked
     );
     assert_eq!(
-        lock_wait_verdict(Some(t0), None, false),
+        lock_wait_verdict(Some(t0), None, false, after_stale),
         LockWaitVerdict::ProceedUnlocked
     );
 }

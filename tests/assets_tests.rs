@@ -843,14 +843,46 @@ fn remove_rule(css: &str, selector: &str) -> String {
     format!("{}{}", &css[..at], &css[close + 1..])
 }
 
+/// Cut the `@media (forced-colors: active)` block out of a CSS
+/// text (balanced braces). Inside that query the system has
+/// forced box-shadow to none, so borders and outlines in
+/// system colors are the ONLY way edges, focus and state stay
+/// visible; the shadow-only scans below therefore run on the
+/// CSS outside it, and a dedicated test pins the block itself.
+fn remove_forced_colors(css: &str) -> String {
+    let Some(at) = css.find("@media (forced-colors: active)") else {
+        return css.to_string();
+    };
+    let open = css[at..].find('{').map(|i| at + i).expect("block opens");
+    let mut depth = 0usize;
+    let mut close = None;
+    for (i, ch) in css[open..].char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(open + i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let close = close.expect("forced-colors block closes");
+    format!("{}{}", &css[..at], &css[close + 1..])
+}
+
 /// Every border declaration in the shipped CSS must be the
 /// `none` reset — with ONE allowlisted exception: the loading
 /// spinner's ring (.tab .spin), a functional progress indicator
 /// whose border IS its rendering, removed here by exact
-/// selector before the scan.
+/// selector before the scan. The forced-colors block is cut
+/// first (see remove_forced_colors).
 #[test]
 fn no_border_draws_a_shape_anywhere() {
     for (name, css) in all_css_sources() {
+        let css = remove_forced_colors(&css);
         // Remove the allowlisted spinner rule (exact selector).
         if css.contains(".tab .spin") {
             assert!(
@@ -888,7 +920,9 @@ fn every_box_shadow_references_a_neu_token() {
                 continue;
             }
             checked += 1;
-            if value == "none" {
+            // `none !important` is the print block killing
+            // every shadow on paper; still no shadow.
+            if value == "none" || value == "none !important" {
                 continue;
             }
             for term in value.split(',') {
@@ -912,6 +946,9 @@ fn every_box_shadow_references_a_neu_token() {
 #[test]
 fn focus_treatment_uses_no_outline() {
     for (name, css) in all_css_sources() {
+        // Outside forced colors, where the shadow ring is gone
+        // and an outline is the only focus indicator left.
+        let css = remove_forced_colors(&css);
         for (prop, value) in declarations(&css) {
             if prop == "outline" {
                 assert_eq!(value, "none", "{name}: outline must be none, got '{value}'");
@@ -921,6 +958,282 @@ fn focus_treatment_uses_no_outline() {
                 "{name}: outline-offset is an outline-era leftover"
             );
         }
+    }
+}
+
+/// Windows contrast themes force box-shadow to none, which
+/// would erase every control edge, the focus ring and the
+/// pressed/selected state. The shared sheet and the chrome
+/// must each carry a forced-colors block restoring those
+/// affordances in system colors — and those system colors
+/// must not leak into the normal themes.
+#[test]
+fn forced_colors_restore_shadow_only_affordances() {
+    let shared = strip_comments(SHARED_CSS);
+    let chrome = strip_comments(&chrome_style_block());
+    for (name, css) in [("shared", &shared), ("chrome", &chrome)] {
+        assert!(
+            css.contains("@media (forced-colors: active)"),
+            "{name}: forced-colors block missing"
+        );
+        let outside = remove_forced_colors(css);
+        for sys in ["ButtonBorder", "Highlight"] {
+            assert!(
+                !outside.contains(sys),
+                "{name}: system color {sys} leaked outside forced colors"
+            );
+        }
+    }
+    // Generic affordances live in the shared sheet so every
+    // page (chrome, start, history, downloads) gets them.
+    for needle in [
+        "border: 1px solid ButtonBorder",
+        ":focus-visible",
+        "outline: 2px solid Highlight",
+        "[aria-pressed=\"true\"]",
+        "[aria-selected=\"true\"]",
+    ] {
+        assert!(
+            shared.contains(needle),
+            "shared forced-colors lost {needle}"
+        );
+    }
+    // Chrome-only surfaces and keyboard-selected rows.
+    for needle in [".sug-row.sel", ".ts-row.sel", ".panel", "#suggest"] {
+        let at = chrome
+            .find("@media (forced-colors: active)")
+            .expect("chrome block present");
+        assert!(
+            chrome[at..].contains(needle),
+            "chrome forced-colors lost {needle}"
+        );
+    }
+}
+
+/// A higher-contrast system preference lifts the faintest
+/// text tier and the inset line to muted strength in the
+/// shared sheet (every page), by token remap only — and the
+/// selector must outrank the generated theme blocks, which
+/// are appended after the shared sheet, or the remap would
+/// silently lose the cascade.
+#[test]
+fn prefers_contrast_more_lifts_the_faintest_tier() {
+    let shared = strip_comments(SHARED_CSS);
+    assert_eq!(
+        shared.matches("@media (prefers-contrast: more)").count(),
+        1,
+        "exactly one prefers-contrast block"
+    );
+    for needle in [
+        ":root[data-palette][data-theme]",
+        "--faint: var(--muted);",
+        "--inset-line: var(--muted);",
+    ] {
+        assert!(
+            shared.contains(needle),
+            "prefers-contrast block lost {needle}"
+        );
+    }
+}
+
+/// Printing Pico's own pages: paper cannot click and
+/// browsers drop backgrounds, so a dark theme would print
+/// light text on a white sheet with search boxes and buttons
+/// in the way. The shared sheet must carry one print block
+/// remapping tokens to the system paper colors (selector
+/// outranking the generated theme blocks), hiding controls,
+/// and forcing off-screen rows to render — and those paper
+/// colors must not leak into the screen themes.
+#[test]
+fn print_pages_use_paper_colors_and_hide_controls() {
+    let shared = strip_comments(SHARED_CSS);
+    assert_eq!(
+        shared.matches("@media print").count(),
+        1,
+        "exactly one print block"
+    );
+    let at = shared.find("@media print").expect("print block present");
+    for needle in [
+        ":root[data-palette][data-theme]",
+        "--bg: Canvas;",
+        "--text: CanvasText;",
+        "--neu-raised: none;",
+        "button, input, textarea, select",
+        "display: none !important;",
+        "content-visibility: visible !important;",
+        "break-inside: avoid;",
+    ] {
+        assert!(shared[at..].contains(needle), "print block lost {needle}");
+    }
+    for paper in ["Canvas", "CanvasText"] {
+        assert!(
+            !shared[..at].contains(paper),
+            "paper color {paper} leaked outside print"
+        );
+    }
+}
+
+/// The F1 shortcuts help must list the chords the shell
+/// actually binds (chrome keydown + the content-focus
+/// accelerator table share this list), open and close over
+/// IPC, and keep the support contact visible. A chord
+/// renamed in the handlers without updating the help —
+/// or the help losing its wiring — fails here.
+#[test]
+fn shortcuts_help_lists_the_bound_chords() {
+    let html = assemble_chrome_html();
+    for needle in [
+        "id=\"helppanel\"",
+        "id=\"help-close\"",
+        "id=\"help-diagnostics\"",
+        "id=\"help-search-input\"",
+        "id=\"help-empty\"",
+        "filterHelp",
+        "Search shortcuts",
+        "Copy diagnostics",
+        "Keyboard shortcuts",
+        "<kbd>Ctrl+T</kbd>",
+        "<kbd>Ctrl+Shift+T</kbd>",
+        "<kbd>Ctrl+Shift+A</kbd>",
+        "<kbd>Alt+Shift+D</kbd>",
+        "Duplicate tab",
+        "Middle-click a tab to close it",
+        "Scroll the wheel over the tab strip",
+        r#"sendTab({ action: "duplicate", tab: state.active })"#,
+        "<kbd>Ctrl+L</kbd>",
+        "<kbd>Ctrl+F</kbd>",
+        "<kbd>Ctrl+D</kbd>",
+        "<kbd>Ctrl+H</kbd>",
+        "<kbd>Ctrl+J</kbd>",
+        "<kbd>Ctrl+Shift+R</kbd>",
+        "<kbd>Ctrl+Shift+S</kbd>",
+        "<kbd>F11</kbd>",
+        "<kbd>F1</kbd>",
+        "@AskKawaBot",
+        "help_open",
+        "help_close",
+        "diagnostics_copy",
+        "s.helpOpen",
+    ] {
+        assert!(html.contains(needle), "shortcuts help lost {needle}");
+    }
+    // The geometry contract: the card's CSS cap is the
+    // layout module's HELP_MAX_H, at the shared anchor.
+    assert_eq!(pico_core::core::layout::HELP_MAX_H, 500.0);
+    assert!(
+        html.contains("#helppanel {")
+            && html.contains("top: 80px")
+            && html.contains("max-height: min(500px, calc(100vh - 90px))"),
+        "help card geometry drifted from core::layout"
+    );
+}
+
+/// The update surfaces: the help panel's Updates row above
+/// the support footer, the centered dialog cloned from the
+/// help card, and the notice pill. Every control emits a
+/// payload-free update verb, notes render as text only,
+/// and the dialog geometry matches core::layout.
+#[test]
+fn update_surfaces_are_wired() {
+    let html = assemble_chrome_html();
+    for id in [
+        "help-update-version",
+        "help-update-check",
+        "help-update-auto",
+        "help-update-status",
+        "updatepanel",
+        "update-close",
+        "update-title",
+        "update-notes",
+        "update-status",
+        "update-progress",
+        "update-progress-bar",
+        "update-install",
+        "update-restart",
+        "update-later",
+        "update-view-release",
+        "update-cancel",
+    ] {
+        assert!(
+            REQUIRED_CHROME_IDS.contains(&id),
+            "update control #{id} missing from the required census"
+        );
+        assert!(html.contains(&format!("id=\"{id}\"")), "chrome lost #{id}");
+    }
+    for needle in [
+        "Check for updates",
+        "Check automatically",
+        "Install update",
+        "Restart to update",
+        "View release",
+        "Update available",
+        "update_check",
+        "update_install",
+        "update_restart",
+        "update_dismiss",
+        "update_auto_toggle",
+        "update_open",
+        "update_close",
+        "update_cancel",
+        "update_view_release",
+        "s.update",
+        "renderUpdate",
+        "renderUpdateNotes",
+        "aria-live=\"polite\"",
+        "role=\"progressbar\"",
+        "aria-modal=\"true\"",
+    ] {
+        assert!(html.contains(needle), "update surfaces lost {needle}");
+    }
+    // The Updates row sits above the support footer, and
+    // the support contact stays.
+    let updates_at = html.find("id=\"help-updates\"").expect("updates row");
+    let foot_at = html.find("id=\"help-foot\"").expect("help footer");
+    assert!(
+        updates_at < foot_at,
+        "Updates row must sit above the footer"
+    );
+    assert!(html.contains("@AskKawaBot"), "support contact lost");
+    // Notes are DOM text, never markup: the notes renderer
+    // must not assign innerHTML.
+    let notes_fn = html
+        .split("function renderUpdateNotes")
+        .nth(1)
+        .expect("notes renderer")
+        .split("function renderUpdate(")
+        .next()
+        .expect("notes renderer body");
+    assert!(
+        !notes_fn.contains("innerHTML"),
+        "release notes must render as text only"
+    );
+    assert!(notes_fn.contains("textContent") || notes_fn.contains("createTextNode"));
+    // The geometry contract: the dialog's CSS cap is the
+    // layout module's UPDATE_DIALOG_MAX_H, same anchor.
+    assert_eq!(pico_core::core::layout::UPDATE_DIALOG_MAX_H, 520.0);
+    assert!(
+        html.contains("#updatepanel {")
+            && html.contains("max-height: min(520px, calc(100vh - 90px))"),
+        "update dialog geometry drifted from core::layout"
+    );
+    // Token-only styling for the new surfaces: no hex
+    // colors in their CSS block.
+    let css = html
+        .split("#help-updates {")
+        .nth(1)
+        .expect("update css")
+        .split("#sitepanel {")
+        .next()
+        .expect("update css block");
+    // Id selectors only: a '#' must start an id name,
+    // never a hex color (digit-led).
+    for (pos, _) in css.match_indices('#') {
+        let next = css[pos + 1..].chars().next().unwrap_or(' ');
+        assert!(
+            !next.is_ascii_digit(),
+            "hard-coded color in update CSS near: {}",
+            &css[pos..css.len().min(pos + 24)]
+        );
     }
 }
 
@@ -1166,6 +1479,7 @@ fn glow_lives_only_at_the_approved_sites() {
         "#downloads[aria-expanded=\"true\"]",
         ".pcard:hover",
         ".pcard[aria-pressed=\"true\"]",
+        "#help-diagnostics:hover",
     ] {
         let body = rule_body(&style, sel);
         assert!(
@@ -1186,21 +1500,23 @@ fn glow_lives_only_at_the_approved_sites() {
         "start cards must glow on hover"
     );
     assert!(
-        !rule_body(&start, ".stat-tile:hover").contains("var(--glow)"),
-        "savings tiles must not glow on hover (they are not clickable)"
+        !start.contains(".stat-tile:hover"),
+        "savings tiles have no hover state (they are not clickable, and a selection fill under faint text fails contrast)"
     );
     // Total census across both pages' local styles: the sites
     // above and nothing else. (The generated theme blocks
     // DEFINE --glow; they never reference var(--glow).)
     let total = style.matches("var(--glow").count() + start.matches("var(--glow").count();
-    // 26 chrome + 1 start: the original set plus the 0.44
+    // 30 chrome + 1 start: the original set plus the 0.44
     // surfaces' hover/focus/latch glows (find bar, tab search,
     // site panel latches + zoom stepper, permission prompt,
-    // zoom indicator, site button) — the .nbtn pattern, still
-    // never a resting surface.
+    // zoom indicator, site button, help diagnostics button)
+    // and the update surfaces' three (notes focus, dialog
+    // button hover, dialog/help button focus) — the .nbtn
+    // pattern, still never a resting surface.
     assert_eq!(
-        total, 27,
-        "glow reference count drifted from the approved set (26 chrome + 1 start)"
+        total, 31,
+        "glow reference count drifted from the approved set (30 chrome + 1 start)"
     );
 }
 
@@ -1542,5 +1858,699 @@ fn destructive_confirms_arm_before_firing() {
             "fillIndet: w === null && (task.status === \"downloading\" || task.status === \"queued\")"
         ),
         "indeterminate must stop for paused/failed"
+    );
+}
+
+#[test]
+fn internal_pages_bind_slash_to_their_search_box() {
+    // "/" focuses each internal page's search box and Esc clears
+    // it (shared runtime); the placeholder advertises the key,
+    // and the start footer names F1 so the full shortcut list is
+    // discoverable from the first page a new user sees.
+    for (name, html, call) in [
+        (
+            "start",
+            assemble_start_html("{}"),
+            "bindSearchKeys(document.getElementById(\"bookmarks-search\"))",
+        ),
+        (
+            "history",
+            assemble_history_html("{}"),
+            "bindSearchKeys(searchEl)",
+        ),
+        (
+            "downloads",
+            assemble_downloads_html("{}"),
+            "bindSearchKeys(searchEl)",
+        ),
+    ] {
+        assert!(
+            html.contains("function bindSearchKeys(input)"),
+            "{name} page lost the shared search-keys helper"
+        );
+        assert!(
+            html.contains(call),
+            "{name} page does not bind its search box"
+        );
+        assert!(
+            html.contains("( / )"),
+            "{name} search placeholder must advertise the / key"
+        );
+    }
+    let start = assemble_start_html("{}");
+    assert!(
+        start.contains("<b>F1</b> all shortcuts"),
+        "start footer must name the F1 shortcuts help"
+    );
+    // The chrome document never loads the page runtime.
+    assert!(
+        !assemble_chrome_html().contains("bindSearchKeys"),
+        "chrome must not carry the internal-page search keys"
+    );
+}
+
+#[test]
+fn start_bookmarks_can_sort_a_to_z() {
+    // Bookmarks arrive newest-first and only the first 200 render,
+    // so a large collection hides older pages; the sort toggle
+    // reorders the filtered list A-Z (title, then address) before
+    // that cap, and back to newest.
+    let start = assemble_start_html("{}");
+    for needle in [
+        "id=\"bookmarks-sort\"",
+        "var bookmarkSortAZ = false;",
+        "if (bookmarkSortAZ)",
+        "Sort: Newest",
+    ] {
+        assert!(start.contains(needle), "start page lost {needle}");
+    }
+}
+
+#[test]
+fn download_speed_limit_presets_reach_slow_lines() {
+    // The lowest preset used to be 512 KB/s, above a whole slow
+    // connection, so the limit could never leave room for browsing
+    // there. Presets now start at 32 KB/s, and a stored limit under
+    // 1 MB/s that is not a preset still labels itself in KB/s.
+    let downloads = assemble_downloads_html("{}");
+    for needle in [
+        "<option value=\"32\">32 KB/s</option>",
+        "<option value=\"64\">64 KB/s</option>",
+        "<option value=\"128\">128 KB/s</option>",
+        "<option value=\"256\">256 KB/s</option>",
+        "settings.speed_limit_kbps < 1024",
+    ] {
+        assert!(downloads.contains(needle), "downloads page lost {needle}");
+    }
+}
+
+#[test]
+fn start_bookmark_cards_skip_offscreen_rendering() {
+    // Up to 200 bookmark cards render at once on the start page;
+    // off-screen cards skip layout/paint (content-visibility),
+    // like the history and downloads rows already do. The skip
+    // must sit on the card itself, never the .bm-card wrapper:
+    // paint containment on the wrapper would clip the card's
+    // shadow and focus ring.
+    let start = assemble_start_html("{}");
+    assert!(
+        start.contains(".bm-card .card {\n  flex: 1; min-width: 0;\n  content-visibility: auto;\n  contain-intrinsic-size: auto 104px;\n}"),
+        "bookmark cards lost their off-screen rendering skip"
+    );
+    assert!(
+        !start.contains(".bm-card { position: relative; display: flex; content-visibility"),
+        "the skip must not move onto the wrapper (shadow clipping)"
+    );
+}
+
+#[test]
+fn internal_pages_keep_a_stable_scrollbar_gutter() {
+    // Filtering a long history/downloads/bookmark list down to a
+    // short one removes the scrollbar; without a reserved gutter
+    // the centered column jumps sideways. both-edges keeps it
+    // dead-center. The chrome root never scrolls, so no gutter
+    // on its html (it would only shift the toolbar); its panels
+    // and lists reserve their own, pinned separately.
+    for (name, html) in [
+        ("start", assemble_start_html("{}")),
+        ("history", assemble_history_html("{}")),
+        ("downloads", assemble_downloads_html("{}")),
+    ] {
+        assert!(
+            html.contains("html { scrollbar-gutter: stable both-edges; }"),
+            "{name} page lost its stable scrollbar gutter"
+        );
+    }
+    assert!(
+        !assemble_chrome_html().contains("html { scrollbar-gutter"),
+        "chrome root must not reserve a scrollbar gutter"
+    );
+}
+
+#[test]
+fn scrollbars_answer_the_pointer_in_both_directions() {
+    // Width alone sizes only the vertical bar; a horizontal bar
+    // kept the chunky default height, the thumb gave no hover or
+    // drag feedback, and the corner where the bars meet showed a
+    // default light square in dark themes. All of it rides the
+    // theme tokens, so every palette follows.
+    for needle in [
+        "::-webkit-scrollbar { width: 10px; height: 10px; }",
+        "::-webkit-scrollbar-thumb:hover { background: var(--muted); }",
+        "::-webkit-scrollbar-thumb:active { background: var(--accent); }",
+        "::-webkit-scrollbar-corner { background: transparent; }",
+    ] {
+        assert!(
+            SHARED_CSS.contains(needle),
+            "shared sheet lost scrollbar rule: {needle}"
+        );
+    }
+}
+
+#[test]
+fn chosen_mode_names_the_color_scheme() {
+    // The theme tokens color everything Pico draws, but the
+    // engine draws the canvas, native form controls, scrollbar
+    // fallback and spellcheck underlines itself; without a
+    // declared scheme those render light inside a dark theme.
+    // "only" keeps the engine from overriding the picked mode.
+    for needle in [
+        ":root[data-theme=\"light\"] { color-scheme: only light; }",
+        ":root[data-theme=\"dark\"] { color-scheme: only dark; }",
+    ] {
+        assert!(
+            SHARED_CSS.contains(needle),
+            "shared sheet lost color-scheme rule: {needle}"
+        );
+    }
+}
+
+#[test]
+fn headings_balance_and_prose_wraps_pretty() {
+    // Short headings and empty-state lines balance their line
+    // lengths so no word strands alone on the last line;
+    // longer prose gets the gentler pretty algorithm. The
+    // rules stay targeted (never a global balance, which
+    // taxes layout) and live in the shared sheet so every
+    // internal page gets them.
+    for needle in [
+        "h1, h2, h3, .empty { text-wrap: balance; }",
+        "p { text-wrap: pretty; }",
+    ] {
+        assert!(
+            SHARED_CSS.contains(needle),
+            "shared sheet lost text-wrap rule: {needle}"
+        );
+    }
+    assert!(
+        !SHARED_CSS.contains("* { text-wrap: balance"),
+        "balance must stay targeted, never global"
+    );
+}
+
+#[test]
+fn touch_taps_on_controls_answer_at_once() {
+    // Without touch-action, a tap on a control can wait while
+    // the engine decides whether a second tap means
+    // double-tap-to-zoom. Manipulation keeps panning and
+    // pinch zoom, drops only that gesture, and lives in the
+    // shared sheet so the chrome and every internal page get
+    // it; web pages are separate documents.
+    assert!(
+        SHARED_CSS
+            .contains("button, a, input, select, textarea, label { touch-action: manipulation; }"),
+        "shared sheet lost the touch-action rule"
+    );
+    assert!(
+        !SHARED_CSS.contains("touch-action: none"),
+        "touch-action must never disable zoom outright"
+    );
+}
+
+#[test]
+fn download_bars_are_progressbars_for_assistive_tech() {
+    // The download bar was a filled div only, so a screen
+    // reader got no name and no percent from it. Both
+    // surfaces share dlrows.js, so both bars now carry the
+    // progressbar role named for their download, with the
+    // value present only when a percent is known — an
+    // unknown total is indeterminate and must not invent
+    // an aria-valuenow.
+    for html in [assemble_chrome_html(), assemble_downloads_html("{}")] {
+        for needle in [
+            "function barAttrs(task, story)",
+            "role=\"progressbar\" aria-label=\"Download progress for ",
+            "aria-valuemin=\"0\" aria-valuemax=\"100\"",
+            "if (story.fillWidth !== null)",
+            "' aria-valuenow=\"' + Math.round(story.fillWidth)",
+        ] {
+            assert!(html.contains(needle), "download bar lost: {needle}");
+        }
+    }
+    let chrome = assemble_chrome_html();
+    assert!(
+        chrome.contains("class=\"dl-bar\"' + barAttrs(task, story)"),
+        "panel bar lost its progressbar attributes"
+    );
+    let page = assemble_downloads_html("{}");
+    assert!(
+        page.contains("class=\"dlp-bar\"' + barAttrs(task, story)"),
+        "downloads page bar lost its progressbar attributes"
+    );
+}
+
+#[test]
+fn touch_keyboards_match_the_field() {
+    // A virtual keyboard labels its Enter key and picks its
+    // layout from inputmode/enterkeyhint. Without them every
+    // field got the generic keyboard: no Go key on the
+    // address bar, no Search key on search boxes, and
+    // auto-capitalizing could alter a typed address. The
+    // address bar also takes searches, so it keeps the text
+    // layout and only asks for Go.
+    let chrome = assemble_chrome_html();
+    for needle in [
+        "id=\"addr\" dir=\"auto\" type=\"text\" spellcheck=\"false\" autocomplete=\"off\" autocapitalize=\"off\" enterkeyhint=\"go\"",
+        "id=\"dl-add-url\" type=\"text\" spellcheck=\"false\" autocomplete=\"off\" autocapitalize=\"off\" inputmode=\"url\" enterkeyhint=\"go\"",
+        "id=\"find-input\" dir=\"auto\" class=\"well\" type=\"text\" spellcheck=\"false\" autocomplete=\"off\" enterkeyhint=\"search\"",
+        "id=\"tabsearch-input\" dir=\"auto\" type=\"text\" spellcheck=\"false\" autocomplete=\"off\" inputmode=\"search\" enterkeyhint=\"search\"",
+        "id=\"help-search-input\" dir=\"auto\" type=\"text\" spellcheck=\"false\" autocomplete=\"off\" inputmode=\"search\" enterkeyhint=\"search\"",
+    ] {
+        assert!(chrome.contains(needle), "chrome lost keyboard hint: {needle}");
+    }
+    assert!(
+        assemble_start_html("{}").contains("id=\"bookmarks-search\" dir=\"auto\" type=\"text\" spellcheck=\"false\" autocomplete=\"off\" inputmode=\"search\" enterkeyhint=\"search\""),
+        "bookmark search lost its Search key"
+    );
+    assert!(
+        assemble_history_html("{}").contains("id=\"hist-search\" dir=\"auto\" type=\"text\" spellcheck=\"false\" autocomplete=\"off\" inputmode=\"search\" enterkeyhint=\"search\""),
+        "history search lost its Search key"
+    );
+    let downloads = assemble_downloads_html("{}");
+    for needle in [
+        "id=\"dl-search\" dir=\"auto\" type=\"text\" spellcheck=\"false\" autocomplete=\"off\" inputmode=\"search\" enterkeyhint=\"search\"",
+        "id=\"dl-add-url\" type=\"text\" spellcheck=\"false\" autocomplete=\"off\" autocapitalize=\"off\" inputmode=\"url\" enterkeyhint=\"go\"",
+    ] {
+        assert!(downloads.contains(needle), "downloads lost keyboard hint: {needle}");
+    }
+}
+
+#[test]
+fn free_text_fields_follow_the_typed_direction() {
+    // dir=auto reads the first strong character: a Persian or
+    // Arabic search starts at the right with punctuation in
+    // place, an address or English search stays left-to-right.
+    // Link-only fields keep the plain left-to-right direction,
+    // since an address always reads that way.
+    let chrome = assemble_chrome_html();
+    for id in ["addr", "find-input", "tabsearch-input", "help-search-input"] {
+        assert!(
+            chrome.contains(&format!("id=\"{id}\" dir=\"auto\"")),
+            "chrome field lost dir=auto: {id}"
+        );
+    }
+    assert!(assemble_start_html("{}").contains("id=\"bookmarks-search\" dir=\"auto\""));
+    assert!(assemble_history_html("{}").contains("id=\"hist-search\" dir=\"auto\""));
+    let downloads = assemble_downloads_html("{}");
+    assert!(downloads.contains("id=\"dl-search\" dir=\"auto\""));
+    assert!(
+        !chrome.contains("id=\"dl-add-url\" dir=") && !downloads.contains("id=\"dl-add-url\" dir="),
+        "link fields must stay left-to-right"
+    );
+}
+
+#[test]
+fn hover_revealed_buttons_stay_visible_without_hover() {
+    // Tab close, bookmark remove and recent remove reveal on
+    // hover; a touch screen has no hover to reveal them, so
+    // under (hover: none) each stays quietly visible instead
+    // of being an invisible tap target.
+    assert!(
+        assemble_chrome_html().contains("@media (hover: none) { .tab .x { opacity: 0.55; } }"),
+        "tab close button must stay visible without hover"
+    );
+    assert!(
+        assemble_start_html("{}")
+            .contains("@media (hover: none) { .bm-x, .recent-x { opacity: 0.55; } }"),
+        "bookmark and recent remove buttons must stay visible without hover"
+    );
+}
+
+#[test]
+fn internal_search_folds_spelling_variants() {
+    // Persian and Arabic share a script but not every code
+    // point: yeh and kaf each have two forms, a zero-width
+    // non-joiner sits inside words, vowel marks come and go,
+    // and digits have three sets. Plain lowercase substring
+    // search missed a title the user could see; both sides of
+    // the bookmark, history and download searches now pass
+    // through the shared searchFold, and Latin accents fold
+    // with them. Stored text is never rewritten. Tab search
+    // and the shortcut help had the same plain-lowercase gap
+    // in the chrome, which never loaded the page runtime;
+    // the fold is its own splice now, shared by all four.
+    for (name, html) in [
+        ("start", assemble_start_html("{}")),
+        ("history", assemble_history_html("{}")),
+        ("downloads", assemble_downloads_html("{}")),
+    ] {
+        assert!(
+            html.contains("function searchFold(value)"),
+            "{name} page lost the shared search fold"
+        );
+        assert!(
+            html.matches("searchFold(").count() >= 4,
+            "{name} search must fold the query and both fields"
+        );
+    }
+    // The chrome carries the same one implementation (its own
+    // splice, not the page runtime): tab search folds tab
+    // titles and addresses, shortcut help folds its rows.
+    let chrome = assemble_chrome_html();
+    assert!(
+        chrome.contains("function searchFold(value)"),
+        "chrome lost the shared search fold"
+    );
+    assert!(
+        chrome.matches("searchFold(").count() >= 6,
+        "tab search and shortcut help must fold query and fields"
+    );
+    assert_eq!(
+        chrome.matches("toLowerCase()").count(),
+        1,
+        "the fold's own lowercase is the only one left in the chrome"
+    );
+}
+
+#[test]
+fn chrome_controls_expose_their_shortcuts_to_assistive_tech() {
+    // Tooltips name the chord for sighted users; aria-keyshortcuts
+    // is how the same chord reaches a screen reader. Every control
+    // whose title carries a chord must expose it, in the attribute's
+    // own key names (Control, ArrowLeft, Escape), and the address
+    // box and find box expose the chord that focuses them.
+    let chrome = assemble_chrome_html();
+    for (id, chord) in [
+        ("newtab", "Control+T"),
+        ("back", "Alt+ArrowLeft"),
+        ("fwd", "Alt+ArrowRight"),
+        ("reload", "Control+R F5"),
+        ("home", "Alt+Home"),
+        ("openfile", "Control+O"),
+        ("addr", "Control+L"),
+        ("bookmark-star", "Control+D"),
+        ("downloads", "Control+J"),
+        ("find-input", "Control+F"),
+        ("find-prev", "Shift+Enter"),
+        ("find-next", "Enter"),
+        ("find-close", "Escape"),
+    ] {
+        let tag_start = chrome
+            .find(&format!("id=\"{id}\""))
+            .unwrap_or_else(|| panic!("chrome lost #{id}"));
+        let tag_end = chrome[tag_start..]
+            .find('>')
+            .map(|off| tag_start + off)
+            .unwrap_or(chrome.len());
+        assert!(
+            chrome[tag_start..tag_end].contains(&format!("aria-keyshortcuts=\"{chord}\"")),
+            "#{id} must expose aria-keyshortcuts=\"{chord}\""
+        );
+    }
+}
+
+#[test]
+fn internal_search_counts_are_announced_to_assistive_tech() {
+    // The count lines update visually as the user types; a
+    // screen reader hears nothing unless the count lands in a
+    // status region that was already in the page. Each internal
+    // page carries an empty role="status" region in its initial
+    // markup, and the shared helper speaks into it once typing
+    // pauses (1000 ms), never per keystroke, and never repeats
+    // the same count on timer re-renders.
+    for (name, html, region) in [
+        (
+            "start",
+            assemble_start_html("{}"),
+            "<span class=\"visually-hidden\" id=\"bookmarks-status\" role=\"status\"></span>",
+        ),
+        (
+            "history",
+            assemble_history_html("{}"),
+            "<span class=\"visually-hidden\" id=\"hist-status\" role=\"status\"></span>",
+        ),
+        (
+            "downloads",
+            assemble_downloads_html("{}"),
+            "<span class=\"visually-hidden\" id=\"dl-status\" role=\"status\"></span>",
+        ),
+    ] {
+        assert!(
+            html.contains(region),
+            "{name} page lost its pre-existing status region"
+        );
+        assert!(
+            html.contains("function announceCount(el, message)"),
+            "{name} page lost the shared announce helper"
+        );
+        assert!(
+            html.contains("announceCount(document.getElementById("),
+            "{name} page never announces its search count"
+        );
+        // Clipped, never display:none — a hidden live region
+        // is not announced.
+        assert!(
+            html.contains("clip-path: inset(50%)"),
+            "{name} page lost the visually-hidden clip"
+        );
+    }
+    let history = assemble_history_html("{}");
+    for needle in [
+        "}, 1000);",
+        "message === _announcePending || message === _announceLast",
+        "No history pages match your search.",
+    ] {
+        assert!(history.contains(needle), "announce helper lost {needle}");
+    }
+    // The chrome document never loads the page runtime.
+    assert!(
+        !assemble_chrome_html().contains("announceCount"),
+        "chrome must not carry the internal-page announcer"
+    );
+}
+
+#[test]
+fn readme_tells_users_how_to_report_a_problem() {
+    // Copy diagnostics existed, but nothing told a user to
+    // reproduce the fault first, where to send the report, or
+    // what to write beside it — so support got pastes with no
+    // steps, or steps with no report. The README's
+    // Troubleshooting section now carries the whole route,
+    // including the privacy check before pasting.
+    let readme = include_str!("../README.md");
+    for needle in [
+        "**Reporting a problem**",
+        "make it happen once more",
+        "**Copy diagnostics**",
+        "what you clicked",
+        "what you expected, what happened instead",
+        "exact error text",
+        "no page contents or paths",
+        "leave out",
+        // The one failure that stops Pico before any page opens:
+        // a missing runtime. The fix names which official
+        // installer fits an online PC and which fits an offline
+        // one, so nobody has to guess between the choices.
+        "**Pico says the WebView2 Runtime is not installed**",
+        "Evergreen Bootstrapper",
+        "Evergreen Standalone Installer",
+        "developer.microsoft.com/microsoft-edge/webview2",
+        "then start Pico again",
+    ] {
+        assert!(readme.contains(needle), "README lost {needle}");
+    }
+}
+
+#[test]
+fn nomatch_states_offer_a_way_back() {
+    // A no-results panel that only says "Nothing matches" is a
+    // dead end: the user must find the search box and empty it
+    // by hand (Esc clears it, but nothing says so there). Each
+    // internal page's no-match state now carries the action
+    // that fills it again; downloads resets its status filter
+    // too, since the chip alone can cause the empty list.
+    let start = assemble_start_html("{}");
+    for needle in [
+        "id=\"bookmarks-nomatch-clear\"",
+        "bookmarks-nomatch-clear\").hidden =",
+        "allBookmarks.length === 0;",
+    ] {
+        assert!(start.contains(needle), "start page lost {needle}");
+    }
+    let history = assemble_history_html("{}");
+    assert!(history.contains("id=\"hist-nomatch-clear\""));
+    assert!(history.contains("hist-nomatch-clear\").addEventListener"));
+    let downloads = assemble_downloads_html("{}");
+    for needle in [
+        "id=\"dl-nomatch-clear\"",
+        "Show all downloads",
+        "data-chip=\"all\"]",
+    ] {
+        assert!(downloads.contains(needle), "downloads page lost {needle}");
+    }
+    // The shared spacing hook carries no color of its own.
+    assert!(start.contains(".empty-clear { margin-top: 12px; }"));
+}
+
+#[test]
+fn chrome_scrollers_keep_their_scroll() {
+    // Reaching the end of a chrome scroller must not chain
+    // into a navigation gesture: a sideways swipe over the
+    // tab strip is for the tabs, never back or forward, and
+    // a pull over a panel never refreshes anything. Contain
+    // keeps the scroller's own edge feedback; none would
+    // remove it, so the value is pinned too.
+    let chrome = assemble_chrome_html();
+    for needle in [
+        "#tabstrip, #suggest, #ppanel, #dl-list, #tpanel,",
+        "#tabsearch-list, #help-list, #sitepanel {",
+        "overscroll-behavior: contain;",
+    ] {
+        assert!(chrome.contains(needle), "chrome lost {needle}");
+    }
+    assert!(
+        !chrome.contains("overscroll-behavior: none"),
+        "contain, not none: edge feedback stays"
+    );
+    // The vertical scrollers also reserve the scrollbar's
+    // space on both edges, so filtering a list across the
+    // overflow line never narrows the rows and jumps them
+    // sideways. The tab strip scrolls sideways with no bar,
+    // so it stays out of the gutter rule.
+    for needle in [
+        "#suggest, #ppanel, #dl-list, #tpanel,",
+        "#tabsearch-list, #help-list, #sitepanel {\n  scrollbar-gutter: stable both-edges;",
+    ] {
+        assert!(chrome.contains(needle), "chrome lost {needle}");
+    }
+}
+
+#[test]
+fn find_bar_offers_match_case() {
+    // Match case is a pressed-state toggle in the find bar:
+    // the button names itself for assistive tech, syncs its
+    // pressed state from the app snapshot, and sends the
+    // one toggle verb (the app owns the matching rule).
+    let chrome = assemble_chrome_html();
+    for needle in [
+        "id=\"find-case\" title=\"Match case\" aria-label=\"Match case\" aria-pressed=\"false\">Aa</button>",
+        "#find-case[aria-pressed=\"true\"] { color: var(--accent); box-shadow: var(--neu-pressed); }",
+        "s.findCase ? \"true\" : \"false\"",
+        "send({ t: \"find_case_toggle\" })",
+    ] {
+        assert!(chrome.contains(needle), "chrome lost {needle}");
+    }
+}
+
+#[test]
+fn site_panel_calls_out_international_names() {
+    // A host label in punycode (xn--…) or already shown in
+    // its own alphabet can look like a familiar name while
+    // being a different site: the panel shows a plain note
+    // for those hosts only, and hides it again for plain
+    // hosts and internal pages.
+    let chrome = assemble_chrome_html();
+    for needle in [
+        "<div class=\"site-row\" id=\"site-idn\" hidden>",
+        ">International name</span>",
+        ">Check the spelling before signing in</span>",
+        "document.getElementById(\"site-idn\").hidden =",
+        "return /^xn--/i.test(label) || /[^\\x00-\\x7f]/.test(label);",
+        "document.getElementById(\"site-idn\").hidden = true;",
+    ] {
+        assert!(chrome.contains(needle), "chrome lost {needle}");
+    }
+}
+
+#[test]
+fn site_button_announces_its_panel() {
+    // The site button is a disclosure for the site panel:
+    // it names the dialog it controls and its expanded
+    // state syncs from the same snapshot that opens the
+    // panel, like the downloads, send and theme buttons.
+    let chrome = assemble_chrome_html();
+    for needle in [
+        "id=\"site-btn\" title=\"Site information\" aria-label=\"Site information\" aria-haspopup=\"dialog\" aria-expanded=\"false\" aria-controls=\"sitepanel\">",
+        "#site-btn:active, #site-btn[aria-expanded=\"true\"] { box-shadow: var(--neu-pressed); }",
+        "s.sitePanelOpen ? \"true\" : \"false\"",
+    ] {
+        assert!(chrome.contains(needle), "chrome lost {needle}");
+    }
+}
+
+#[test]
+fn panel_buttons_announce_their_dialog() {
+    // Every toolbar button that opens a role="dialog"
+    // panel says so with aria-haspopup="dialog", matching
+    // the panel's role, alongside its expanded state and
+    // the panel it controls.
+    let chrome = assemble_chrome_html();
+    for needle in [
+        "id=\"downloads\" title=\"Downloads (Ctrl+J)\" aria-label=\"Downloads\" aria-haspopup=\"dialog\" aria-expanded=\"false\" aria-controls=\"dpanel\"",
+        "id=\"teleport\" title=\"Send to phone\" aria-label=\"Send this page to your phone\" aria-haspopup=\"dialog\" aria-expanded=\"false\" aria-controls=\"tpanel\"",
+        "id=\"palette\" title=\"Themes\" aria-label=\"Choose a theme\" aria-haspopup=\"dialog\" aria-expanded=\"false\" aria-controls=\"ppanel\"",
+        "id=\"dpanel\" role=\"dialog\"",
+        "id=\"tpanel\" role=\"dialog\"",
+        "id=\"ppanel\" role=\"dialog\"",
+    ] {
+        assert!(chrome.contains(needle), "chrome lost {needle}");
+    }
+}
+
+#[test]
+fn address_bar_is_a_combobox_over_its_suggestions() {
+    // The suggestion rows were role="option" with no ids
+    // or selected state, and the bar never said a popup
+    // was open: a screen reader heard neither the list
+    // nor which row the arrows landed on.
+    let chrome = assemble_chrome_html();
+    for needle in [
+        "role=\"combobox\" aria-expanded=\"false\"",
+        "aria-controls=\"suggest\" aria-autocomplete=\"list\"",
+        "id=\"suggest\" role=\"listbox\"",
+        "el.id = \"sug-opt-\" + i;",
+        "el.setAttribute(\"aria-selected\", i === suggestSel ? \"true\" : \"false\");",
+        "addr.setAttribute(\"aria-expanded\", suggestOpen ? \"true\" : \"false\");",
+        "addr.setAttribute(\"aria-activedescendant\", \"sug-opt-\" + suggestSel);",
+        "addr.removeAttribute(\"aria-activedescendant\");",
+    ] {
+        assert!(chrome.contains(needle), "chrome lost {needle}");
+    }
+}
+
+#[test]
+fn tab_strip_uses_roving_tabindex() {
+    // ARIA tabs pattern: Tab into the strip lands on the
+    // active tab and the next Tab leaves it; arrows move
+    // within. Every tab being a Tab stop forced keyboard
+    // users through the whole strip. A snapshot with no
+    // active tab still leaves the first tab reachable.
+    let chrome = assemble_chrome_html();
+    for needle in [
+        "el.tabIndex = tab.id === state.active ? 0 : -1;",
+        "if (!activeEl) {",
+        "if (firstTab) firstTab.tabIndex = 0;",
+        "role\", \"tab\"",
+    ] {
+        assert!(chrome.contains(needle), "chrome lost {needle}");
+    }
+}
+
+#[test]
+fn notice_pill_is_a_keyboard_button_with_a_status_region() {
+    // The notice pill opens Downloads, opens a blocked
+    // popup, or dismisses — all click actions. As a plain
+    // div it was unreachable by keyboard, and its
+    // aria-label masked the message from screen readers.
+    // It is a real button now; announcements ride a
+    // separate non-interactive status region.
+    let chrome = assemble_chrome_html();
+    for needle in [
+        "<button id=\"dl-toast\" type=\"button\"",
+        "id=\"dl-toast-status\" role=\"status\"",
+        "function announceToast()",
+    ] {
+        assert!(chrome.contains(needle), "chrome lost {needle}");
+    }
+    assert!(
+        !chrome.contains("<div id=\"dl-toast\""),
+        "the notice pill must not go back to a click-only div"
+    );
+    // Three paint paths share the pill: download notices,
+    // shell notices, and the update pill.
+    assert_eq!(
+        chrome.matches("announceToast();").count(),
+        3,
+        "all notice paint paths must announce"
     );
 }

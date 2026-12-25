@@ -7,6 +7,13 @@
 <style>
 /*__SHARED_CSS__*/
 
+/* Reserve the scrollbar gutter on both edges: filtering a long
+   list down to a short one removes the scrollbar, and without
+   this the centered column jumps sideways by half its width.
+   both-edges keeps the column dead-center either way. Internal
+   pages only — the chrome never scrolls, so a gutter there
+   would only shift the toolbar. */
+html { scrollbar-gutter: stable both-edges; }
 body { min-height: 100vh; }
 .page { max-width: 880px; margin: 0 auto; padding: 32px 28px 44px; }
 
@@ -50,9 +57,7 @@ body { min-height: 100vh; }
   border-radius: var(--r-xl); padding: 16px 18px;
   background: var(--surface);
   box-shadow: var(--neu-raised);
-  transition: background 130ms ease;
 }
-.stat-tile:hover { background: var(--selection); }
 .stat-name {
   display: flex; align-items: center; gap: 8px;
   font-size: 11px; font-weight: 700; letter-spacing: 0.14em; text-transform: uppercase;
@@ -109,7 +114,7 @@ body { min-height: 100vh; }
   font: inherit; font-size: 12.5px; user-select: text;
   transition: box-shadow 140ms ease;
 }
-#bookmarks-search:focus-visible { box-shadow: var(--neu-inset), var(--neu-focus); }
+#bookmarks-search:focus-visible { box-shadow: var(--neu-inset), var(--neu-focus-ring), var(--neu-focus); }
 .bm-note { margin-top: 10px; color: var(--muted); font-size: 12px; }
 @media (max-width: 640px) {
   #bookmarks-head .sec-tools { flex: 1 1 100%; }
@@ -182,7 +187,19 @@ body { min-height: 100vh; }
 /* Bookmark cards fill their grid cell so a row of cards
    shares one height even when titles wrap differently. */
 .bm-card { position: relative; display: flex; }
-.bm-card .card { flex: 1; min-width: 0; }
+/* Up to 200 bookmark cards render at once; off-screen ones
+   skip layout/paint until scrolled near, like the history
+   and downloads rows. The skip sits on the card itself, not
+   the wrapper, so paint containment never clips the card's
+   own shadow or focus ring, and the remove button (a
+   sibling in the wrapper) stays outside it. The intrinsic
+   size is remembered per card after its first render
+   (`auto`), so the scrollbar does not jump. */
+.bm-card .card {
+  flex: 1; min-width: 0;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 104px;
+}
 .bm-card .top { align-items: center; }
 .card:focus-visible { box-shadow: var(--neu-raised), var(--neu-focus-ring); }
 .bm-x {
@@ -197,7 +214,7 @@ body { min-height: 100vh; }
 .bm-x:hover { color: var(--danger); }
 .bm-x:active { box-shadow: var(--neu-pressed); }
 .bm-x:focus-visible { opacity: 1; box-shadow: var(--neu-raised-sm), var(--neu-focus-ring); }
-@media (hover: none) { .bm-x { opacity: 0.55; } }
+@media (hover: none) { .bm-x, .recent-x { opacity: 0.55; } }
 .recent .tile {
   width: 28px; height: 28px; flex: none; display: grid; place-items: center;
   border-radius: var(--r-md); font-size: 13px; font-weight: 700;
@@ -300,16 +317,19 @@ body { min-height: 100vh; }
     <span class="sec-tools">
       <span class="bm-search">
         <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.8-3.8"/></svg>
-        <input id="bookmarks-search" type="text" spellcheck="false" autocomplete="off" placeholder="Search bookmarks" aria-label="Search bookmarks">
+        <input id="bookmarks-search" dir="auto" type="text" spellcheck="false" autocomplete="off" inputmode="search" enterkeyhint="search" placeholder="Search bookmarks  ( / )" aria-label="Search bookmarks">
       </span>
+      <button class="sec-btn" id="bookmarks-sort" type="button" aria-pressed="false" title="Show bookmarks newest first, or A to Z">Sort: Newest</button>
       <button class="sec-btn" id="bookmarks-import" type="button">Import</button>
       <button class="sec-btn" id="bookmarks-export" type="button">Export</button>
     </span>
   </div>
+  <span class="visually-hidden" id="bookmarks-status" role="status"></span>
   <div class="grid" id="bookmarks"></div>
   <div class="empty" id="bookmarks-empty" hidden>
     <b id="bookmarks-empty-title"></b><br>
-    <span id="bookmarks-empty-sub"></span>
+    <span id="bookmarks-empty-sub"></span><br>
+    <button class="sec-btn empty-clear" id="bookmarks-nomatch-clear" type="button" hidden>Clear search</button>
   </div>
   <div class="bm-note" id="bookmarks-note" hidden></div>
 
@@ -358,7 +378,7 @@ body { min-height: 100vh; }
   </div>
 
   <div class="footer">
-    <b>Ctrl+T</b> new tab &nbsp;·&nbsp; <b>Ctrl+W</b> close tab &nbsp;·&nbsp; <b>Ctrl+Tab</b> switch tab &nbsp;·&nbsp;
+    <b>F1</b> all shortcuts &nbsp;·&nbsp; <b>Ctrl+T</b> new tab &nbsp;·&nbsp; <b>Ctrl+W</b> close tab &nbsp;·&nbsp; <b>Ctrl+Tab</b> switch tab &nbsp;·&nbsp;
     <b>Ctrl+L</b> address bar &nbsp;·&nbsp; <b>Ctrl+R</b> reload &nbsp;·&nbsp; <b>Ctrl+D</b> bookmark &nbsp;·&nbsp; <b>Ctrl+H</b> history &nbsp;·&nbsp; <b>right-click → Inspect</b> devtools<br>
     Local files reload automatically when you save them. Downloads land in your Downloads folder, managed from the Downloads page.
     <div class="byline">
@@ -384,6 +404,7 @@ var INIT = __PICO_INIT_JSON__ || {};
    point, the formatters and the icon attach helper) is
    spliced in at assembly from assets/pageruntime.js —
    see core::assets. */
+/*__SEARCHFOLD__*/
 /*__SHARED_JS__*/
 
 var servicesEl = document.getElementById("services");
@@ -493,13 +514,26 @@ var bookmarksHead = document.getElementById("bookmarks-head");
 var bookmarksCount = document.getElementById("bookmarks-count");
 var allBookmarks = [];
 var bookmarkQuery = "";
+var bookmarkSortAZ = false;
 function renderBookmarks(list) {
   allBookmarks = Array.isArray(list) ? list : [];
-  var q = bookmarkQuery.toLowerCase();
+  var terms = searchFold(bookmarkQuery).split(/\s+/).filter(Boolean);
   var filtered = allBookmarks.filter(function (b) {
-    return !q || String(b.title || "").toLowerCase().indexOf(q) >= 0 ||
-      String(b.url || "").toLowerCase().indexOf(q) >= 0;
+    var title = searchFold(b.title);
+    var url = searchFold(b.url);
+    return terms.every(function (term) {
+      return title.indexOf(term) >= 0 || url.indexOf(term) >= 0;
+    });
   });
+  if (bookmarkSortAZ) {
+    filtered.sort(function (a, b) {
+      var an = String(a.title || a.url || "").toLowerCase();
+      var bn = String(b.title || b.url || "").toLowerCase();
+      if (an !== bn) return an < bn ? -1 : 1;
+      var au = String(a.url || ""), bu = String(b.url || "");
+      return au < bu ? -1 : au > bu ? 1 : 0;
+    });
+  }
   var items = filtered.slice(0, 200);
   while (bookmarksEl.firstChild) bookmarksEl.removeChild(bookmarksEl.firstChild);
   items.forEach(function (b) {
@@ -539,6 +573,11 @@ function renderBookmarks(list) {
     wrap.appendChild(a); wrap.appendChild(x);
     bookmarksEl.appendChild(wrap);
   });
+  announceCount(document.getElementById("bookmarks-status"),
+    !bookmarkQuery ? "" : filtered.length === 0
+      ? "No bookmarks match your search."
+      : fmtInt(filtered.length) +
+        (filtered.length === 1 ? " bookmark" : " bookmarks") + " matching.");
   bookmarksEl.style.display = items.length === 0 ? "none" : "";
   bookmarksCount.textContent = allBookmarks.length === 0 ? "" :
     "· " + fmtInt(allBookmarks.length) + (allBookmarks.length === 1 ? " page" : " pages");
@@ -552,6 +591,8 @@ function renderBookmarks(list) {
         allBookmarks.length === 0
           ? "Press Ctrl+D on a page to bookmark it, or import bookmarks with the button above."
           : "No bookmark title or address matches your search.";
+      document.getElementById("bookmarks-nomatch-clear").hidden =
+        allBookmarks.length === 0;
     }
   }
   var bmNote = document.getElementById("bookmarks-note");
@@ -563,8 +604,21 @@ function renderBookmarks(list) {
       : "";
   }
 }
+bindSearchKeys(document.getElementById("bookmarks-search"));
 document.getElementById("bookmarks-search").addEventListener("input", function (ev) {
   bookmarkQuery = ev.target.value.trim();
+  renderBookmarks(allBookmarks);
+});
+document.getElementById("bookmarks-nomatch-clear").addEventListener("click", function () {
+  var box = document.getElementById("bookmarks-search");
+  box.value = "";
+  box.dispatchEvent(new Event("input", { bubbles: true }));
+  box.focus();
+});
+document.getElementById("bookmarks-sort").addEventListener("click", function (ev) {
+  bookmarkSortAZ = !bookmarkSortAZ;
+  ev.currentTarget.textContent = bookmarkSortAZ ? "Sort: A\u2013Z" : "Sort: Newest";
+  ev.currentTarget.setAttribute("aria-pressed", bookmarkSortAZ ? "true" : "false");
   renderBookmarks(allBookmarks);
 });
 document.getElementById("bookmarks-import").addEventListener("click", function () {

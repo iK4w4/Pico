@@ -7,6 +7,13 @@
 <style>
 /*__SHARED_CSS__*/
 
+/* Reserve the scrollbar gutter on both edges: filtering a long
+   list down to a short one removes the scrollbar, and without
+   this the centered column jumps sideways by half its width.
+   both-edges keeps the column dead-center either way. Internal
+   pages only — the chrome never scrolls, so a gutter there
+   would only shift the toolbar. */
+html { scrollbar-gutter: stable both-edges; }
 body { min-height: 100vh; }
 .page { max-width: 880px; margin: 0 auto; padding: 32px 28px 44px; }
 
@@ -29,7 +36,7 @@ body { min-height: 100vh; }
   min-width: 160px; user-select: text;
 }
 #hist-search { transition: box-shadow 140ms ease; }
-#hist-search:focus-visible { box-shadow: var(--neu-inset), var(--neu-focus); }
+#hist-search:focus-visible { box-shadow: var(--neu-inset), var(--neu-focus-ring), var(--neu-focus); }
 /* Clear-range select: a raised control in the toolbar row,
    same 34px height and material as the button beside it;
    the native arrow is replaced by the app's stroke chevron. */
@@ -157,10 +164,11 @@ body { min-height: 100vh; }
     <span class="v" id="hist-ver">__PICO_VERSION__</span>
   </div>
   <p id="hist-count-line"></p>
+  <span class="visually-hidden" id="hist-status" role="status"></span>
 
   <div class="hist-toolbar">
-    <input class="well" id="hist-search" type="text" spellcheck="false" autocomplete="off"
-           placeholder="Search title or address" aria-label="Search history">
+    <input class="well" id="hist-search" dir="auto" type="text" spellcheck="false" autocomplete="off" inputmode="search" enterkeyhint="search"
+           placeholder="Search title or address  ( / )" aria-label="Search history">
     <span class="hist-range-wrap">
       <select id="hist-range" aria-label="Clear range">
         <option value="">Clear range…</option>
@@ -183,7 +191,8 @@ body { min-height: 100vh; }
   </div>
   <div class="empty" id="hist-nomatch" hidden>
     <b>Nothing matches.</b><br>
-    No page title or address matches your search.
+    No page title or address matches your search.<br>
+    <button class="hist-btn empty-clear" id="hist-nomatch-clear" type="button">Clear search</button>
   </div>
 
   <div class="footer">Pico __PICO_VERSION__ · by @iK4w4</div>
@@ -197,6 +206,7 @@ var INIT = __PICO_INIT_JSON__ || {};
    point, the formatters and the icon attach helper) is
    spliced in at assembly from assets/pageruntime.js —
    see core::assets. */
+/*__SEARCHFOLD__*/
 /*__SHARED_JS__*/
 
 var allEntries = Array.isArray(INIT.entries) ? INIT.entries : [];
@@ -215,6 +225,7 @@ var emptyEl = document.getElementById("hist-empty");
 var nomatchEl = document.getElementById("hist-nomatch");
 var countLineEl = document.getElementById("hist-count-line");
 var searchEl = document.getElementById("hist-search");
+bindSearchKeys(searchEl);
 var clearEl = document.getElementById("hist-clear");
 
 function dateGroup(ms) {
@@ -272,11 +283,14 @@ function formatWhen(ms) {
 }
 
 function localFilter(entries, q) {
-  if (!q) return entries;
-  var needle = q.toLowerCase();
+  var terms = searchFold(q).split(/\s+/).filter(Boolean);
+  if (!terms.length) return entries;
   return entries.filter(function (e) {
-    return String(e.title || "").toLowerCase().indexOf(needle) !== -1 ||
-           String(e.url || "").toLowerCase().indexOf(needle) !== -1;
+    var title = searchFold(e.title);
+    var url = searchFold(e.url);
+    return terms.every(function (term) {
+      return title.indexOf(term) !== -1 || url.indexOf(term) !== -1;
+    });
   });
 }
 
@@ -305,6 +319,11 @@ function renderNow() {
     ? "No history"
     : fmtInt(allEntries.length) + (allEntries.length === 1 ? " page" : " pages") + " remembered" +
       (q ? " · " + fmtInt(viewEntries.length) + " matching" : "");
+  announceCount(document.getElementById("hist-status"),
+    !q ? "" : viewEntries.length === 0
+      ? "No history pages match your search."
+      : fmtInt(viewEntries.length) +
+        (viewEntries.length === 1 ? " history page" : " history pages") + " matching.");
   clearEl.hidden = allEntries.length === 0;
 
   listEl.textContent = "";
@@ -452,6 +471,11 @@ function renderSearchInput() {
     render();
   }, 120);
 }
+document.getElementById("hist-nomatch-clear").addEventListener("click", function () {
+  searchEl.value = "";
+  searchEl.dispatchEvent(new Event("input", { bubbles: true }));
+  searchEl.focus();
+});
 searchEl.addEventListener("input", function () {
   var q = searchEl.value.trim();
   viewEntries = localFilter(allEntries, q);

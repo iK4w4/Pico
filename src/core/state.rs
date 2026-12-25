@@ -264,9 +264,27 @@ pub struct PersistState {
     pub lite_exempt_origins: Vec<String>,
     /// Remembered permission answers: (origin, kind,
     /// allowed). Kinds are the closed label set
-    /// (microphone/camera/location/notifications).
+    /// (microphone/camera/location/notifications/clipboard).
     #[serde(default)]
     pub permission_answers: Vec<(String, String, bool)>,
+    /// Auto-update: check for a newer release in the
+    /// background. Defaults ON for files written before
+    /// auto-update existed, matching the shipped default;
+    /// a check never installs anything — installing is
+    /// always the user's click.
+    #[serde(default = "default_true")]
+    pub update_auto_check: bool,
+    /// The release version the user dismissed (or that was
+    /// rolled back and blocked): that version is not
+    /// offered again. Empty = nothing dismissed. A bare
+    /// version string, never a URL.
+    #[serde(default)]
+    pub update_dismissed_version: String,
+    /// When the last update check ran (ms since the Unix
+    /// epoch; 0 = never), so checks keep their schedule
+    /// across restarts instead of firing on every launch.
+    #[serde(default)]
+    pub update_last_check_ms: u64,
 }
 
 fn default_theme() -> String {
@@ -283,6 +301,74 @@ fn default_download_connections() -> u32 {
 /// The downloads concurrency default.
 fn default_downloads_max_concurrent() -> u32 {
     3
+}
+
+/// The closed set of permission labels Pico prompts for.
+/// Persisted answers naming anything else are dropped on
+/// load ([`PersistState::sanitized`]).
+pub const PERMISSION_LABELS: [&str; 6] = [
+    "microphone",
+    "camera",
+    "location",
+    "notifications",
+    "clipboard",
+    "downloads",
+];
+
+/// What to do with one permission request from a page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionDecision {
+    Allow,
+    Deny,
+    Prompt(&'static str),
+}
+
+/// The label for a WebView2 permission kind, or `None`
+/// for kinds Pico never grants.
+pub fn permission_label(kind: i32) -> Option<&'static str> {
+    // COREWEBVIEW2_PERMISSION_KIND values (vendored bindings).
+    match kind {
+        1 => Some("microphone"),
+        2 => Some("camera"),
+        3 => Some("location"),
+        4 => Some("notifications"),
+        6 => Some("clipboard"),
+        7 => Some("downloads"),
+        _ => None,
+    }
+}
+
+/// Decide one permission request. `remembered` is the
+/// user's stored answer for this origin + kind, if any.
+///
+/// Clipboard-read (kind 6) is permission to read the
+/// system clipboard WITHOUT a user gesture — the opposite
+/// of a paste the user performs — so it asks first like
+/// the other sensitive kinds, remembered per origin. It
+/// is the one kind that still prompts with no origin (a
+/// local file page): that answer can only be remembered
+/// for the session, since there is no origin to persist
+/// it under. Multiple automatic downloads (kind 7) ask
+/// too: one click must not silently become a folder of
+/// files, but a site the user trusts can be remembered.
+/// Unknown kinds and origin-less requests for every
+/// other kind are denied.
+pub fn permission_decision(
+    kind: i32,
+    origin: &str,
+    remembered: Option<bool>,
+) -> PermissionDecision {
+    let Some(label) = permission_label(kind) else {
+        return PermissionDecision::Deny;
+    };
+    if origin.is_empty() && label != "clipboard" {
+        return PermissionDecision::Deny;
+    }
+    match remembered {
+        Some(true) => PermissionDecision::Allow,
+        Some(false) => PermissionDecision::Deny,
+        None => PermissionDecision::Prompt(label),
+    }
 }
 
 fn default_true() -> bool {
@@ -312,6 +398,9 @@ impl Default for PersistState {
             shield_exempt_origins: Vec::new(),
             lite_exempt_origins: Vec::new(),
             permission_answers: Vec::new(),
+            update_auto_check: true,
+            update_dismissed_version: String::new(),
+            update_last_check_ms: 0,
         }
     }
 }
@@ -400,10 +489,8 @@ impl PersistState {
             .into_iter()
             .filter_map(|(o, kind, allow)| {
                 let o = canonical_origin(&o)?;
-                (matches!(
-                    kind.as_str(),
-                    "microphone" | "camera" | "location" | "notifications"
-                ) && seen_perm.insert((o.clone(), kind.clone())))
+                (PERMISSION_LABELS.contains(&kind.as_str())
+                    && seen_perm.insert((o.clone(), kind.clone())))
                 .then_some((o, kind, allow))
             })
             .collect();
@@ -469,6 +556,19 @@ impl PersistState {
                 && !dir.chars().any(|c: char| c.is_control())
                 && crate::core::addr::is_safe_local_path(std::path::Path::new(dir))
         });
+        // The dismissed update version is a bare version
+        // string; anything longer than a version could
+        // ever be (or carrying whitespace/control, which
+        // no version does) is corrupt and clears rather
+        // than suppressing a real release forever.
+        if self.update_dismissed_version.chars().count() > 64
+            || self
+                .update_dismissed_version
+                .chars()
+                .any(|c: char| c.is_control() || c.is_whitespace())
+        {
+            self.update_dismissed_version.clear();
+        }
         self
     }
 }
@@ -664,6 +764,25 @@ pub fn merge_state_for_save_at(
         &disk.downloads_speed_limit_kbps,
         &ours.downloads_speed_limit_kbps,
     );
+    // Auto-update scalars follow the same baseline rule
+    // as `shield_on`: a second process that never touched
+    // them cannot revert the first process's toggle, its
+    // dismissed/blocked version, or its last-check stamp.
+    out.update_auto_check = pick(
+        &baseline.update_auto_check,
+        &disk.update_auto_check,
+        &ours.update_auto_check,
+    );
+    out.update_dismissed_version = pick(
+        &baseline.update_dismissed_version,
+        &disk.update_dismissed_version,
+        &ours.update_dismissed_version,
+    );
+    out.update_last_check_ms = pick(
+        &baseline.update_last_check_ms,
+        &disk.update_last_check_ms,
+        &ours.update_last_check_ms,
+    );
     // Per-site settings merge per key under the same
     // baseline rule, applied to each entry instead of the
     // whole list: an entry we left exactly as the baseline
@@ -676,33 +795,40 @@ pub fn merge_state_for_save_at(
     // processes changing DIFFERENT origins therefore both
     // keep their changes; the same origin changed on both
     // sides resolves to ours, the process saving now.
-    fn merge_keyed<T: PartialEq + Clone, K: PartialEq + Clone>(
-        baseline: &[T],
-        disk: &[T],
-        ours: &[T],
-        key: impl Fn(&T) -> K,
+    fn merge_keyed<'a, T: PartialEq + Clone, K: Eq + std::hash::Hash>(
+        baseline: &'a [T],
+        disk: &'a [T],
+        ours: &'a [T],
+        key: impl Fn(&'a T) -> K,
     ) -> Vec<T> {
-        fn find<'a, T, K: PartialEq>(
-            list: &'a [T],
-            wanted: &K,
-            key: &impl Fn(&T) -> K,
-        ) -> Option<&'a T> {
-            list.iter().find(|entry| &key(entry) == wanted)
+        // Indexed by borrowed key: the linear form cloned
+        // the origin string for every element scanned and
+        // cost ~40 ms a save with all four lists at cap.
+        // First occurrence wins, exactly as `find` did.
+        let mut baseline_by_key: std::collections::HashMap<K, &T> =
+            std::collections::HashMap::with_capacity(baseline.len());
+        for entry in baseline {
+            baseline_by_key.entry(key(entry)).or_insert(entry);
+        }
+        let mut disk_by_key: std::collections::HashMap<K, &T> =
+            std::collections::HashMap::with_capacity(disk.len());
+        for entry in disk {
+            disk_by_key.entry(key(entry)).or_insert(entry);
         }
         let mut merged: Vec<T> = Vec::new();
-        let mut seen: Vec<K> = Vec::new();
+        let mut seen: std::collections::HashSet<K> = std::collections::HashSet::new();
         for entry in ours {
             let k = key(entry);
-            if seen.contains(&k) {
+            if !seen.insert(k) {
                 continue;
             }
-            seen.push(k.clone());
-            if find(baseline, &k, &key) == Some(entry) {
+            let k = key(entry);
+            if baseline_by_key.get(&k) == Some(&entry) {
                 // Untouched by us: the disk side decides —
                 // its entry if it still has one, absence if
                 // the peer removed it.
-                if let Some(disk_entry) = find(disk, &k, &key) {
-                    merged.push(disk_entry.clone());
+                if let Some(disk_entry) = disk_by_key.get(&k) {
+                    merged.push((*disk_entry).clone());
                 }
             } else {
                 merged.push(entry.clone());
@@ -710,16 +836,15 @@ pub fn merge_state_for_save_at(
         }
         for entry in disk {
             let k = key(entry);
-            if seen.contains(&k) {
+            if !seen.insert(k) {
                 continue;
             }
-            seen.push(k.clone());
             // Absent from ours. It joins only when it was
             // absent from the baseline too (the peer added
             // it and we never touched that key); a baseline
             // entry missing from ours is our removal and
             // stays removed.
-            if find(baseline, &k, &key).is_none() {
+            if !baseline_by_key.contains_key(&key(entry)) {
                 merged.push(entry.clone());
             }
         }
@@ -729,25 +854,25 @@ pub fn merge_state_for_save_at(
         &baseline.zoom_by_origin,
         &disk.zoom_by_origin,
         &ours.zoom_by_origin,
-        |(origin, _)| origin.clone(),
+        |(origin, _)| origin.as_str(),
     );
     out.shield_exempt_origins = merge_keyed(
         &baseline.shield_exempt_origins,
         &disk.shield_exempt_origins,
         &ours.shield_exempt_origins,
-        |origin| origin.clone(),
+        |origin| origin.as_str(),
     );
     out.lite_exempt_origins = merge_keyed(
         &baseline.lite_exempt_origins,
         &disk.lite_exempt_origins,
         &ours.lite_exempt_origins,
-        |origin| origin.clone(),
+        |origin| origin.as_str(),
     );
     out.permission_answers = merge_keyed(
         &baseline.permission_answers,
         &disk.permission_answers,
         &ours.permission_answers,
-        |(origin, kind, _)| (origin.clone(), kind.clone()),
+        |(origin, kind, _)| (origin.as_str(), kind.as_str()),
     );
     out.sanitized()
 }
@@ -1074,12 +1199,6 @@ pub fn webview_data_dir() -> PathBuf {
     pico_dir().join("WebView2")
 }
 
-/// The Roaming appdata install's WebView2 profile folder
-/// (a migration SOURCE; never a context folder).
-pub fn appdata_webview_dir() -> PathBuf {
-    appdata_pico_dir().join("WebView2")
-}
-
 /// The migration cluster's read-only clearing helper is
 /// shared with [`save_to`] below (it was one private helper
 /// when both lived in this module).
@@ -1209,7 +1328,15 @@ fn temp_siblings(path: &Path) -> Vec<PathBuf> {
         for entry in entries.flatten() {
             let en = entry.file_name();
             let en = en.to_string_lossy();
-            if en.starts_with(name.as_ref()) && en.ends_with(".tmp") {
+            // Digits-only pid segment (`<name>.<pid>.tmp`
+            // is the only shape a save writes).
+            let pid_segment = en
+                .strip_prefix(name.as_ref())
+                .and_then(|rest| rest.strip_prefix('.'))
+                .and_then(|rest| rest.strip_suffix(".tmp"));
+            if pid_segment
+                .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
+            {
                 out.push(entry.path());
             }
         }
@@ -1337,6 +1464,85 @@ mod recovery_and_merge_tests {
     }
 
     const VALID: &str = r#"{"version":3,"theme":"dark","recents":[]}"#;
+
+    #[test]
+    fn clipboard_read_asks_first_and_remembers_per_origin() {
+        // Kind 6 is clipboard-read without a user gesture:
+        // it must never be allowed silently.
+        assert_eq!(
+            permission_decision(6, "https://clip.example", None),
+            PermissionDecision::Prompt("clipboard")
+        );
+        assert_eq!(
+            permission_decision(6, "https://clip.example", Some(true)),
+            PermissionDecision::Allow
+        );
+        assert_eq!(
+            permission_decision(6, "https://clip.example", Some(false)),
+            PermissionDecision::Deny
+        );
+        // A local file page has no origin: clipboard still
+        // prompts (session-only answer), other kinds deny
+        // even with a remembered grant, and unknown kinds
+        // always deny.
+        assert_eq!(
+            permission_decision(6, "", None),
+            PermissionDecision::Prompt("clipboard")
+        );
+        assert_eq!(
+            permission_decision(2, "", Some(true)),
+            PermissionDecision::Deny
+        );
+        assert_eq!(
+            permission_decision(99, "https://clip.example", Some(true)),
+            PermissionDecision::Deny
+        );
+        // Every prompted label is in the persisted closed set.
+        // Kind 7 (multiple automatic downloads) asks first
+        // and remembers per origin; with no origin it denies
+        // even with a remembered grant.
+        assert_eq!(
+            permission_decision(7, "https://dl.example", None),
+            PermissionDecision::Prompt("downloads")
+        );
+        assert_eq!(
+            permission_decision(7, "https://dl.example", Some(true)),
+            PermissionDecision::Allow
+        );
+        assert_eq!(
+            permission_decision(7, "", Some(true)),
+            PermissionDecision::Deny
+        );
+        for kind in [1, 2, 3, 4, 6, 7] {
+            let label = permission_label(kind).expect("known kind");
+            assert!(PERMISSION_LABELS.contains(&label));
+        }
+        // A persisted clipboard answer survives sanitizing;
+        // an unknown kind does not.
+        let s = PersistState {
+            permission_answers: vec![
+                (
+                    "https://clip.example".to_string(),
+                    "clipboard".to_string(),
+                    true,
+                ),
+                (
+                    "https://clip.example".to_string(),
+                    "sensors".to_string(),
+                    true,
+                ),
+            ],
+            ..PersistState::default()
+        };
+        assert_eq!(
+            s.sanitized().permission_answers,
+            vec![(
+                "https://clip.example".to_string(),
+                "clipboard".to_string(),
+                true
+            )]
+        );
+    }
 
     #[test]
     fn temp_recovery_attempted_on_non_notfound_read_failure() {

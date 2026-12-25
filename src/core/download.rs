@@ -534,6 +534,12 @@ fn sanitize_cookie(mut c: CookiePair) -> Option<CookiePair> {
     if let Some(stripped) = c.domain.strip_prefix('.') {
         c.domain = stripped.to_string();
     }
+    // A trailing dot is the same host (`example.com.` ==
+    // `example.com`); stored verbatim it never matched a
+    // request host, so the cookie silently never rode.
+    while c.domain.ends_with('.') {
+        c.domain.pop();
+    }
     if c.name.is_empty() || c.name.contains([';', '=']) || c.value.contains(';') {
         return None;
     }
@@ -1462,6 +1468,10 @@ pub fn url_host(url: &str) -> Option<String> {
     } else {
         host_port.split(':').next().unwrap_or("")
     };
+    // A trailing dot is the same host; trim it so every
+    // host comparison (cookie domain, capture allowance)
+    // judges `example.com.` and `example.com` alike.
+    let host = host.trim_end_matches('.');
     if host.is_empty() {
         None
     } else {
@@ -1741,6 +1751,11 @@ pub fn cookie_header(cookies: &[CookiePair], url: &str) -> Option<String> {
         }
         let domain = c.domain.to_lowercase();
         let domain = domain.strip_prefix('.').unwrap_or(&domain);
+        // Both sides of the comparison shed the trailing
+        // dot: the request host via `url_host`, the cookie
+        // domain here (a record persisted before the
+        // sanitizer trimmed it still has to match).
+        let domain = domain.trim_end_matches('.');
         if domain.is_empty() {
             continue;
         }
@@ -2540,14 +2555,21 @@ fn quarantine_task_file(path: &Path) {
 /// below skips them (the extension is not `json`) but nothing ever
 /// deleted them. Same age gate as the house stale-temp cleaners (>1
 /// h), so a live peer's in-flight save is never touched.
-/// Best-effort.
-fn sweep_stale_task_temps(entries: &[PathBuf]) {
+/// Best-effort. A temp that just recovered a task is kept: until
+/// the next save lands, it is the only complete copy.
+/// A parseable main file always wins over its temps (a crash
+/// between fsync and rename loses only that one update, never
+/// resurrects an older state); only a missing or quarantined
+/// main file recovers from the newest complete temp, and
+/// deleting a task removes its temps too, so a deleted task
+/// stays deleted.
+fn sweep_stale_task_temps(entries: &[PathBuf], keep: &HashSet<PathBuf>) {
     const STALE_TEMP: std::time::Duration = std::time::Duration::from_secs(3600);
     for path in entries {
         let is_temp = path
             .file_name()
             .is_some_and(|n| n.to_string_lossy().contains(".json.tmp-"));
-        if !is_temp {
+        if !is_temp || keep.contains(path) {
             continue;
         }
         let stale = std::fs::metadata(path)
@@ -2559,61 +2581,226 @@ fn sweep_stale_task_temps(entries: &[PathBuf]) {
     }
 }
 
+/// The task id a save temp belongs to, when `name` is exactly
+/// `<id>.json.tmp-<pid>-<seq>` with digit-only parts — a
+/// hand-placed lookalike is never read as a recovery copy.
+fn task_temp_id(name: &str) -> Option<u64> {
+    let (id, rest) = name.split_once(".json.tmp-")?;
+    let (pid, seq) = rest.split_once('-')?;
+    if [id, pid, seq]
+        .iter()
+        .any(|part| part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    id.parse().ok()
+}
+
 pub fn load_tasks(dir: &Path) -> Vec<TaskState> {
     let mut out: Vec<TaskState> = Vec::new();
     let Ok(entry_list) = std::fs::read_dir(dir) else {
         return out;
     };
     let entries: Vec<PathBuf> = entry_list.flatten().map(|e| e.path()).collect();
-    sweep_stale_task_temps(&entries);
-    let entries = entries.into_iter();
     let mut seen_ids: HashSet<u64> = HashSet::new();
     let mut claimed_names: HashSet<String> = HashSet::new();
-    for path in entries {
+    // Main files that exist but could not be read: a peer may
+    // hold them, so their temps are not recovery copies either.
+    let mut unreadable_ids: HashSet<u64> = HashSet::new();
+    let accept = |mut task: TaskState,
+                  seen: &mut HashSet<u64>,
+                  claimed: &mut HashSet<String>,
+                  out: &mut Vec<TaskState>| {
+        if matches!(task.status, TaskStatus::Downloading | TaskStatus::Queued) {
+            task.status = TaskStatus::Paused;
+        }
+        if !seen.insert(task.id) {
+            return;
+        }
+        // Name claims compare folded keys: `File.bin`
+        // and `file.bin` are one name on the downloads
+        // filesystem and must never load as two tasks
+        // sharing a `.part`.
+        if task.status != TaskStatus::Complete && claimed.contains(&name_key(&task.file_name)) {
+            task.file_name = dedupe_file_name(&task.file_name, |c| claimed.contains(&name_key(c)));
+        }
+        claimed.insert(name_key(&task.file_name));
+        out.push(task);
+    };
+    for path in &entries {
         match path.extension() {
             Some(ext) if ext == "json" => {}
             _ => continue,
         }
-        match std::fs::metadata(&path) {
+        let file_id = path
+            .file_stem()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.parse::<u64>().ok());
+        match std::fs::metadata(path) {
             Ok(meta) if meta.len() <= MAX_TASK_FILE_BYTES => {}
             Ok(_) => {
-                quarantine_task_file(&path);
+                quarantine_task_file(path);
                 continue;
             }
-            Err(_) => continue,
+            Err(_) => {
+                if let Some(id) = file_id {
+                    unreadable_ids.insert(id);
+                }
+                continue;
+            }
         }
-        let Ok(text) = std::fs::read_to_string(&path) else {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            if let Some(id) = file_id {
+                unreadable_ids.insert(id);
+            }
             continue;
         };
         let Ok(task) = serde_json::from_str::<TaskState>(&text) else {
-            quarantine_task_file(&path);
+            quarantine_task_file(path);
             continue;
         };
-        if let Some(mut task) = task.sanitized() {
+        if let Some(task) = task.sanitized() {
+            accept(task, &mut seen_ids, &mut claimed_names, &mut out);
+        } else {
+            quarantine_task_file(path);
+        }
+    }
+    // Recovery: a missing or quarantined main file falls back
+    // to its newest complete save temp. Torn or oversized
+    // temps are skipped for the next older complete one; the
+    // record inside must carry the id its name claims.
+    let mut temps: Vec<(u64, PathBuf)> = entries
+        .iter()
+        .filter_map(|path| {
+            let id = task_temp_id(path.file_name()?.to_str()?)?;
+            Some((id, path.clone()))
+        })
+        .filter(|(id, _)| !seen_ids.contains(id) && !unreadable_ids.contains(id))
+        .collect();
+    temps.sort_by(|a, b| {
+        let modified = |p: &PathBuf| {
+            std::fs::metadata(p)
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
+        };
+        modified(&b.1).cmp(&modified(&a.1)).then(b.1.cmp(&a.1))
+    });
+    let mut recovered_from: HashSet<PathBuf> = HashSet::new();
+    for (id, path) in &temps {
+        if seen_ids.contains(id) {
+            continue;
+        }
+        match std::fs::metadata(path) {
+            Ok(meta) if meta.len() <= MAX_TASK_FILE_BYTES => {}
+            _ => continue,
+        }
+        let Ok(text) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        let Ok(task) = serde_json::from_str::<TaskState>(&text) else {
+            continue;
+        };
+        if task.id != *id {
+            continue;
+        }
+        if let Some(task) = task.sanitized() {
+            accept(task, &mut seen_ids, &mut claimed_names, &mut out);
+            if seen_ids.contains(id) {
+                recovered_from.insert(path.clone());
+            }
+        }
+    }
+    sweep_stale_task_temps(&entries, &recovered_from);
+    out.sort_by(|a, b| a.added_ms.cmp(&b.added_ms).then(a.id.cmp(&b.id)));
+    out
+}
+
+/// The outcome of re-reading ONE task record from disk,
+/// for the foreign-reclaim path: the in-memory snapshot
+/// of a foreign task is as old as the peer's last save
+/// this process happened to load, so reclaiming from it
+/// resurrects stale name/url/cookies/segments — and a
+/// record the peer DELETED must stay deleted.
+#[derive(Debug)]
+pub enum TaskRecordReload {
+    /// `<id>.json` is gone: the task was deleted (or
+    /// cleared) by its owner. Drop the runtime entry;
+    /// never resurrect it from the stale snapshot, and
+    /// never recover it from a save temp either.
+    Gone,
+    /// The record on disk, parsed and sanitized exactly
+    /// as [`load_tasks`] sanitizes (`Downloading`/`Queued`
+    /// park as `Paused`: nothing is running in THIS
+    /// process yet). Adopt it before claiming.
+    Present(Box<TaskState>),
+    /// The file exists but cannot be read or parsed
+    /// (oversized, torn, wrong id, unsanitizable): no
+    /// evidence either way. Do not reclaim from the
+    /// stale snapshot and do not drop the entry; a later
+    /// beat retries. Unlike [`load_tasks`] this never
+    /// quarantines — the file may be a live peer's.
+    Unreadable,
+}
+
+pub fn reload_task_record(dir: &Path, id: u64) -> TaskRecordReload {
+    let path = dir.join(format!("{id}.json"));
+    let text = match std::fs::metadata(&path) {
+        Ok(meta) if meta.len() <= MAX_TASK_FILE_BYTES => match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return TaskRecordReload::Gone,
+            Err(_) => return TaskRecordReload::Unreadable,
+        },
+        Ok(_) => return TaskRecordReload::Unreadable,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return TaskRecordReload::Gone,
+        Err(_) => return TaskRecordReload::Unreadable,
+    };
+    let Ok(task) = serde_json::from_str::<TaskState>(&text) else {
+        return TaskRecordReload::Unreadable;
+    };
+    if task.id != id {
+        return TaskRecordReload::Unreadable;
+    }
+    match task.sanitized() {
+        Some(mut task) => {
             if matches!(task.status, TaskStatus::Downloading | TaskStatus::Queued) {
                 task.status = TaskStatus::Paused;
             }
-            if !seen_ids.insert(task.id) {
-                continue;
-            }
-            // Name claims compare folded keys: `File.bin`
-            // and `file.bin` are one name on the downloads
-            // filesystem and must never load as two tasks
-            // sharing a `.part`.
-            if task.status != TaskStatus::Complete
-                && claimed_names.contains(&name_key(&task.file_name))
-            {
-                task.file_name =
-                    dedupe_file_name(&task.file_name, |c| claimed_names.contains(&name_key(c)));
-            }
-            claimed_names.insert(name_key(&task.file_name));
-            out.push(task);
-        } else {
-            quarantine_task_file(&path);
+            TaskRecordReload::Present(Box::new(task))
         }
+        None => TaskRecordReload::Unreadable,
     }
-    out.sort_by(|a, b| a.added_ms.cmp(&b.added_ms).then(a.id.cmp(&b.id)));
-    out
+}
+
+/// Atomically replace a small text file's contents:
+/// write a unique sibling temp, fsync, rename over the
+/// destination. Used to repair a torn (empty/unparseable)
+/// claim file in place — a plain `write` could tear
+/// again on crash, and `create_new` can never succeed
+/// while the torn file exists. Returns false on any
+/// failure, leaving the destination as it was (the temp
+/// is cleaned up best-effort).
+pub fn atomic_replace_text(path: &Path, content: &str) -> bool {
+    static REPLACE_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = REPLACE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+        return false;
+    };
+    let tmp = path.with_file_name(format!("{name}.repair-{}-{seq}", std::process::id()));
+    let written = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(content.as_bytes())?;
+        f.sync_all()
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    if crate::core::persist::durable_replace(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    true
 }
 
 /// Persist one task atomically: serialize to
@@ -2639,7 +2826,7 @@ pub fn load_tasks(dir: &Path) -> Vec<TaskState> {
 /// is claimed with `create_new` (atomic on Windows and
 /// POSIX), held only for the milliseconds a save takes,
 /// and released on drop. A lock older than
-/// [`SAVE_LOCK_STALE_MS`] is treated as a crashed holder's
+/// `SAVE_LOCK_STALE_MS` is treated as a crashed holder's
 /// leftover and broken. If the lock cannot be taken within
 /// [`SAVE_LOCK_WAIT_MS`] the save proceeds WITHOUT it —
 /// the atomic rename remains the correctness floor and a
@@ -2676,10 +2863,17 @@ pub fn save_lock_holds_token(path: &Path, token: &str) -> bool {
 }
 
 /// The wait budget ran out — break the lock and retry, or
-/// proceed unlocked? A live holder's critical section is
-/// milliseconds, so a lock whose mtime has not moved across the
-/// WHOLE wait is not making progress (a crashed holder's
-/// leftover, or a wedged one): break it, once.
+/// proceed unlocked? Breaking is reserved for a lock
+/// whose mtime is older than the stale horizon
+/// (`SAVE_LOCK_STALE_MS`): a lock younger than that may
+/// belong to a live holder in a slow critical section
+/// (a save fsync on a busy disk), and a waiter that merely
+/// waited out its own 2 s budget must never break it —
+/// that put two processes in the write window at once.
+/// A young lock means the waiter proceeds WITHOUT the
+/// lock (the atomic rename remains the correctness
+/// floor, per the SaveLock design) or, for callers that
+/// check `is_held`, walks away.
 #[derive(Debug, PartialEq, Eq)]
 pub enum LockWaitVerdict {
     BreakAndRetry,
@@ -2690,8 +2884,18 @@ pub fn lock_wait_verdict(
     first_mtime: Option<std::time::SystemTime>,
     now_mtime: Option<std::time::SystemTime>,
     already_broke: bool,
+    now: std::time::SystemTime,
 ) -> LockWaitVerdict {
-    if !already_broke && first_mtime.is_some() && first_mtime == now_mtime {
+    let lock_age_ms = now_mtime.and_then(|mtime| {
+        now.duration_since(mtime)
+            .ok()
+            .map(|age| age.as_millis() as u64)
+    });
+    if !already_broke
+        && first_mtime.is_some()
+        && first_mtime == now_mtime
+        && lock_age_ms.is_some_and(|age| age > SAVE_LOCK_STALE_MS)
+    {
         LockWaitVerdict::BreakAndRetry
     } else {
         LockWaitVerdict::ProceedUnlocked
@@ -2718,8 +2922,16 @@ impl SaveLock {
 
     pub fn acquire_named(dir: &Path, name: &str) -> Self {
         let path = dir.join(name);
-        let start = std::time::Instant::now();
+        // `start` is the current holder's wait clock: it
+        // resets whenever the holder changes, so a waiter
+        // never proceeds unlocked (or breaks the lock)
+        // against a holder who only just claimed it.
+        // `total_start` bounds the whole wait so a stream
+        // of holders cannot starve a save forever.
+        let mut start = std::time::Instant::now();
+        let total_start = std::time::Instant::now();
         let mut first_mtime: Option<std::time::SystemTime> = None;
+        let mut seen_token: Option<String> = None;
         let mut broke = false;
         loop {
             match std::fs::OpenOptions::new()
@@ -2762,8 +2974,37 @@ impl SaveLock {
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+                    if mtime.is_none() {
+                        // Released between the claim attempt
+                        // and the stat: retry the claim
+                        // instead of proceeding unlocked
+                        // against a lock that is now free.
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                        continue;
+                    }
+                    // A new holder means progress: restart
+                    // this holder's wait clock. The token
+                    // is the identity; mtime alone can
+                    // repeat across fast handovers.
+                    let token = std::fs::read_to_string(&path)
+                        .map(|contents| contents.trim().to_string())
+                        .ok();
+                    if seen_token.is_some() && token != seen_token {
+                        start = std::time::Instant::now();
+                        first_mtime = mtime;
+                    }
+                    if token.is_some() {
+                        seen_token = token;
+                    }
                     if first_mtime.is_none() {
                         first_mtime = mtime;
+                    }
+                    if total_start.elapsed().as_millis() as u64 >= SAVE_LOCK_STALE_MS {
+                        return Self {
+                            path,
+                            held: false,
+                            token: None,
+                        };
                     }
                     let stale = mtime.is_some_and(|t| {
                         t.elapsed()
@@ -2772,14 +3013,23 @@ impl SaveLock {
                     if stale {
                         let _ = std::fs::remove_file(&path);
                         first_mtime = None;
+                        seen_token = None;
+                        start = std::time::Instant::now();
                         continue;
                     }
                     if start.elapsed().as_millis() as u64 >= SAVE_LOCK_WAIT_MS {
-                        match lock_wait_verdict(first_mtime, mtime, broke) {
+                        match lock_wait_verdict(
+                            first_mtime,
+                            mtime,
+                            broke,
+                            std::time::SystemTime::now(),
+                        ) {
                             LockWaitVerdict::BreakAndRetry => {
                                 let _ = std::fs::remove_file(&path);
                                 broke = true;
                                 first_mtime = None;
+                                seen_token = None;
+                                start = std::time::Instant::now();
                                 continue;
                             }
                             LockWaitVerdict::ProceedUnlocked => {
@@ -2798,7 +3048,7 @@ impl SaveLock {
                         path,
                         held: false,
                         token: None,
-                    }
+                    };
                 }
             }
         }
@@ -2871,10 +3121,24 @@ pub fn save_task(dir: &Path, t: &TaskState) -> std::io::Result<()> {
     crate::core::persist::durable_replace(&tmp, &dest)
 }
 
-/// Remove a task's state file (best-effort: cancel paths
-/// call this whether or not the file is still there).
+/// Remove a task's state file and any save temps it left
+/// (best-effort: cancel paths call this whether or not the
+/// file is still there). The temps go too, or the loader's
+/// recovery would resurrect a deleted task.
 pub fn delete_task_file(dir: &Path, id: u64) {
     let _ = std::fs::remove_file(dir.join(format!("{id}.json")));
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for path in entries.flatten().map(|e| e.path()) {
+            let is_own_temp = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(task_temp_id)
+                == Some(id);
+            if is_own_temp {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
 }
 
 /// Where downloads land: a user-changed downloads directory (a
@@ -3002,6 +3266,111 @@ mod remaster_load_tests {
         assert_eq!(loaded.len(), 1);
         assert!(!stale.exists(), "the stale crash leftover is swept");
         assert!(fresh.exists(), "a fresh temp may be a live peer's save");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_or_missing_main_recovers_newest_complete_temp() {
+        let dir = scratch("recover");
+        // Corrupt main, torn newer temp, complete older temp.
+        std::fs::write(dir.join("9.json"), "{not json").unwrap();
+        let complete = dir.join("9.json.tmp-4242-3");
+        std::fs::write(&complete, task_json(9, "https://example.com/f.bin")).unwrap();
+        let torn = dir.join("9.json.tmp-4242-4");
+        std::fs::write(&torn, "{\"id\":9").unwrap();
+        // Missing main entirely; lookalike and id-mismatch
+        // temps must never be read.
+        std::fs::write(
+            dir.join("10.json.tmp-4242-1"),
+            task_json(10, "https://example.com/g.bin"),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("11.json.bak.tmp"),
+            task_json(11, "https://example.com/h.bin"),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("12.json.tmp-4242-1"),
+            task_json(13, "https://example.com/i.bin"),
+        )
+        .unwrap();
+        let loaded = load_tasks(&dir);
+        let ids: Vec<u64> = loaded.iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![9, 10], "only complete matching temps recover");
+        assert!(dir.join("9.json.corrupt").exists(), "evidence kept");
+        assert!(complete.exists(), "recovery copy kept until next save");
+        // Deleting removes the record and its temps, so the
+        // task cannot come back on the next load.
+        delete_task_file(&dir, 9);
+        assert!(!complete.exists() && !torn.exists());
+        let ids: Vec<u64> = load_tasks(&dir).iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![10]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reload_task_record_distinguishes_gone_present_unreadable() {
+        let dir = scratch("reload");
+        // Gone: no file, and a save temp does NOT resurrect.
+        std::fs::write(
+            dir.join("5.json.tmp-4242-1"),
+            task_json(5, "https://example.com/f.bin"),
+        )
+        .unwrap();
+        assert!(matches!(
+            reload_task_record(&dir, 5),
+            TaskRecordReload::Gone
+        ));
+        // Present: on-disk fields win, Downloading parks.
+        let mut text = task_json(6, "https://example.com/new.bin");
+        text = text.replace("\"paused\"", "\"downloading\"");
+        std::fs::write(dir.join("6.json"), text).unwrap();
+        match reload_task_record(&dir, 6) {
+            TaskRecordReload::Present(task) => {
+                assert_eq!(task.url, "https://example.com/new.bin");
+                assert_eq!(task.status, TaskStatus::Paused);
+            }
+            other => panic!("expected Present, got {other:?}"),
+        }
+        // Unreadable: torn JSON, and a record carrying a
+        // different id than its file name.
+        std::fs::write(dir.join("7.json"), "{not json").unwrap();
+        assert!(matches!(
+            reload_task_record(&dir, 7),
+            TaskRecordReload::Unreadable
+        ));
+        std::fs::write(
+            dir.join("8.json"),
+            task_json(9, "https://example.com/f.bin"),
+        )
+        .unwrap();
+        assert!(matches!(
+            reload_task_record(&dir, 8),
+            TaskRecordReload::Unreadable
+        ));
+        // Reload never quarantines a peer's file.
+        assert!(dir.join("7.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_replace_text_repairs_a_torn_file() {
+        let dir = scratch("repair");
+        let claim = dir.join("3.claim");
+        std::fs::write(&claim, "").unwrap();
+        assert!(atomic_replace_text(&claim, "token\n123\n3\nf.bin\n"));
+        assert_eq!(
+            std::fs::read_to_string(&claim).unwrap(),
+            "token\n123\n3\nf.bin\n"
+        );
+        // No repair temp left behind.
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".repair-"))
+            .collect();
+        assert!(leftovers.is_empty(), "repair temp cleaned: {leftovers:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

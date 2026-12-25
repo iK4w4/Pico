@@ -26,3 +26,6 @@ pico*-verify/
 .DS_Store
 Thumbs.db
 *.tmp
+
+# Local test/build scratch
+tmp/

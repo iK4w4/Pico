@@ -150,7 +150,7 @@ pub enum Command {
     /// A row of Pico's own context menu was picked. The id is
     /// validated at parse time against the menu model's
     /// whitelist (`core::ctxmenu::CTX_IDS`) — the chrome page
-    /// can only ever name one of the fourteen ids the model
+    /// can only ever name one of the ids the model
     /// can emit, so a forged or confused sender cannot turn
     /// this verb into a stock-menu action the shell never
     /// offered.
@@ -212,6 +212,8 @@ pub enum Command {
         dir: i32,
     },
     FindClose,
+    /// Toggle match-case for the find session.
+    FindCaseToggle,
     /// Page zoom: dir +1 in, -1 out, 0 reset. Persisted per
     /// origin by the app.
     Zoom {
@@ -224,6 +226,15 @@ pub enum Command {
     /// tab-command reopen bodies.
     TabSearchOpen,
     TabSearchClose,
+    /// Shortcuts help overlay open/close (F1); the list is
+    /// static chrome markup, so no payload crosses IPC.
+    HelpOpen,
+    HelpClose,
+    /// Copy the support report (help panel footer). The
+    /// chrome names no payload — the app assembles the
+    /// report from its own state (`core::diagnostics`),
+    /// so a forged sender cannot put text on the clipboard.
+    DiagnosticsCopy,
     /// Print the active page (Ctrl+P).
     PrintPage,
     /// Screenshot the active page to Downloads
@@ -257,6 +268,28 @@ pub enum Command {
     },
     /// Ctrl+N: new Pico window.
     NewWindow,
+    /// Update verbs. The chrome names no payload — no URL,
+    /// version or hash crosses IPC for updates; the app
+    /// holds the release it found and every verb acts on
+    /// that one. `UpdateCheck` is the manual check (help
+    /// panel), `UpdateInstall` downloads and stages the
+    /// offered release, `UpdateRestart` swaps it in and
+    /// relaunches, `UpdateDismiss` is Later (persist the
+    /// dismissed version), `UpdateAutoToggle` flips the
+    /// automatic-check setting, `UpdateOpen`/`UpdateClose`
+    /// show and hide the dialog, `UpdateCancel` stops a
+    /// download in progress, and `UpdateViewRelease` opens
+    /// the release page in a new tab (the app picks the
+    /// URL, never the chrome).
+    UpdateCheck,
+    UpdateInstall,
+    UpdateRestart,
+    UpdateDismiss,
+    UpdateAutoToggle,
+    UpdateOpen,
+    UpdateClose,
+    UpdateCancel,
+    UpdateViewRelease,
 }
 
 /// A parsed chrome command with its dedupe identity.
@@ -285,14 +318,57 @@ fn allowed_command_keys(t: &str) -> Option<&'static [&'static str]> {
     const ID: &[&str] = &["t", "v", "boot", "req", "id"];
     const TABXY: &[&str] = &["t", "v", "boot", "req", "tab", "x", "y"];
     match t {
-        "ready" | "new_tab" | "back" | "forward" | "reload" | "home" | "open_file"
-        | "theme_toggle" | "shield_toggle" | "lite_toggle" | "teleport" | "teleport_close"
-        | "teleport_copy" | "palette" | "palette_close" | "ctx_close" | "win_min" | "win_max"
-        | "win_drag" | "win_close" | "suggest_close" | "history_page" | "tab_menu_close"
-        | "stop_load" | "find_open" | "find_close" | "fullscreen_toggle" | "tab_search_open"
-        | "tab_search_close" | "print_page" | "screenshot" | "site_panel_open"
-        | "site_panel_close" | "site_shield_toggle" | "site_lite_toggle" | "reader_toggle"
-        | "clear_site_data" | "new_window" => Some(COMMON),
+        "ready"
+        | "new_tab"
+        | "back"
+        | "forward"
+        | "reload"
+        | "home"
+        | "open_file"
+        | "theme_toggle"
+        | "shield_toggle"
+        | "lite_toggle"
+        | "teleport"
+        | "teleport_close"
+        | "teleport_copy"
+        | "palette"
+        | "palette_close"
+        | "ctx_close"
+        | "win_min"
+        | "win_max"
+        | "win_drag"
+        | "win_close"
+        | "suggest_close"
+        | "history_page"
+        | "tab_menu_close"
+        | "stop_load"
+        | "find_open"
+        | "find_close"
+        | "find_case_toggle"
+        | "fullscreen_toggle"
+        | "tab_search_open"
+        | "tab_search_close"
+        | "help_open"
+        | "help_close"
+        | "diagnostics_copy"
+        | "print_page"
+        | "screenshot"
+        | "site_panel_open"
+        | "site_panel_close"
+        | "site_shield_toggle"
+        | "site_lite_toggle"
+        | "reader_toggle"
+        | "clear_site_data"
+        | "new_window"
+        | "update_check"
+        | "update_install"
+        | "update_restart"
+        | "update_dismiss"
+        | "update_auto_toggle"
+        | "update_open"
+        | "update_close"
+        | "update_cancel"
+        | "update_view_release" => Some(COMMON),
         "cycle_tab_from" => Some(&["t", "v", "boot", "req", "tab", "dir"]),
         "social" => Some(SOCIAL),
         "tab_menu_open" => Some(TABXY),
@@ -1162,6 +1238,9 @@ mod tests {
         let env = parse_command(r#"{"v":1,"boot":"b","req":4,"t":"tab_menu_close"}"#)
             .expect("tab_menu_close parses");
         assert_eq!(env.cmd, Command::TabMenuClose);
+        let env = parse_command(r#"{"v":1,"boot":"b","req":5,"t":"find_case_toggle"}"#)
+            .expect("find_case_toggle parses");
+        assert_eq!(env.cmd, Command::FindCaseToggle);
         // Missing a coordinate, an absurd coordinate, and
         // an extra field are all rejected at the gate.
         assert!(

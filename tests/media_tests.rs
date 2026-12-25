@@ -6,8 +6,9 @@
 //! way this file's constants demand.
 
 use pico_core::core::media::{
-    args_are_media_safe, classify_media_status, compose_user_agent, probe_target, MediaClass,
-    MediaProbeBudget, FALLBACK_BROWSER_VERSION, MEDIA_PROBE_LOG_LIMIT_PER_TAB, PICO_BROWSER_ARGS,
+    args_are_media_safe, browser_args, classify_media_status, compose_user_agent, probe_target,
+    MediaClass, MediaProbeBudget, FALLBACK_BROWSER_VERSION, MEDIA_PROBE_LOG_LIMIT_PER_TAB,
+    PICO_BROWSER_ARGS,
 };
 use pico_core::core::state::{pico_dir, webview_data_dir};
 
@@ -83,6 +84,25 @@ fn the_pinned_args_are_media_safe_and_match_wrys_former_default() {
     assert!(PICO_BROWSER_ARGS
         .contains("--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection"));
     assert!(PICO_BROWSER_ARGS.contains("--autoplay-policy=no-user-gesture-required"));
+    // The discrete-GPU request rides in both spellings;
+    // rendering is in the runtime's child process, so
+    // this switch is the only lever that reaches it.
+    assert!(PICO_BROWSER_ARGS.contains("--force-high-performance-gpu"));
+    assert!(PICO_BROWSER_ARGS.contains("--force_high_performance_gpu"));
+}
+
+#[test]
+fn power_saving_choice_drops_the_force_gpu_switch() {
+    let forced = browser_args(true, false);
+    assert!(forced.contains("--force-high-performance-gpu"));
+    assert!(args_are_media_safe(&forced));
+    let saving = browser_args(false, false);
+    assert!(!saving.contains("force-high-performance"));
+    assert!(!saving.contains("force_high_performance"));
+    assert!(args_are_media_safe(&saving));
+    let software = browser_args(false, true);
+    assert!(software.ends_with(" --disable-gpu"));
+    assert!(!software.contains("force-high-performance"));
 }
 
 #[test]
@@ -99,6 +119,11 @@ fn media_hostile_args_are_refused() {
         "--proxy-server=http://127.0.0.1:8080",
         "--disable-features=",
         "--unknown-flag",
+        // Adapter choice is the only GPU lever allowed;
+        // every other GPU switch stays refused.
+        "--ignore-gpu-blocklist",
+        "--use-angle=gl",
+        "--enable-gpu-rasterization",
     ] {
         assert!(!args_are_media_safe(hostile), "must refuse: {hostile}");
         assert!(
@@ -266,8 +291,12 @@ fn source_scan_browser_args_are_pinned_everywhere_and_never_hostile() {
     assert_eq!(named.len(), 2, "both call sites must use the helper");
     assert_eq!(
         app.matches("PICO_BROWSER_ARGS").count(),
-        2,
-        "the constant is named only inside browser_args()"
+        0,
+        "composition lives in core::media::browser_args"
+    );
+    assert!(
+        app.contains("media::browser_args("),
+        "the shell composes through core::media"
     );
     // And no media-hostile flag text anywhere in the shell.
     for hostile in [
@@ -753,9 +782,10 @@ fn source_scan_got_focus_registration_lives_in_build_content_view() {
     // the identical law.
     assert_eq!(
         app.matches("close_all_panels()").count(),
-        8,
+        12,
         "close_all_panels is called from the ContentFocus arm, the Focused(false) arm, \
-         on_context_menu, open_tab_menu, and the tab-search/site-panel openers"
+         on_context_menu, open_tab_menu, and the tab-search/site-panel/help/update openers \
+         (the help opener rides both the chrome command and the F1 event)"
     );
 }
 

@@ -10,6 +10,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -33,8 +34,8 @@ use pico_core::core::action::{
     dispatch as dispatch_action, kind_label, looks_like_action, ActionSource, Decision, Requester,
 };
 use pico_core::core::addr::{
-    is_allowed_navigation_url, normalize_pico_url, parse_input, route_new_window, submit_route,
-    web_origin, NewWindowRoute, SubmitRoute, Target,
+    external_protocol_allowed, is_allowed_navigation_url, is_external_protocol, normalize_pico_url,
+    parse_input, route_new_window, submit_route, web_origin, NewWindowRoute, SubmitRoute, Target,
 };
 use pico_core::core::assets;
 use pico_core::core::detect::{signature, Listener, ScanOutcome, Service, TitleCache};
@@ -237,11 +238,6 @@ impl ShieldWake {
             cv: std::sync::Condvar::new(),
         }
     }
-    // `generation`/`wait_change` are live in the publish
-    // tree's acquire thread; the dev tree installs its
-    // embedded lists synchronously and never parks on this
-    // Condvar, so there they are carried for the shared
-    // shape only.
     #[allow(dead_code)]
     fn generation(&self) -> u64 {
         *self
@@ -1025,19 +1021,155 @@ fn set_app_user_model_id() -> String {
 static SOFTWARE_RENDERING: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Graphics-preference outcome from startup registration
+/// (see `register_graphics_preference`), encoded for an
+/// atomic: 0 registered, 1 already high performance,
+/// 2 respected power saving, 3 failed, 4 not applicable.
+/// Read by the diagnostics report.
+static GPU_PREFERENCE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(4);
+
+fn gpu_preference_state() -> pico_core::core::gpupref::GpuPrefState {
+    use pico_core::core::gpupref::GpuPrefState as G;
+    match GPU_PREFERENCE.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => G::Registered,
+        1 => G::AlreadyHighPerformance,
+        2 => G::RespectedPowerSaving,
+        3 => G::Failed,
+        _ => G::NotApplicable,
+    }
+}
+
+/// Ask Windows to render Pico on the discrete
+/// high-performance GPU on hybrid-graphics laptops.
+///
+/// Without a per-app graphics preference the OS leaves
+/// browser-class apps on the integrated GPU, so GPU
+/// acceleration runs — but on the weak GPU. The
+/// preference lives under
+/// `HKCU\Software\Microsoft\DirectX\UserGpuPreferences`,
+/// one string value per exe path (`GpuPreference=2;`
+/// is high performance). Pico is portable, so the
+/// current exe path is registered on every launch; an
+/// explicit power-saving choice for that path is the
+/// user's and is kept (see `core::gpupref::decide`).
+/// Runs before any window or WebView exists; the OS
+/// reads the preference at process start, so a value
+/// written this launch takes full effect from the next
+/// launch. Returns a log line (outcome only, never the
+/// exe path).
+#[cfg(windows)]
+fn register_graphics_preference() -> &'static str {
+    use pico_core::core::gpupref::{decide, GpuPrefAction};
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyW, RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+        REG_SZ,
+    };
+    let fail = |why: &'static str| {
+        GPU_PREFERENCE.store(3, std::sync::atomic::Ordering::Relaxed);
+        why
+    };
+    let Ok(exe) = std::env::current_exe() else {
+        return fail("graphics preference: could not resolve the exe path; OS default GPU");
+    };
+    let exe_name: Vec<u16> = exe
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let subkey: Vec<u16> = "Software\\Microsoft\\DirectX\\UserGpuPreferences"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut key: HKEY = std::ptr::null_mut();
+    // SAFETY: NUL-terminated buffers outlive the calls;
+    // the key is closed on every path that opened it.
+    unsafe {
+        // RegCreateKeyW opens-or-creates with full
+        // access to this per-user key.
+        if RegCreateKeyW(HKEY_CURRENT_USER, subkey.as_ptr(), &mut key) != 0 {
+            return fail("graphics preference: registry key unavailable; OS default GPU");
+        }
+        // Read the existing value, if any. Values are
+        // short `key=value;` strings; the cap only
+        // guards against a planted giant value.
+        let mut buf = vec![0u8; 4096];
+        let mut len = buf.len() as u32;
+        let mut kind = 0u32;
+        let read = RegQueryValueExW(
+            key,
+            exe_name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut kind,
+            buf.as_mut_ptr(),
+            &mut len,
+        );
+        let existing = if read == 0 && kind == REG_SZ {
+            let units: Vec<u16> = buf[..len as usize]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u16::from_le_bytes(*pair))
+                .take_while(|unit| *unit != 0)
+                .collect();
+            Some(String::from_utf16_lossy(&units))
+        } else {
+            None
+        };
+        let outcome = match decide(existing.as_deref()) {
+            GpuPrefAction::AlreadyHighPerformance => {
+                GPU_PREFERENCE.store(1, std::sync::atomic::Ordering::Relaxed);
+                "graphics preference: high-performance GPU already set for this exe"
+            }
+            GpuPrefAction::RespectPowerSaving => {
+                GPU_PREFERENCE.store(2, std::sync::atomic::Ordering::Relaxed);
+                "graphics preference: power-saving choice kept (set in Windows graphics settings)"
+            }
+            GpuPrefAction::Write(value) => {
+                let bytes: Vec<u8> = value
+                    .encode_utf16()
+                    .chain(std::iter::once(0))
+                    .flat_map(u16::to_le_bytes)
+                    .collect();
+                if RegSetValueExW(
+                    key,
+                    exe_name.as_ptr(),
+                    0,
+                    REG_SZ,
+                    bytes.as_ptr(),
+                    bytes.len() as u32,
+                ) == 0
+                {
+                    GPU_PREFERENCE.store(0, std::sync::atomic::Ordering::Relaxed);
+                    "graphics preference: high-performance GPU registered for this exe (full effect from next launch)"
+                } else {
+                    fail("graphics preference: registry write failed; OS default GPU")
+                }
+            }
+        };
+        RegCloseKey(key);
+        outcome
+    }
+}
+
+#[cfg(not(windows))]
+fn register_graphics_preference() -> &'static str {
+    "graphics preference: not applicable (non-Windows)"
+}
+
 /// The pinned browser arguments, plus `--disable-gpu` after a
 /// software-rendering fallback. The pinned set itself never
 /// changes (media law); the fallback flag is the one deliberate,
 /// logged degradation.
 fn browser_args() -> String {
-    if SOFTWARE_RENDERING.load(std::sync::atomic::Ordering::Relaxed) {
-        format!(
-            "{} --disable-gpu",
-            pico_core::core::media::PICO_BROWSER_ARGS
-        )
-    } else {
-        pico_core::core::media::PICO_BROWSER_ARGS.to_string()
-    }
+    use pico_core::core::gpupref::GpuPrefState as G;
+    // An explicit power-saving choice kept at startup
+    // also drops the force-high-performance switch, so
+    // the choice holds in the GPU child process too.
+    let force = gpu_preference_state() != G::RespectedPowerSaving;
+    pico_core::core::media::browser_args(
+        force,
+        SOFTWARE_RENDERING.load(std::sync::atomic::Ordering::Relaxed),
+    )
 }
 
 /// Is the WebView2 Runtime installed? The documented registry
@@ -1417,14 +1549,6 @@ fn origin_of(url: &str) -> Option<String> {
     pico_core::core::addr::origin_key(url)
 }
 
-/// External protocols Pico hands to the OS: mail and phone
-/// links are dead clicks otherwise. The allowlist is exact
-/// — no other scheme ever reaches ShellExecute.
-fn is_external_protocol(url: &str) -> bool {
-    let lower = url.to_ascii_lowercase();
-    lower.starts_with("mailto:") || lower.starts_with("tel:")
-}
-
 #[cfg(windows)]
 fn open_external_protocol(url: &str) {
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
@@ -1558,46 +1682,24 @@ fn zoom_step(current: f64, dir: i32) -> f64 {
 // run on the UI thread, and COM objects never cross threads.
 // ---------------------------------------------------------------------------
 
-enum PermissionDecision {
-    Allow,
-    Deny,
-    Prompt(&'static str),
-}
+use pico_core::core::state::PermissionDecision;
 
 thread_local! {
     static PERMISSION_MEMORY: std::cell::RefCell<std::collections::HashMap<(String, &'static str), bool>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
-fn permission_label(kind: i32) -> Option<&'static str> {
-    // COREWEBVIEW2_PERMISSION_KIND values (vendored bindings).
-    match kind {
-        1 => Some("microphone"),
-        2 => Some("camera"),
-        3 => Some("location"),
-        4 => Some("notifications"),
-        _ => None,
-    }
-}
-
 fn permission_decision(kind: i32, origin: &str) -> PermissionDecision {
-    // Clipboard-read (6): paste is a user act; allow.
-    if kind == 6 {
-        return PermissionDecision::Allow;
-    }
-    let Some(label) = permission_label(kind) else {
-        return PermissionDecision::Deny;
-    };
-    if origin.is_empty() {
-        return PermissionDecision::Deny;
-    }
-    let remembered =
-        PERMISSION_MEMORY.with(|m| m.borrow().get(&(origin.to_string(), label)).copied());
-    match remembered {
-        Some(true) => PermissionDecision::Allow,
-        Some(false) => PermissionDecision::Deny,
-        None => PermissionDecision::Prompt(label),
-    }
+    // The decision itself is pure core logic (host-tested
+    // in core::state); this wrapper only supplies the
+    // remembered answer for this origin + kind. A prompt
+    // with no origin (a local file page asking to read
+    // the clipboard) is remembered for the session only
+    // and the prompt names "This page" instead.
+    let remembered = pico_core::core::state::permission_label(kind).and_then(|label| {
+        PERMISSION_MEMORY.with(|m| m.borrow().get(&(origin.to_string(), label)).copied())
+    });
+    pico_core::core::state::permission_decision(kind, origin, remembered)
 }
 
 fn remember_permission(origin: &str, label: &'static str, allow: bool) {
@@ -1635,7 +1737,7 @@ fn permission_memory_load(answers: &[(String, String, bool)]) {
     PERMISSION_MEMORY.with(|m| {
         let mut map = m.borrow_mut();
         for (origin, kind, allow) in answers {
-            if let Some(label) = ["microphone", "camera", "location", "notifications"]
+            if let Some(label) = pico_core::core::state::PERMISSION_LABELS
                 .into_iter()
                 .find(|l| l == kind)
             {
@@ -1736,7 +1838,7 @@ fn answer_pending_permission(app: &mut App, allow: bool, token: Option<u64>) {
     let Some((_tab, origin, kind, _token)) = app.permission_prompt.take() else {
         return;
     };
-    if let Some(label) = ["microphone", "camera", "location", "notifications"]
+    if let Some(label) = pico_core::core::state::PERMISSION_LABELS
         .into_iter()
         .find(|l| *l == kind)
     {
@@ -1801,6 +1903,7 @@ fn start_find_in_active(app: &mut App, query: &str) {
         };
         let wide: Vec<u16> = query.encode_utf16().chain(std::iter::once(0)).collect();
         let _ = options.SetFindTerm(windows_core::PCWSTR(wide.as_ptr()));
+        let _ = options.SetIsCaseSensitive(app.find_case);
         let _ = options.SetShouldHighlightAllMatches(true);
         let _ = options.SetSuppressDefaultFindDialog(true);
         let handler = FindStartCompletedHandler::create(Box::new(|_hr| Ok(())));
@@ -1856,8 +1959,9 @@ fn js_find(app: &App, query: &str, dir: i32) {
     };
     let quoted = serde_json::to_string(query).unwrap_or_else(|_| "\"\"".to_string());
     let backwards = if dir < 0 { "true" } else { "false" };
+    let case = if app.find_case { "true" } else { "false" };
     let _ = view.evaluate_script(&format!(
-        "window.find({quoted}, false, {backwards}, true, false, true, false)"
+        "window.find({quoted}, {case}, {backwards}, true, false, true, false)"
     ));
 }
 
@@ -2962,6 +3066,15 @@ fn winhttp_error_words(code: u32) -> String {
 /// (called as body chunks land), so a multi-megabyte list
 /// on a ~300 kbps link shows movement instead of looking
 /// stuck for minutes.
+#[cfg(not(windows))]
+fn winhttp_get_progress(
+    _url: &str,
+    _max_bytes: usize,
+    _on_progress: &dyn Fn(u64),
+) -> Result<Vec<u8>, String> {
+    Err("list download is Windows-only".to_string())
+}
+
 #[cfg(windows)]
 fn winhttp_get_progress(
     url: &str,
@@ -3709,7 +3822,7 @@ enum UserEvent {
         active: i64,
     },
     /// A permission request arrived (camera/microphone/
-    /// geolocation/notifications): the deferral is held in
+    /// geolocation/notifications/clipboard): the deferral is held in
     /// the shared pending slot; the arm shows the prompt.
     PermissionRequested {
         tab: u64,
@@ -3735,6 +3848,7 @@ enum UserEvent {
     },
     FullscreenShortcut,
     TabSearchShortcut,
+    HelpShortcut,
     PrintShortcut,
     ScreenshotShortcut,
     SwitchTabIndex {
@@ -3746,6 +3860,11 @@ enum UserEvent {
     NewWindowShortcut,
     CloseWindowShortcut,
     ReaderShortcut,
+    /// Alt+Shift+D was pressed while a CONTENT webview held
+    /// focus: the accelerator registration forwards it; the
+    /// arm duplicates the ACTIVE tab through the same tab
+    /// command the tab menu's Duplicate row runs.
+    DuplicateTabShortcut,
     /// Ctrl+U was pressed while a CONTENT webview held
     /// focus: the accelerator registration forwards it;
     /// the arm opens the active page's source in a new
@@ -3825,6 +3944,41 @@ enum UserEvent {
         bytes: u64,
         events: u64,
     },
+    /// An update check finished on its background thread.
+    /// `gen` is the check's generation: a superseded check
+    /// (a newer one started since) is ignored.
+    UpdateCheckDone {
+        gen: u64,
+        result: Result<pico_core::core::update::Release, String>,
+    },
+    /// Update download progress, already coalesced to
+    /// whole percent by the download thread.
+    UpdateProgress {
+        gen: u64,
+        progress: crate::updater::Progress,
+    },
+    /// An update download finished (staged, failed, or
+    /// cancelled) on its background thread.
+    UpdateDownloadDone {
+        gen: u64,
+        result: Result<crate::updater::Staged, String>,
+    },
+}
+
+/// Where the update flow stands. The release behind
+/// `Available` is mirrored into `App::update_release` so
+/// its notes and version survive the download states,
+/// whose payloads stay exactly the progress and the
+/// staged file.
+enum UpdateStatus {
+    Idle,
+    Checking,
+    Available(pico_core::core::update::Release),
+    Downloading { done: u64, total: u64 },
+    Verifying,
+    Staged(crate::updater::Staged),
+    Failed(String),
+    UpToDate,
 }
 
 // ---------------------------------------------------------------------------
@@ -4227,6 +4381,12 @@ struct App {
     /// generation they carry (`Tab::shield_doc_start_gen`).
     shield_script_hash: u64,
     shield_script_gen: u64,
+    /// The script allocation the hash above was computed
+    /// from, kept alive so pointer identity is a sound
+    /// cache key: the same Arc is the same bytes, so a
+    /// repeat call skips re-hashing ~half a megabyte on
+    /// every tab creation.
+    shield_script_arc: Option<std::sync::Arc<String>>,
     /// One-shot suppression of the closed-tab record:
     /// set by `open_tab_in_new_pico`
     /// immediately before its MoveAndClose `close_tab` —
@@ -4388,6 +4548,7 @@ struct App {
     /// the panels; closing it stops the find session.
     find_open: bool,
     find_query: String,
+    find_case: bool,
     find_count: i64,
     find_active: i64,
     /// Per-origin zoom factors (origin → factor), persisted
@@ -4395,6 +4556,32 @@ struct App {
     zoom_by_origin: std::collections::HashMap<String, f64>,
     /// Tab search overlay (Ctrl+Shift+A) open flag.
     tab_search_open: bool,
+    /// Shortcuts help overlay (F1) open flag.
+    help_open: bool,
+    /// Update flow state (see [`UpdateStatus`]) and the
+    /// release it is about, mirrored so notes/version
+    /// survive downloading and failure. `update_open` is
+    /// the dialog's app-owned open flag, like help's.
+    /// `update_manual` records whether the showing offer
+    /// came from a manual check (the banner policy and
+    /// the blocked-version rule both read it).
+    /// `update_gen` supersedes stale background results;
+    /// `update_cancel` stops a download; `update_installing`
+    /// covers the synchronous swap on restart;
+    /// `update_confirmed` makes the first chrome Ready
+    /// the one that confirms health and schedules the
+    /// automatic check. `update_notes` caches the parsed
+    /// notes blocks for the snapshot, rebuilt only when
+    /// the release changes.
+    update_status: UpdateStatus,
+    update_release: Option<pico_core::core::update::Release>,
+    update_notes: Vec<NoteBlockSnap>,
+    update_open: bool,
+    update_manual: bool,
+    update_gen: u64,
+    update_cancel: Arc<AtomicBool>,
+    update_installing: bool,
+    update_confirmed: bool,
     /// Site panel (the address-bar site indicator's popover)
     /// open flag.
     site_panel_open: bool,
@@ -4577,6 +4764,43 @@ struct ShellNoticeSnap {
     success: bool,
 }
 
+/// One parsed release-notes block as the chrome consumes
+/// it: a kind label plus styled spans. The chrome builds
+/// DOM nodes from these and sets text only — release text
+/// never becomes markup.
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct NoteBlockSnap {
+    kind: &'static str,
+    spans: Vec<NoteSpanSnap>,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct NoteSpanSnap {
+    text: String,
+    bold: bool,
+    code: bool,
+}
+
+/// The update flow as the chrome consumes it: one field
+/// drives the help panel's Updates row, the dialog and
+/// the notice pill. No URL or hash rides it.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateSnap {
+    state: &'static str,
+    open: bool,
+    version: String,
+    current_version: &'static str,
+    notes_blocks: Vec<NoteBlockSnap>,
+    progress_pct: u32,
+    auto_check: bool,
+    dismissed: bool,
+    banner: bool,
+    error: String,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Snap {
@@ -4645,11 +4869,13 @@ struct Snap {
     version: &'static str,
     /// Find bar state.
     find_open: bool,
+    find_case: bool,
     find_count: i64,
     find_active: i64,
     /// Active tab zoom factor (1.0 = 100%).
     zoom: f64,
     tab_search_open: bool,
+    help_open: bool,
     /// Recently closed tabs for tab search (title + url).
     closed_tabs: Vec<ClosedTabSnap>,
     site_panel_open: bool,
@@ -4661,6 +4887,7 @@ struct Snap {
     /// "local" | "internal".
     security: &'static str,
     fullscreen: bool,
+    update: UpdateSnap,
 }
 
 #[derive(Serialize, Clone)]
@@ -4752,12 +4979,24 @@ fn wrapped_shield_script(gen: u64, script: &str) -> String {
 /// keeps it. Free-standing so callers holding a disjoint
 /// field borrow (the web-context builder, a tab) can still
 /// ask.
-fn shield_generation(stored_hash: &mut u64, stored_gen: &mut u64, script: &str) -> u64 {
+fn shield_generation(
+    stored_hash: &mut u64,
+    stored_gen: &mut u64,
+    stored_arc: &mut Option<std::sync::Arc<String>>,
+    script: &std::sync::Arc<String>,
+) -> u64 {
+    if stored_arc
+        .as_ref()
+        .is_some_and(|held| std::sync::Arc::ptr_eq(held, script))
+    {
+        return *stored_gen;
+    }
     let hash = shield_script_hash(script);
     if hash != *stored_hash {
         *stored_hash = hash;
         *stored_gen += 1;
     }
+    *stored_arc = Some(script.clone());
     *stored_gen
 }
 
@@ -4797,10 +5036,11 @@ impl App {
     /// partial engine's document script and the full set's
     /// are different generations, and views still carrying
     /// the older one are owed the newer registration.
-    fn shield_generation(&mut self, script: &str) -> u64 {
+    fn shield_generation(&mut self, script: &std::sync::Arc<String>) -> u64 {
         shield_generation(
             &mut self.shield_script_hash,
             &mut self.shield_script_gen,
+            &mut self.shield_script_arc,
             script,
         )
     }
@@ -4947,6 +5187,18 @@ impl App {
             self.tab_search_open = false;
             changed = true;
         }
+        if self.help_open {
+            self.help_open = false;
+            changed = true;
+        }
+        // The update dialog rides the funnel like help,
+        // except while a download is running: closing it
+        // then would strand the progress and the Cancel
+        // with no way back, so a busy dialog stays.
+        if self.update_open && !self.update_busy() {
+            self.update_open = false;
+            changed = true;
+        }
         if self.site_panel_open {
             self.site_panel_open = false;
             changed = true;
@@ -5011,6 +5263,20 @@ impl App {
             self.push_state(true);
             self.focus_active_view();
         }
+    }
+
+    /// Flip match-case and re-run the retained query: the
+    /// option only takes effect on a fresh Start, and the
+    /// old counts belong to the old matching rule.
+    fn toggle_find_case(&mut self) {
+        self.find_case = !self.find_case;
+        self.find_count = -1;
+        self.find_active = -1;
+        if self.find_open && !self.find_query.is_empty() {
+            let query = self.find_query.clone();
+            start_find_in_active(self, &query);
+        }
+        self.push_state(true);
     }
 
     fn run_find(&mut self, text: &str) {
@@ -5185,6 +5451,654 @@ impl App {
         }
     }
 
+    /// Copy the support report: assembled here from live
+    /// state (the chrome named no payload), counts only
+    /// for the stores, the log's redacted tail as the
+    /// only free text. The user pastes it where they
+    /// choose; Pico sends nothing.
+    fn copy_diagnostics(&mut self) {
+        let lists = self
+            .shield_lists
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let inner = self.window.inner_size();
+        let stats = self.stats.view();
+        let report =
+            pico_core::core::diagnostics::render(&pico_core::core::diagnostics::Diagnostics {
+                version: pico_core::core::DISPLAY_VERSION.to_string(),
+                webview_runtime: webview_runtime_version(),
+                arch: std::env::consts::ARCH.to_string(),
+                window_width: inner.width,
+                window_height: inner.height,
+                display_scale_percent: (self.window.scale_factor() * 100.0).round() as u32,
+                theme_mode: self.persist.theme.clone(),
+                palette: self.persist.theme_id.clone(),
+                shield_on: self.shield.on.load(std::sync::atomic::Ordering::Relaxed),
+                shield_available: self.shield_available,
+                shield_lists_state: lists.state,
+                shield_lists_have: lists.have,
+                shield_lists_total: lists.total,
+                lite_on: self.lite.on.load(std::sync::atomic::Ordering::Relaxed),
+                software_rendering: SOFTWARE_RENDERING.load(std::sync::atomic::Ordering::Relaxed),
+                gpu_preference: gpu_preference_state(),
+                shield_blocked_session: stats.shield.session_blocked,
+                lite_blocked_session: stats.lite.session_blocked,
+                tabs: self.tabs.iter().filter(|t| !t.parked).count(),
+                pinned_tabs: self.tabs.iter().filter(|t| !t.parked && t.pinned).count(),
+                bookmarks: self.nav.bookmarks.len(),
+                history_entries: self.nav.history.len(),
+                downloads_active: self.dl.snapshot().active_count,
+                update_auto_check: self.persist.update_auto_check,
+                update_state: if self.update_installing {
+                    "installing".to_string()
+                } else {
+                    match self.update_status {
+                        UpdateStatus::Idle | UpdateStatus::UpToDate => "idle",
+                        UpdateStatus::Checking => "checking",
+                        UpdateStatus::Available(_) => "available",
+                        UpdateStatus::Downloading { .. } | UpdateStatus::Verifying => "downloading",
+                        UpdateStatus::Staged(_) => "ready",
+                        UpdateStatus::Failed(_) => "failed",
+                    }
+                    .to_string()
+                },
+                update_pending_attempts: crate::updater::pending_attempts(),
+                log_text: std::fs::read_to_string(log::log_path()).unwrap_or_default(),
+            });
+        match clipboard_set_text(&report) {
+            Ok(()) => self.set_shell_notice_success(
+                "diagnostics",
+                "Diagnostics copied — paste it to @AskKawaBot",
+            ),
+            Err(why) => {
+                log::error(&format!("diagnostics copy failed: {why}"));
+                self.set_shell_notice("diagnostics", "Could not copy diagnostics");
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // Updates: check, download, stage, restart. The pure
+    // decisions live in core::update, the network and file
+    // work in crate::updater; this is the wiring and the
+    // one state machine the chrome renders.
+    // -----------------------------------------------------------------
+
+    /// A download, its verification, or the restart swap
+    /// is running: the dialog stays, quit waits.
+    fn update_busy(&self) -> bool {
+        self.update_installing
+            || matches!(
+                self.update_status,
+                UpdateStatus::Downloading { .. } | UpdateStatus::Verifying
+            )
+    }
+
+    /// Quit gate: while an update is downloading or
+    /// installing, a quit gets a plain notice instead of
+    /// an exit. A merely staged update does not block.
+    fn update_blocks_quit(&mut self) -> bool {
+        if !self.update_busy() {
+            return false;
+        }
+        self.set_shell_notice(
+            "update",
+            "An update is in progress — wait for it to finish, or cancel it first",
+        );
+        true
+    }
+
+    fn update_version(&self) -> String {
+        if let UpdateStatus::Staged(staged) = &self.update_status {
+            return staged.version.clone();
+        }
+        if let UpdateStatus::Available(release) = &self.update_status {
+            return release.version.clone();
+        }
+        self.update_release
+            .as_ref()
+            .map(|r| r.version.clone())
+            .unwrap_or_default()
+    }
+
+    /// Whether the notice pill shows: an available or
+    /// staged update the banner policy still allows,
+    /// with the dialog closed. Dismissing a version
+    /// silences its pill only, never the dialog: a manual
+    /// check or the F1 panel can still show it.
+    fn update_banner_visible_now(&self) -> bool {
+        if self.update_open
+            || !matches!(
+                self.update_status,
+                UpdateStatus::Available(_) | UpdateStatus::Staged(_)
+            )
+        {
+            return false;
+        }
+        let version = self.update_version();
+        pico_core::core::update::update_banner_visible(
+            (!version.is_empty()).then_some(version.as_str()),
+            &self.persist.update_dismissed_version,
+            self.persist.update_auto_check,
+            self.update_manual,
+        )
+    }
+
+    /// Adopt (or clear) the release the flow is about,
+    /// rebuilding the cached notes blocks for the
+    /// snapshot. Notes are capped here so a long
+    /// changelog cannot bloat every snapshot push.
+    fn set_update_release(&mut self, release: Option<pico_core::core::update::Release>) {
+        self.update_notes = match &release {
+            Some(release) => {
+                use pico_core::core::update::NoteBlock;
+                let mut blocks = Vec::new();
+                let mut chars = 0usize;
+                for block in pico_core::core::update::parse_notes(&release.notes) {
+                    if blocks.len() >= 160 || chars >= 8000 {
+                        break;
+                    }
+                    let (kind, spans) = match block {
+                        NoteBlock::Heading(text) => (
+                            "heading",
+                            vec![pico_core::core::update::NoteSpan {
+                                text,
+                                bold: false,
+                                code: false,
+                            }],
+                        ),
+                        NoteBlock::Section(text) => (
+                            "section",
+                            vec![pico_core::core::update::NoteSpan {
+                                text,
+                                bold: false,
+                                code: false,
+                            }],
+                        ),
+                        NoteBlock::Bullet(spans) => ("bullet", spans),
+                        NoteBlock::Para(spans) => ("para", spans),
+                    };
+                    let mut snap_spans = Vec::new();
+                    for span in spans {
+                        if chars >= 8000 {
+                            break;
+                        }
+                        let text: String = span.text.chars().take(8000 - chars).collect();
+                        chars += text.chars().count();
+                        snap_spans.push(NoteSpanSnap {
+                            text,
+                            bold: span.bold,
+                            code: span.code,
+                        });
+                    }
+                    blocks.push(NoteBlockSnap {
+                        kind,
+                        spans: snap_spans,
+                    });
+                }
+                blocks
+            }
+            None => Vec::new(),
+        };
+        self.update_release = release;
+    }
+
+    fn update_snap(&self) -> UpdateSnap {
+        let (state, progress_pct, error) = match &self.update_status {
+            UpdateStatus::Idle => ("idle", 0, String::new()),
+            UpdateStatus::Checking => ("checking", 0, String::new()),
+            UpdateStatus::Available(_) => ("available", 0, String::new()),
+            UpdateStatus::Downloading { done, total } => {
+                let pct = if *total > 0 {
+                    u32::try_from((done.saturating_mul(100) / total).min(100)).unwrap_or(100)
+                } else {
+                    0
+                };
+                ("downloading", pct, String::new())
+            }
+            UpdateStatus::Verifying => ("verifying", 100, String::new()),
+            UpdateStatus::Staged(_) => ("staged", 100, String::new()),
+            UpdateStatus::Failed(why) => ("failed", 0, why.clone()),
+            UpdateStatus::UpToDate => ("up_to_date", 0, String::new()),
+        };
+        let version = self.update_version();
+        UpdateSnap {
+            state,
+            open: self.update_open,
+            dismissed: !version.is_empty()
+                && pico_core::core::update::versions_equal(
+                    &version,
+                    &self.persist.update_dismissed_version,
+                ),
+            version,
+            current_version: crate::updater::current_version(),
+            notes_blocks: self.update_notes.clone(),
+            progress_pct,
+            auto_check: self.persist.update_auto_check,
+            banner: self.update_banner_visible_now(),
+            error,
+        }
+    }
+
+    /// The automatic check, scheduled once from the first
+    /// chrome Ready: only when the setting is on and a
+    /// check is due (six hours since the last one; a
+    /// last-check stamp more than a day in the future —
+    /// clock skew — counts as due instead of suppressing
+    /// checks). Failure is silent (the done handler logs
+    /// and stays idle).
+    fn maybe_schedule_auto_update_check(&mut self) {
+        const SIX_HOURS_MS: u64 = 6 * 60 * 60 * 1000;
+        if self.persist.update_auto_check
+            && pico_core::core::update::auto_check_due(
+                wall_now_ms(),
+                self.persist.update_last_check_ms,
+                SIX_HOURS_MS,
+            )
+        {
+            self.start_update_check(false);
+        }
+    }
+
+    /// Start a check on a named background thread. A
+    /// manual check while one is already running adopts
+    /// it: the result then answers out loud (dialog or
+    /// failure) instead of staying silent. A check never
+    /// discards a staged or downloading update.
+    fn start_update_check(&mut self, manual: bool) {
+        match self.update_status {
+            UpdateStatus::Checking => {
+                if manual {
+                    self.update_manual = true;
+                    self.push_state(true);
+                }
+                return;
+            }
+            UpdateStatus::Downloading { .. }
+            | UpdateStatus::Verifying
+            | UpdateStatus::Staged(_) => return,
+            _ => {}
+        }
+        if self.update_installing {
+            return;
+        }
+        self.update_manual = manual;
+        self.update_status = UpdateStatus::Checking;
+        self.update_gen += 1;
+        let gen = self.update_gen;
+        let proxy = self.proxy.clone();
+        let spawned = std::thread::Builder::new()
+            .name("pico-update-check".to_string())
+            .spawn(move || {
+                let result = std::panic::catch_unwind(crate::updater::check_latest)
+                    .unwrap_or_else(|_| Err("The update check did not finish".to_string()));
+                let _ = proxy.send_event(UserEvent::UpdateCheckDone { gen, result });
+            });
+        if let Err(e) = spawned {
+            log::error(&format!("update: could not start the check thread: {e}"));
+            self.update_status = if manual {
+                UpdateStatus::Failed("The update check could not start".to_string())
+            } else {
+                UpdateStatus::Idle
+            };
+        }
+        self.push_state(true);
+    }
+
+    fn on_update_check_done(
+        &mut self,
+        gen: u64,
+        result: Result<pico_core::core::update::Release, String>,
+    ) {
+        if gen != self.update_gen || !matches!(self.update_status, UpdateStatus::Checking) {
+            return;
+        }
+        // Every completed check moves the six-hour clock,
+        // manual or automatic, success or failure.
+        self.persist.update_last_check_ms = wall_now_ms();
+        self.save_state();
+        let manual = self.update_manual;
+        match result {
+            Ok(release) => {
+                let current = crate::updater::current_version();
+                if !pico_core::core::update::update_offered(&release, current) {
+                    self.set_update_release(None);
+                    self.update_status = UpdateStatus::UpToDate;
+                    log::info("update: Pico is up to date");
+                } else if !manual
+                    && crate::updater::blocked_version().is_some_and(|blocked| {
+                        pico_core::core::update::versions_equal(&blocked, &release.version)
+                    })
+                {
+                    // This version was rolled back from
+                    // before: never offer it automatically
+                    // again. A manual check may still show
+                    // it — installing again is then an
+                    // explicit choice.
+                    log::info(&format!(
+                        "update: {} was rolled back before; not offering it automatically",
+                        release.version
+                    ));
+                    self.set_update_release(None);
+                    self.update_status = UpdateStatus::Idle;
+                } else {
+                    log::info(&format!("update: Pico {} is available", release.version));
+                    self.set_update_release(Some(release.clone()));
+                    self.update_status = UpdateStatus::Available(release);
+                    if manual {
+                        self.open_update_dialog();
+                        return;
+                    }
+                    // Automatic find: the pill asks, the
+                    // dialog waits for the click. The pill
+                    // needs its chrome-rect claim.
+                    self.layout();
+                }
+            }
+            Err(why) => {
+                let why = truncate_chars(&redact_url(&why), 240);
+                log::info(&format!("update: check failed: {why}"));
+                if manual {
+                    self.set_update_release(None);
+                    self.update_status = UpdateStatus::Failed(why);
+                } else {
+                    // Silent: no dialog, no pill, no notice.
+                    self.update_status = UpdateStatus::Idle;
+                }
+            }
+        }
+        self.push_state(true);
+    }
+
+    /// Open the dialog over whatever panel is showing.
+    /// Nothing to show while idle or up to date.
+    fn open_update_dialog(&mut self) {
+        if matches!(
+            self.update_status,
+            UpdateStatus::Idle | UpdateStatus::UpToDate
+        ) {
+            return;
+        }
+        if !self.update_open {
+            self.close_all_panels();
+            self.update_open = true;
+            self.layout();
+        }
+        self.push_state(true);
+        let _ = self.chrome.focus();
+    }
+
+    fn close_update_dialog(&mut self) {
+        if self.update_busy() || !self.update_open {
+            return;
+        }
+        self.update_open = false;
+        self.layout();
+        self.push_state(true);
+    }
+
+    /// Dismiss: remember this version as dismissed (its
+    /// pill stays silent; a manual check or the F1 help
+    /// row still offers it) and close the dialog.
+    fn dismiss_update(&mut self) {
+        if self.update_busy() {
+            return;
+        }
+        let version = self.update_version();
+        if !version.is_empty() {
+            self.persist.update_dismissed_version = version;
+            self.save_state();
+        }
+        self.update_open = false;
+        self.layout();
+        self.push_state(true);
+    }
+
+    fn toggle_update_auto(&mut self) {
+        self.persist.update_auto_check = !self.persist.update_auto_check;
+        self.save_state();
+        self.push_state(true);
+    }
+
+    /// View release: the release page in a new tab. The
+    /// URL is chosen here, never by the chrome; anything
+    /// off the release host falls back to the index.
+    fn view_update_release(&mut self) {
+        let url = self
+            .update_release
+            .as_ref()
+            .map(|r| r.html_url.clone())
+            .filter(|u| u.starts_with("https://github.com/"))
+            .unwrap_or_else(|| pico_core::core::update::RELEASES_PAGE.to_string());
+        self.update_open = false;
+        self.layout();
+        self.open_new_tab(Some(&url));
+        self.push_state(true);
+    }
+
+    /// Install: download and stage on a named background
+    /// thread; the dialog then shows Restart. Downloads
+    /// already running are not blocked — the dialog warns
+    /// that the restart pauses them, and the session is
+    /// preserved by the exit flush before the swap.
+    fn start_update_install(&mut self) {
+        if self.update_busy() || matches!(self.update_status, UpdateStatus::Checking) {
+            return;
+        }
+        let Some(release) = self.update_release.clone() else {
+            return;
+        };
+        if !matches!(
+            self.update_status,
+            UpdateStatus::Available(_) | UpdateStatus::Failed(_)
+        ) {
+            return;
+        }
+        if let Err(why) =
+            pico_core::core::update::install_guard(&release, crate::updater::current_version())
+        {
+            self.update_status = UpdateStatus::Failed(truncate_chars(&redact_url(&why), 240));
+            self.update_open = true;
+            self.layout();
+            self.push_state(true);
+            return;
+        }
+        self.update_cancel.store(false, Ordering::Relaxed);
+        let total = release.asset.as_ref().map_or(0, |a| a.size);
+        self.update_status = UpdateStatus::Downloading { done: 0, total };
+        self.update_open = true;
+        self.update_gen += 1;
+        let gen = self.update_gen;
+        let cancel = self.update_cancel.clone();
+        let proxy = self.proxy.clone();
+        let spawned = std::thread::Builder::new()
+            .name("pico-update-download".to_string())
+            .spawn(move || {
+                // Progress ticks coalesce to whole percent
+                // here, so the event loop and the snapshot
+                // signature see at most 101 download ticks.
+                let mut last_pct: Option<u32> = None;
+                let mut last_stage = "";
+                let mut progress = |p: crate::updater::Progress| {
+                    let send = match &p {
+                        crate::updater::Progress::Downloading { done, total } => {
+                            let pct = if *total > 0 {
+                                u32::try_from((done.saturating_mul(100) / total).min(100))
+                                    .unwrap_or(100)
+                            } else {
+                                0
+                            };
+                            let fresh = last_pct != Some(pct);
+                            last_pct = Some(pct);
+                            fresh
+                        }
+                        crate::updater::Progress::Verifying => {
+                            let fresh = last_stage != "verifying";
+                            last_stage = "verifying";
+                            fresh
+                        }
+                        crate::updater::Progress::Staged => {
+                            let fresh = last_stage != "staged";
+                            last_stage = "staged";
+                            fresh
+                        }
+                    };
+                    if send {
+                        let _ = proxy.send_event(UserEvent::UpdateProgress { gen, progress: p });
+                    }
+                };
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    crate::updater::download_and_stage(&release, &cancel, &mut progress)
+                }))
+                .unwrap_or_else(|_| Err("The update download did not finish".to_string()));
+                let _ = proxy.send_event(UserEvent::UpdateDownloadDone { gen, result });
+            });
+        if let Err(e) = spawned {
+            log::error(&format!("update: could not start the download thread: {e}"));
+            self.update_status =
+                UpdateStatus::Failed("The update download could not start".to_string());
+        }
+        self.layout();
+        self.push_state(true);
+    }
+
+    fn on_update_progress(&mut self, gen: u64, progress: crate::updater::Progress) {
+        if gen != self.update_gen {
+            return;
+        }
+        match progress {
+            crate::updater::Progress::Downloading { done, total } => {
+                if matches!(self.update_status, UpdateStatus::Downloading { .. }) {
+                    self.update_status = UpdateStatus::Downloading { done, total };
+                    self.push_state(false);
+                }
+            }
+            crate::updater::Progress::Verifying => {
+                if matches!(self.update_status, UpdateStatus::Downloading { .. }) {
+                    self.update_status = UpdateStatus::Verifying;
+                    self.push_state(true);
+                }
+            }
+            // The staged file itself arrives with the done
+            // event; this tick only says verification passed.
+            crate::updater::Progress::Staged => {}
+        }
+    }
+
+    fn on_update_download_done(
+        &mut self,
+        gen: u64,
+        result: Result<crate::updater::Staged, String>,
+    ) {
+        if gen != self.update_gen {
+            return;
+        }
+        match result {
+            Ok(staged) => {
+                log::info(&format!(
+                    "update: Pico {} downloaded and staged; restart to finish",
+                    staged.version
+                ));
+                self.update_status = UpdateStatus::Staged(staged);
+                // The dialog shows Restart.
+                if !self.update_open {
+                    self.close_all_panels();
+                    self.update_open = true;
+                }
+                self.layout();
+            }
+            Err(why) => {
+                if self.update_cancel.load(Ordering::Relaxed) {
+                    // The user cancelled: back to the offer,
+                    // no failure face.
+                    log::info("update: download cancelled");
+                    if let Some(release) = self.update_release.clone() {
+                        self.update_status = UpdateStatus::Available(release);
+                    } else {
+                        self.update_status = UpdateStatus::Idle;
+                    }
+                } else {
+                    let why = truncate_chars(&redact_url(&why), 240);
+                    log::error(&format!("update: download failed: {why}"));
+                    self.update_status = UpdateStatus::Failed(why);
+                    self.update_open = true;
+                    self.layout();
+                }
+            }
+        }
+        self.push_state(true);
+    }
+
+    fn cancel_update(&mut self) {
+        if matches!(self.update_status, UpdateStatus::Downloading { .. }) {
+            self.update_cancel.store(true, Ordering::Relaxed);
+            log::info("update: download cancel requested");
+            self.push_state(true);
+        }
+    }
+
+    /// Restart to update: flush the session, swap the
+    /// staged exe in, relaunch, exit. An "installed:"
+    /// error means the swap landed but its marker did
+    /// not — reopen only, never swap twice. Any other
+    /// failure keeps this copy running with the staged
+    /// update still offered.
+    fn restart_for_update(&mut self, control_flow: &mut ControlFlow) {
+        if self.update_installing {
+            return;
+        }
+        let UpdateStatus::Staged(staged) = &self.update_status else {
+            return;
+        };
+        let staged = staged.clone();
+        self.update_installing = true;
+        self.exit_flush();
+        let exe = match crate::updater::install_staged(&staged) {
+            Ok(exe) => Some(exe),
+            Err(why) if why.starts_with("installed:") => {
+                log::error(&format!(
+                    "update: installed, but its marker failed; reopening only: {}",
+                    truncate_chars(&redact_url(&why), 240)
+                ));
+                std::env::current_exe().ok()
+            }
+            Err(why) => {
+                let why = truncate_chars(&redact_url(&why), 240);
+                log::error(&format!("update: install failed: {why}"));
+                self.update_installing = false;
+                self.set_shell_notice("update", &format!("The update did not install: {why}"));
+                self.push_state(true);
+                return;
+            }
+        };
+        let Some(exe) = exe else {
+            self.update_installing = false;
+            self.set_shell_notice(
+                "update",
+                "The update is installed — close Pico and open it again to finish",
+            );
+            self.push_state(true);
+            return;
+        };
+        match crate::updater::relaunch(&exe) {
+            Ok(()) => {
+                log::info(&format!("update: reopening Pico {}", staged.version));
+                *control_flow = ControlFlow::Exit;
+            }
+            Err(why) => {
+                let why = truncate_chars(&redact_url(&why), 240);
+                log::error(&format!("update: reopen failed: {why}"));
+                self.update_installing = false;
+                self.set_shell_notice(
+                    "update",
+                    "The update is installed — close Pico and open it again to finish",
+                );
+                self.push_state(true);
+            }
+        }
+    }
+
     fn focus_active_view(&self) {
         if let Some(view) = self.active_tab().and_then(|t| t.view()) {
             let _ = view.focus();
@@ -5232,35 +6146,60 @@ impl App {
     /// exit + coalesced saves). Secret-screened by the
     /// session model; atomic write.
     fn save_session_now(&mut self) {
-        let tabs: Vec<(String, String, bool)> = self
-            .tabs
-            .iter()
-            .filter(|t| !t.parked)
-            .map(|t| {
-                (
-                    if t.is_start {
-                        START_URL.to_string()
-                    } else {
-                        t.url.clone()
-                    },
-                    t.title.clone(),
-                    t.pinned,
-                )
-            })
-            .collect();
-        let active_pos = self
-            .tabs
-            .iter()
-            .filter(|t| !t.parked)
-            .position(|t| t.id == self.active)
-            .unwrap_or(0);
+        // Pico's own file-server pages carry a per-session
+        // port + root token: a restored copy would be a dead
+        // 127.0.0.1 token tab next launch, so they are
+        // excluded here exactly as history and bookmarks
+        // exclude them. The active marker lands on the
+        // nearest kept tab before an excluded active tab.
+        let mut tabs: Vec<(String, String, bool)> = Vec::new();
+        let mut active_pos = 0usize;
+        let mut kept_before_active = 0usize;
+        let mut seen_active = false;
+        let mut active_kept = false;
+        for t in self.tabs.iter().filter(|t| !t.parked) {
+            if t.id == self.active {
+                seen_active = true;
+            }
+            let served = !t.is_start
+                && (self.server.root_id_for_url(&t.url).is_some()
+                    || pico_core::core::server::is_served_url(&t.url, self.server.port()));
+            if served {
+                continue;
+            }
+            if !seen_active {
+                kept_before_active += 1;
+            }
+            if t.id == self.active {
+                active_pos = tabs.len();
+                active_kept = true;
+            }
+            tabs.push((
+                if t.is_start {
+                    START_URL.to_string()
+                } else {
+                    t.url.clone()
+                },
+                t.title.clone(),
+                t.pinned,
+            ));
+        }
+        if seen_active && !active_kept {
+            active_pos = kept_before_active.saturating_sub(1);
+        }
         let snapshot =
             pico_core::core::session::screened_snapshot(&tabs, active_pos, wall_now_ms());
         let path = pico_core::core::session::session_path();
-        if let Err(e) = pico_core::core::session::save_session(&path, &snapshot) {
-            log::error(&format!("session save failed: {e}"));
+        match pico_core::core::session::save_session(&path, &snapshot) {
+            Ok(()) => self.session_dirty = false,
+            Err(e) => {
+                // Stay dirty so the coalesced cadence
+                // retries: a transient failure (disk full,
+                // scanner lock) must not silently lose tab
+                // restore until the next tab mutation.
+                log::error(&format!("session save failed: {e}"));
+            }
         }
-        self.session_dirty = false;
         self.session_last_save_ms = wall_now_ms();
     }
 
@@ -5396,6 +6335,11 @@ impl App {
                     let _ = clipboard_set_text(u);
                 }
             }
+            "copy_clean_link" => {
+                if let Some(u) = &state.target.link_url {
+                    let _ = clipboard_set_text(&pico_core::core::ctxmenu::clean_link(u));
+                }
+            }
             "copy_image" => {
                 if let Some(u) = &state.target.source_url {
                     let _ = clipboard_set_text(u);
@@ -5501,6 +6445,11 @@ impl App {
             "copy_page_url" => {
                 let _ = clipboard_set_text(&state.target.page_url);
             }
+            "copy_clean_page_url" => {
+                let _ = clipboard_set_text(&pico_core::core::ctxmenu::clean_link(
+                    &state.target.page_url,
+                ));
+            }
             "view_source" => {
                 let url = state.target.page_url.clone();
                 if is_web_url(&url) {
@@ -5563,8 +6512,20 @@ impl App {
                 scale,
                 layout::ctx_menu_extra(state.y, menu_h),
             )
+        } else if self.update_open {
+            // The update dialog is the tallest centered
+            // claim; it also covers a permission prompt
+            // arriving over it.
+            layout::chrome_rect_with_extra(
+                size.width,
+                size.height,
+                scale,
+                layout::update_dialog_h(),
+            )
         } else if self.permission_prompt.is_some() {
             layout::chrome_rect_with_extra(size.width, size.height, scale, layout::permission_h())
+        } else if self.help_open {
+            layout::chrome_rect_with_extra(size.width, size.height, scale, layout::help_h())
         } else if self.tab_search_open {
             layout::chrome_rect_with_extra(size.width, size.height, scale, layout::tab_search_h())
         } else if self.site_panel_open {
@@ -5580,8 +6541,9 @@ impl App {
             layout::chrome_rect_with_extra(size.width, size.height, scale, layout::suggestions_h())
         } else if self.any_panel_open() {
             layout::chrome_rect_with_panel(size.width, size.height, scale, self.any_panel_open())
-        } else if self.dl_notice_open() {
-            // The download toast: a pill under the
+        } else if self.dl_notice_open() || self.update_banner_visible_now() {
+            // The download toast (and the update pill, the
+            // same element): a pill under the
             // toolbar needs the same kind of extension as a
             // panel — without it the pill would paint below
             // the chrome HWND and be clipped away entirely.
@@ -5647,6 +6609,8 @@ impl App {
                 xr.h,
                 if self.context_menu.is_some() {
                     "contextmenu"
+                } else if self.update_open {
+                    "update"
                 } else if self.tab_menu.is_some() {
                     "tabmenu"
                 } else if self.teleport_panel_open {
@@ -6104,6 +7068,7 @@ impl App {
                     let gen = shield_generation(
                         &mut self.shield_script_hash,
                         &mut self.shield_script_gen,
+                        &mut self.shield_script_arc,
                         &script,
                     );
                     builder.with_initialization_script_for_main_only(
@@ -7124,6 +8089,16 @@ impl App {
             tabcmd::TabCommand::ReopenClosed => self.reopen_closed_tab(),
             tabcmd::TabCommand::CloseOthers { tab } => {
                 let keep = *tab;
+                // A stale menu row naming a tab that already
+                // closed must not widen into closing every
+                // unpinned tab: unknown or parked keep-id is
+                // a no-op, like every other tab verb.
+                if !self.tabs.iter().any(|t| t.id == keep && !t.parked) {
+                    log::error(&format!(
+                        "tab close-others: tab={keep} decision=deny reason=tab-gone"
+                    ));
+                    return;
+                }
                 let ids: Vec<u64> = self
                     .tabs
                     .iter()
@@ -7149,24 +8124,25 @@ impl App {
             tabcmd::TabCommand::Duplicate { tab } => {
                 if let Some(t) = self.tabs.iter().find(|t| t.id == *tab) {
                     let url = t.url.clone();
-                    let is_start = t.is_start;
-                    if is_start {
+                    let (is_start, is_downloads, is_history) =
+                        (t.is_start, t.is_downloads, t.is_history);
+                    // Downloads/History are singleton managed
+                    // pages: a bare duplicate load is denied
+                    // by the navigation handler and strands a
+                    // dead tab, so focus the existing page,
+                    // exactly like Ctrl+J / Ctrl+H.
+                    if is_downloads {
+                        self.open_downloads_page();
+                    } else if is_history {
+                        self.open_history_page();
+                    } else if is_start {
                         self.open_new_tab(None);
                     } else {
                         self.open_new_tab(Some(&url));
                     }
                 }
             }
-            tabcmd::TabCommand::ReloadTab { tab } => {
-                if let Some(v) = self
-                    .tabs
-                    .iter()
-                    .find(|t| t.id == *tab)
-                    .and_then(|t| t.view())
-                {
-                    let _ = v.reload();
-                }
-            }
+            tabcmd::TabCommand::ReloadTab { tab } => self.reload_tab(*tab),
             tabcmd::TabCommand::PinToggle { tab } => {
                 if let Some(t) = self.tabs.iter_mut().find(|t| t.id == *tab) {
                     t.pinned = !t.pinned;
@@ -7400,10 +8376,12 @@ impl App {
             t.muted.hash(&mut hasher);
         }
         self.find_open.hash(&mut hasher);
+        self.find_case.hash(&mut hasher);
         self.find_count.hash(&mut hasher);
         self.find_active.hash(&mut hasher);
         self.active_zoom().to_bits().hash(&mut hasher);
         self.tab_search_open.hash(&mut hasher);
+        self.help_open.hash(&mut hasher);
         self.site_panel_open.hash(&mut hasher);
         self.permission_prompt
             .as_ref()
@@ -7474,6 +8452,41 @@ impl App {
             .hash(&mut hasher);
         bookmarked.hash(&mut hasher);
         self.suggest_open.hash(&mut hasher);
+        // Update flow: state, version, whole-percent
+        // progress (so download ticks push), dialog and
+        // banner visibility, and the persisted settings
+        // the help row renders.
+        {
+            // Primitives only, like the rest of the
+            // signature: building the snapshot here would
+            // clone the notes blocks on every gated push.
+            let (state, pct, error) = match &self.update_status {
+                UpdateStatus::Idle => ("idle", 0, ""),
+                UpdateStatus::Checking => ("checking", 0, ""),
+                UpdateStatus::Available(_) => ("available", 0, ""),
+                UpdateStatus::Downloading { done, total } => (
+                    "downloading",
+                    if *total > 0 {
+                        u32::try_from((done.saturating_mul(100) / total).min(100)).unwrap_or(100)
+                    } else {
+                        0
+                    },
+                    "",
+                ),
+                UpdateStatus::Verifying => ("verifying", 100, ""),
+                UpdateStatus::Staged(_) => ("staged", 100, ""),
+                UpdateStatus::Failed(why) => ("failed", 0, why.as_str()),
+                UpdateStatus::UpToDate => ("up_to_date", 0, ""),
+            };
+            state.hash(&mut hasher);
+            pct.hash(&mut hasher);
+            error.hash(&mut hasher);
+            self.update_open.hash(&mut hasher);
+            self.update_version().hash(&mut hasher);
+            self.persist.update_auto_check.hash(&mut hasher);
+            self.persist.update_dismissed_version.hash(&mut hasher);
+            self.update_banner_visible_now().hash(&mut hasher);
+        }
         let sig = hasher.finish();
         let focus_hint = self.pending_focus_addr;
         if !force && !focus_hint && sig == self.last_snap_sig {
@@ -7580,10 +8593,12 @@ impl App {
             focus_addr: focus_hint,
             version: DISPLAY_VERSION,
             find_open: self.find_open,
+            find_case: self.find_case,
             find_count: self.find_count,
             find_active: self.find_active,
             zoom: self.active_zoom(),
             tab_search_open: self.tab_search_open,
+            help_open: self.help_open,
             closed_tabs: self
                 .closed_tabs
                 .entries_newest_first()
@@ -7618,6 +8633,7 @@ impl App {
                 .map(|t| security_state(&t.url, t.is_start || t.is_downloads || t.is_history))
                 .unwrap_or("internal"),
             fullscreen: self.fullscreen || self.element_fullscreen,
+            update: self.update_snap(),
         };
         let json = serde_json::to_string(&snap).unwrap_or_else(|_| "{}".to_string());
         if snap.themes.is_some() {
@@ -7977,9 +8993,14 @@ impl App {
     /// The History page's one data shape: the full entry list
     /// as `{entries: [...]}` — the page's stored init data and
     /// every full `__picoSetHistory` push.
-    fn history_init_json(&mut self) -> String {
+    /// History payload + the icon map it was built with,
+    /// so a push never builds the map twice (the map
+    /// clones every icon data URI; at the cache cap that
+    /// was the push's dominant cost, paid twice).
+    fn history_init_json(&mut self) -> (String, std::collections::HashMap<String, String>) {
         let icon_map = self.nav_icon_map();
-        history_payload_json(&self.nav.history, &icon_map).to_string()
+        let json = history_payload_json(&self.nav.history, &icon_map).to_string();
+        (json, icon_map)
     }
 
     /// Push the History page's data to every live history tab.
@@ -7997,8 +9018,7 @@ impl App {
             return;
         }
         self.last_hist_page_sig = sig;
-        let json = self.history_init_json();
-        let icon_map = self.nav_icon_map();
+        let (json, icon_map) = self.history_init_json();
         {
             let mut data = self
                 .shared
@@ -9310,7 +10330,7 @@ impl App {
     /// generation wrapper, which disarms the older payload
     /// in every future document. The load-finish push stays
     /// for tabs whose `doc_start_script` is false.
-    fn register_shield_doc_start(&mut self, script: &str) {
+    fn register_shield_doc_start(&mut self, script: &std::sync::Arc<String>) {
         let gen = self.shield_generation(script);
         let wrapped = wrapped_shield_script(gen, script);
         for t in &mut self.tabs {
@@ -10075,20 +11095,29 @@ impl App {
     fn reload_active(&mut self) {
         let Some(tab) = self.active_tab() else { return };
         let id = tab.id;
+        self.reload_tab(id);
+    }
+
+    /// Reload one tab by id, shared by the toolbar, F5 and
+    /// the tab menu so all three behave the same: a failed
+    /// (viewless) tab retries WebView creation instead of
+    /// silently doing nothing, and a credentialed page
+    /// re-arms the one-shot navigation expectation for its
+    /// exact URL (see go()) — the navigation the reload
+    /// triggers is the user's own act on their own typed URL.
+    fn reload_tab(&mut self, id: u64) {
+        let Some(tab) = self.tabs.iter().find(|t| t.id == id && !t.parked) else {
+            return;
+        };
         if tab.view.is_none() {
-            // Failed tab: Reload retries WebView creation.
             self.retry_tab_view(id);
             return;
         }
-        // Reloading a credentialed page
-        // re-arms the one-shot expectation for its exact URL
-        // (see go()) — the navigation the reload triggers is
-        // the user's own act on their own typed URL.
         let current = tab.url.clone();
         if url_has_userinfo(&current) {
             self.expect_nav(id, &current);
         }
-        if let Some(v) = tab.view() {
+        if let Some(v) = self.tabs.iter().find(|t| t.id == id).and_then(|t| t.view()) {
             let _ = v.reload();
         }
     }
@@ -10234,7 +11263,14 @@ impl App {
                     };
                     self.clear_shell_notice();
                     if let Some(url) = popup {
-                        self.open_new_tab_mode(Some(&url), false);
+                        // A blocked mail/phone link opens in its
+                        // app on this click — the click is the
+                        // gesture the page never had.
+                        if is_external_protocol(&url) {
+                            open_external_protocol(&url);
+                        } else {
+                            self.open_new_tab_mode(Some(&url), false);
+                        }
                     }
                     self.push_state(true);
                     return;
@@ -10324,6 +11360,16 @@ impl App {
                         self.chrome_gen
                     ));
                     log_startup_summary();
+                    // First Ready only: the chrome came up,
+                    // so this copy is healthy (an update
+                    // that just landed keeps its place),
+                    // and the automatic update check may
+                    // be due.
+                    if !self.update_confirmed {
+                        self.update_confirmed = true;
+                        crate::updater::confirm_healthy();
+                        self.maybe_schedule_auto_update_check();
+                    }
                 }
                 // Landing on a start tab (first
                 // boot, or a watchdog chrome recreation) focuses
@@ -10451,6 +11497,7 @@ impl App {
             Command::FindQuery { text } => self.run_find(&text),
             Command::FindStep { dir } => self.step_find(dir),
             Command::FindClose => self.close_find(),
+            Command::FindCaseToggle => self.toggle_find_case(),
             Command::Zoom { dir } => self.zoom_active(dir),
             Command::FullscreenToggle => self.toggle_fullscreen(),
             Command::TabSearchOpen => {
@@ -10467,6 +11514,21 @@ impl App {
                     self.push_state(true);
                 }
             }
+            Command::HelpOpen => {
+                self.close_all_panels();
+                self.help_open = true;
+                self.layout();
+                self.push_state(true);
+                let _ = self.chrome.focus();
+            }
+            Command::HelpClose => {
+                if self.help_open {
+                    self.help_open = false;
+                    self.layout();
+                    self.push_state(true);
+                }
+            }
+            Command::DiagnosticsCopy => self.copy_diagnostics(),
             Command::PrintPage => self.print_active(),
             Command::Screenshot => self.screenshot_active(),
             Command::SitePanelOpen => {
@@ -10489,6 +11551,15 @@ impl App {
             Command::PermissionAnswer { allow } => self.answer_permission(allow, None),
             Command::ClearSiteData => self.clear_site_data(),
             Command::AnswerCopy { text } => self.copy_answer(&text),
+            Command::UpdateCheck => self.start_update_check(true),
+            Command::UpdateInstall => self.start_update_install(),
+            Command::UpdateRestart => self.restart_for_update(control_flow),
+            Command::UpdateDismiss => self.dismiss_update(),
+            Command::UpdateAutoToggle => self.toggle_update_auto(),
+            Command::UpdateOpen => self.open_update_dialog(),
+            Command::UpdateClose => self.close_update_dialog(),
+            Command::UpdateCancel => self.cancel_update(),
+            Command::UpdateViewRelease => self.view_update_release(),
             Command::NewWindow => self.open_new_window(),
             Command::OpenFile => self.open_file_dialog(),
             Command::Social { site } => self.open_social(site),
@@ -10498,8 +11569,10 @@ impl App {
                 let _ = self.window.drag_window();
             }
             Command::WinClose => {
-                self.exit_flush();
-                *control_flow = ControlFlow::Exit;
+                if !self.update_blocks_quit() {
+                    self.exit_flush();
+                    *control_flow = ControlFlow::Exit;
+                }
             }
         }
         self.push_state(false);
@@ -11992,6 +13065,11 @@ pub fn run() {
     // every WebView. The outcome is logged below, once
     // the log is open (the dpi outcome's pattern).
     let aumid_outcome = set_app_user_model_id();
+    // Graphics preference before any window or WebView:
+    // on hybrid-graphics laptops this is what puts
+    // rendering on the discrete GPU instead of the
+    // integrated one. Outcome logged below.
+    let gpu_preference_outcome = register_graphics_preference();
     // Startup preflight, before anything can fail silently:
     // the WebView2 Runtime must exist (a missing runtime gets
     // an honest message with the installer address, not a
@@ -12016,6 +13094,27 @@ pub fn run() {
     // happens (the legacy log, if any, carries to an alternate
     // name when the new one already exists).
     log::init();
+    // Update launch gate, before any window: if the last
+    // update never proved healthy, the previous copy has
+    // been restored — reopen it and leave without showing
+    // a window. If the reopen fails, keep running this
+    // copy rather than leaving the user with nothing.
+    if let crate::updater::LaunchGate::RolledBack(exe) = crate::updater::launch_gate() {
+        match crate::updater::relaunch(&exe) {
+            Ok(()) => {
+                log::info(
+                    "update: the last update did not start cleanly; reopening the previous version",
+                );
+                std::process::exit(0);
+            }
+            Err(why) => {
+                log::error(&format!(
+                    "update: rollback reopen failed ({}); continuing with this copy",
+                    truncate_chars(&redact_url(&why), 240)
+                ));
+            }
+        }
+    }
     log::install_panic_hook();
     log::info(&format!(
         "Pico {DISPLAY_VERSION} starting (pid {})",
@@ -12063,6 +13162,7 @@ pub fn run() {
 
     log::info(&format!("dpi awareness: {}", crate::dpi::outcome()));
     log::info(&format!("app user model id: {aumid_outcome}"));
+    log::info(gpu_preference_outcome);
     // Say where everything lives: the AppData home,
     // and how it was resolved.
     {
@@ -12124,6 +13224,10 @@ pub fn run() {
         if migration.verified {
             if migration.source_removed {
                 log::info("data: migration verified — legacy folder removed");
+            } else if migration.removal_withheld_for_uncopied {
+                log::error(
+                    "data: migration verified but the legacy folder is KEPT — some entries were not copied and exist only there",
+                );
             } else if migration.removal_withheld_for_log {
                 log::error(
                     "data: migration verified but the legacy folder is KEPT — its pico.log could not be carried, and the folder holds the only copy",
@@ -13002,6 +14106,7 @@ fn run_with_server(server: FileServer) {
         next_closed_tab_id: 1,
         shield_script_hash: 0,
         shield_script_gen: 0,
+        shield_script_arc: None,
         suppress_closed_record: false,
         reveal_watchdog_seq: 0,
         pending_gate: None,
@@ -13033,10 +14138,21 @@ fn run_with_server(server: FileServer) {
         userinfo_adopt: std::sync::Arc::new(Mutex::new(std::collections::HashMap::new())),
         find_open: false,
         find_query: String::new(),
+        find_case: false,
         find_count: -1,
         find_active: -1,
         zoom_by_origin: std::collections::HashMap::new(),
         tab_search_open: false,
+        help_open: false,
+        update_status: UpdateStatus::Idle,
+        update_release: None,
+        update_notes: Vec::new(),
+        update_open: false,
+        update_manual: false,
+        update_gen: 0,
+        update_cancel: Arc::new(AtomicBool::new(false)),
+        update_installing: false,
+        update_confirmed: false,
         site_panel_open: false,
         permission_prompt: None,
         fullscreen: false,
@@ -13078,9 +14194,12 @@ fn run_with_server(server: FileServer) {
     // forces the push, and `render_history` builds from
     // the mirror on a first serve that beats it.
 
+    // The updated marker is ours, never a page to open:
+    // strip it before URL handling.
     let args: Vec<String> = std::env::args_os()
         .skip(1)
         .map(|a| a.to_string_lossy().into_owned())
+        .filter(|a| a != pico_core::core::update::UPDATED_ARG)
         .collect();
     let mut opened_any = false;
     for arg in &args {
@@ -13308,26 +14427,35 @@ fn run_with_server(server: FileServer) {
                     // click opens it); gesture popups and
                     // target=_blank clicks open normally.
                     // External protocols (mailto:/tel:) hand
-                    // off to the OS instead of dying silently.
+                    // off to the OS instead of dying silently —
+                    // but only on a user gesture; without one
+                    // they are blocked like any other popup,
+                    // with the same one-click way to open.
                     if !user_initiated
-                        && (raw_url.starts_with("http://") || raw_url.starts_with("https://"))
+                        && (raw_url.starts_with("http://")
+                            || raw_url.starts_with("https://")
+                            || is_external_protocol(&raw_url))
                     {
                         log::info(&format!(
                             "new-window: popup blocked (no gesture): {}",
                             redact_url(&raw_url)
                         ));
                         app.blocked_popup_url = Some(raw_url.clone());
-                        // The pill names where the popup came
-                        // from: "Popup blocked" alone does not
-                        // say what a click would open.
+                        // The pill names where the popup would
+                        // GO (the destination origin — the
+                        // source is the page already on
+                        // screen): "Popup blocked" alone does
+                        // not say what a click would open, and
+                        // "from" would imply the destination
+                        // sent it.
                         let popup_origin = origin_of(&raw_url)
                             .and_then(|o| pico_core::core::shield::host_of(&o))
                             .unwrap_or_else(|| "this page".to_string());
                         app.set_shell_notice(
                             "popup",
-                            &format!("Popup blocked from {popup_origin} — click to open it"),
+                            &format!("Popup blocked to {popup_origin} — click to open it"),
                         );
-                    } else if is_external_protocol(&raw_url) {
+                    } else if external_protocol_allowed(&raw_url, user_initiated) {
                         open_external_protocol(&raw_url);
                     } else if app.tab_index(tab).is_none() {
                         log::info(&format!(
@@ -13759,16 +14887,33 @@ fn run_with_server(server: FileServer) {
                     app.push_state(true);
                     let _ = app.chrome.focus();
                 }
+                UserEvent::HelpShortcut => {
+                    if app.help_open {
+                        app.help_open = false;
+                    } else {
+                        app.close_all_panels();
+                        app.help_open = true;
+                    }
+                    app.layout();
+                    app.push_state(true);
+                    let _ = app.chrome.focus();
+                }
                 UserEvent::PrintShortcut => app.print_active(),
                 UserEvent::ScreenshotShortcut => app.screenshot_active(),
                 UserEvent::SwitchTabIndex { index } => app.switch_tab_index(index),
                 UserEvent::CycleTabPage { dir } => app.cycle_tab(dir),
                 UserEvent::NewWindowShortcut => app.open_new_window(),
                 UserEvent::CloseWindowShortcut => {
-                    app.exit_flush();
-                    *control_flow = ControlFlow::Exit;
+                    if !app.update_blocks_quit() {
+                        app.exit_flush();
+                        *control_flow = ControlFlow::Exit;
+                    }
                 }
                 UserEvent::ReaderShortcut => app.toggle_reader(),
+                UserEvent::DuplicateTabShortcut => {
+                    let active = app.active;
+                    app.exec_tab(&tabcmd::TabCommand::Duplicate { tab: active });
+                }
                 UserEvent::ViewSourceShortcut => app.view_source_active(),
                 UserEvent::OpenFileShortcut => app.open_file_dialog(),
                 UserEvent::BookmarksShortcut => app.open_bookmarks(),
@@ -13818,6 +14963,15 @@ fn run_with_server(server: FileServer) {
                 UserEvent::LiteUnchosen { tab } => {
                     app.on_lite_unchosen(tab);
                 }
+                UserEvent::UpdateCheckDone { gen, result } => {
+                    app.on_update_check_done(gen, result);
+                }
+                UserEvent::UpdateProgress { gen, progress } => {
+                    app.on_update_progress(gen, progress);
+                }
+                UserEvent::UpdateDownloadDone { gen, result } => {
+                    app.on_update_download_done(gen, result);
+                }
                 UserEvent::FilesChanged {
                     roots,
                     broadcast_at,
@@ -13859,8 +15013,10 @@ fn run_with_server(server: FileServer) {
                     app.push_state(false);
                 }
                 WindowEvent::CloseRequested => {
-                    app.exit_flush();
-                    *control_flow = ControlFlow::Exit;
+                    if !app.update_blocks_quit() {
+                        app.exit_flush();
+                        *control_flow = ControlFlow::Exit;
+                    }
                 }
                 WindowEvent::Focused(false) => {
                     // The user left the window entirely:

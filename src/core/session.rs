@@ -275,19 +275,11 @@ pub fn save_session(path: &Path, snapshot: &SessionSnapshot) -> std::io::Result<
     super::persist::durable_replace(&tmp, path)
 }
 
-/// Read and re-screen a snapshot. `None` when the file is
-/// missing, unreadable, oversized ([`MAX_SESSION_BYTES`],
-/// gated on metadata before any read), or not parseable JSON —
-/// a corrupt snapshot never breaks startup and is left on disk
-/// untouched for inspection; the next save replaces it.
-///
-/// A parseable file always yields `Some`, even when screening
-/// drops every tab: the empty snapshot tells the caller the
-/// file existed and the strip restores as a fresh start tab.
-/// Loaded tabs pass the exact rules [`screened_snapshot`]
-/// applies, so a hand-edited file cannot resurrect a secret
-/// URL, an internal page, or more than [`MAX_TABS`] tabs.
-pub fn load_session(path: &Path) -> Option<SessionSnapshot> {
+/// Read one snapshot file and re-screen it. `None` when the
+/// file is missing, unreadable, oversized
+/// ([`MAX_SESSION_BYTES`], gated on metadata before any read),
+/// or not parseable JSON.
+fn load_one(path: &Path) -> Option<SessionSnapshot> {
     match std::fs::metadata(path) {
         Ok(meta) if meta.len() > MAX_SESSION_BYTES => return None,
         Ok(_) => {}
@@ -305,6 +297,66 @@ pub fn load_session(path: &Path) -> Option<SessionSnapshot> {
         .map(|t| (t.url, t.title, t.pinned))
         .collect();
     Some(screened_snapshot(&triples, file.active, file.saved_ms))
+}
+
+/// Complete temp siblings of `path` (`<name>.<pid>.tmp`, the
+/// exact shape [`save_session`] writes), newest first. The
+/// middle must be all digits, so a hand-placed
+/// `session.json.bak.tmp` is never mistaken for a save temp.
+fn temp_siblings(path: &Path) -> Vec<PathBuf> {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Vec::new();
+    };
+    let prefix = format!("{}.", name.to_string_lossy());
+    let mut out: Vec<PathBuf> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(parent) {
+        for entry in entries.flatten() {
+            let en = entry.file_name();
+            let en = en.to_string_lossy();
+            let Some(mid) = en
+                .strip_prefix(&prefix)
+                .and_then(|rest| rest.strip_suffix(".tmp"))
+            else {
+                continue;
+            };
+            if !mid.is_empty() && mid.bytes().all(|b| b.is_ascii_digit()) {
+                out.push(entry.path());
+            }
+        }
+    }
+    out.sort_by_key(|p| {
+        std::fs::metadata(p)
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
+    });
+    out.reverse();
+    out
+}
+
+/// Read and re-screen a snapshot. A parseable main file always
+/// wins, even when screening drops every tab: the empty
+/// snapshot tells the caller the file existed and the strip
+/// restores as a fresh start tab, and a stale temp must never
+/// resurrect tabs the user closed.
+///
+/// When the main file is missing, unreadable, oversized or
+/// corrupt, the newest complete temp sibling is recovered
+/// instead — a crash or power cut between the temp fsync and
+/// the durable replace (or damage to the main file itself)
+/// no longer loses the open tabs, the same recovery the
+/// state and nav stores already have. Torn or oversized
+/// temps are skipped for the next older complete one. The
+/// corrupt main file is left on disk untouched for
+/// inspection; the next save replaces it. `None` only when
+/// neither the main file nor any temp yields a snapshot.
+/// Loaded tabs pass the exact rules [`screened_snapshot`]
+/// applies, so a hand-edited file cannot resurrect a secret
+/// URL, an internal page, or more than [`MAX_TABS`] tabs.
+pub fn load_session(path: &Path) -> Option<SessionSnapshot> {
+    if let Some(snap) = load_one(path) {
+        return Some(snap);
+    }
+    temp_siblings(path).iter().find_map(|tmp| load_one(tmp))
 }
 
 #[cfg(test)]
@@ -626,6 +678,39 @@ mod tests {
         assert!(!loaded.tabs[0].pinned);
         assert_eq!(loaded.active, 0);
         assert_eq!(loaded.saved_ms, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_or_missing_main_recovers_newest_complete_temp() {
+        let dir = scratch("temprecovery");
+        let path = dir.join("session.json");
+        // A torn newest temp, an older complete temp, and a
+        // hand-placed lookalike that must never be read.
+        let snap = screened_snapshot(&[triple("https://example.com/kept")], 0, 55);
+        save_session(&dir.join("session.json.222.tmp"), &snap).unwrap();
+        std::fs::write(dir.join("session.json.111.tmp"), "{\"tabs\":[{").unwrap();
+        std::fs::write(
+            dir.join("session.json.bak.tmp"),
+            "{\"tabs\":[{\"url\":\"https://example.com/lookalike\"}]}",
+        )
+        .unwrap();
+        // Missing main: the complete temp restores.
+        let loaded = load_session(&path).expect("temp recovers a missing main");
+        assert_eq!(urls(&loaded), ["https://example.com/kept"]);
+        assert_eq!(loaded.saved_ms, 55);
+        // Corrupt main: same recovery, corrupt bytes untouched.
+        std::fs::write(&path, "{not json").unwrap();
+        let loaded = load_session(&path).expect("temp recovers a corrupt main");
+        assert_eq!(urls(&loaded), ["https://example.com/kept"]);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{not json");
+        // Parseable main wins over any temp, even when empty:
+        // closed tabs stay closed.
+        let empty = screened_snapshot(&[], 0, 66);
+        save_session(&path, &empty).unwrap();
+        let loaded = load_session(&path).expect("empty main loads");
+        assert!(loaded.tabs.is_empty(), "a stale temp never resurrects tabs");
+        assert_eq!(loaded.saved_ms, 66);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

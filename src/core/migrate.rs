@@ -118,6 +118,13 @@ pub struct MigrationReport {
     pub state_copied: bool,
     pub profile_files: usize,
     pub skipped: usize,
+    /// Pure skips whose content exists ONLY at the source
+    /// (depth cap, symlink, exotic entry) — unlike an
+    /// "(exists)" skip, where the destination already
+    /// holds the file. Source removal is withheld while
+    /// this is non-zero: deleting the source would delete
+    /// the only copy of what was never carried over.
+    pub uncopied: usize,
     pub failed: usize,
     pub details: Vec<MigrationDetail>,
 }
@@ -154,6 +161,9 @@ impl MigrationReport {
     /// must not stall the completion marker) and itemized.
     fn note_skip(&mut self, kind: &'static str, path: String) {
         self.skipped += 1;
+        if kind != "(exists)" {
+            self.uncopied += 1;
+        }
         self.details.push(MigrationDetail {
             kind,
             path,
@@ -517,6 +527,10 @@ pub struct LegacyMigrationOutcome {
     /// copy of that log).
     pub source_had_log: bool,
     pub removal_withheld_for_log: bool,
+    /// Verified, but entries were skipped that exist only
+    /// at the source (see `MigrationReport::uncopied`):
+    /// the source is kept so nothing is lost.
+    pub removal_withheld_for_uncopied: bool,
     /// When removal renamed the source aside but could
     /// not finish deleting it: where the remains live,
     /// so the log can say
@@ -808,6 +822,8 @@ fn run_migration_plan(
     if outcome.verified && remove_source && full_copy {
         if outcome.source_had_log && !outcome.log_carried {
             outcome.removal_withheld_for_log = true;
+        } else if outcome.report.uncopied > 0 {
+            outcome.removal_withheld_for_uncopied = true;
         } else {
             remove_migrated_source(source, &mut outcome);
         }

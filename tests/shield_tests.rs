@@ -763,7 +763,9 @@ fn compile_report_accounts_for_every_line() {
 
 #[test]
 fn cosmetic_compiler_generic_set_and_exceptions() {
-    let e = engine("##.ad-banner\n##.ad-banner\n###sponsored\nfoo.example##.local-ad\nfoo.example#@#.local-ad\nbar.example##.only-bar");
+    let e = engine(
+        "##.ad-banner\n##.ad-banner\n###sponsored\nfoo.example##.local-ad\nfoo.example#@#.local-ad\nbar.example##.only-bar",
+    );
     let (script, hosts, generic) = e.build_cosmetic_script(150_000);
     assert_eq!(generic, 2, "two distinct generic selectors");
     assert!(script.contains(".ad-banner"));
@@ -818,6 +820,13 @@ fn registrable_domain_approximation() {
     assert_eq!(registrable_domain("example.com"), "example.com");
     assert_eq!(registrable_domain("localhost"), "localhost");
     assert_eq!(registrable_domain("127.0.0.1"), "127.0.0.1");
+    // The slice form keeps every old answer, edges included:
+    // a three-label two-level host is whole, trailing dots go,
+    // and an empty label stays an empty label.
+    assert_eq!(registrable_domain("example.co.uk"), "example.co.uk");
+    assert_eq!(registrable_domain("www.example.com."), "example.com");
+    assert_eq!(registrable_domain("..co.uk"), ".co.uk");
+    assert_eq!(registrable_domain(""), "");
 }
 
 #[test]
@@ -982,6 +991,83 @@ fn ipv6_forms_classify_loopback() {
 }
 
 #[test]
+fn download_redirect_public_to_non_public_is_refused() {
+    use pico_core::core::shield::redirect_crosses_to_non_public;
+    for next in [
+        "127.0.0.1",
+        "2130706433",
+        "192.168.1.1",
+        "10.0.0.5",
+        "172.16.0.1",
+        "169.254.169.254",
+        "100.64.0.1",
+        "0.0.0.0",
+        "::1",
+        "fe80::1",
+        "fd00::1",
+        "::ffff:192.168.0.1",
+        "printer.local",
+        "localhost",
+        // Single-label LAN names and intranet suffixes.
+        "nas",
+        "router",
+        "printer",
+        "db.internal",
+        "nas.lan",
+        "server.home",
+        "intranet.corp",
+        "wiki.intranet",
+        "NAS",
+        "db.Internal.",
+        // IPv4-compatible IPv6 embedding a private IPv4.
+        "::192.168.0.1",
+        "::10.0.0.5",
+        "::127.0.0.1",
+    ] {
+        assert!(
+            redirect_crosses_to_non_public("example.com", next),
+            "public -> {next} must be refused"
+        );
+    }
+    // Public to public, and a user-started local
+    // download's own redirects, stay welcome.
+    assert!(!redirect_crosses_to_non_public(
+        "example.com",
+        "cdn.example.net"
+    ));
+    assert!(!redirect_crosses_to_non_public(
+        "192.168.1.10",
+        "192.168.1.11"
+    ));
+    assert!(!redirect_crosses_to_non_public("localhost", "example.com"));
+    assert!(!redirect_crosses_to_non_public("example.com", "172.32.0.1"));
+    assert!(!redirect_crosses_to_non_public(
+        "example.com",
+        "100.128.0.1"
+    ));
+    // Look-alikes of the intranet shapes stay public: a
+    // suffix word inside a public name, and an
+    // IPv4-compatible embedding of a public IPv4.
+    for next in [
+        "internal.example.com",
+        "lan.example.com",
+        "home.example.com",
+        "corp.example.com",
+        "example.internal.com",
+        "::8.8.8.8",
+        "::ffff:8.8.8.8",
+    ] {
+        assert!(
+            !redirect_crosses_to_non_public("example.com", next),
+            "public -> {next} must stay welcome"
+        );
+    }
+    // A user-started download FROM a single-label LAN host
+    // keeps its own redirects.
+    assert!(!redirect_crosses_to_non_public("nas", "router"));
+}
+
+#[test]
 fn genericblock_spares_generic_exceptions() {
     // On a $genericblock page, generic BLOCK rules
     // are suppressed — but a generic EXCEPTION stays in force
@@ -1069,7 +1155,9 @@ fn scriptlet_calls_parse_with_uvo_grammar() {
         vec!["\"a\":true".to_string(), "\"a\":false".to_string()]
     );
     // Canonicalization: long names fold to the dispatch names.
-    let e = engine("x.example##+js(set-constant, a.b, true)\nx.example##+js(trusted-replace-fetch-response, 'x', 'y')");
+    let e = engine(
+        "x.example##+js(set-constant, a.b, true)\nx.example##+js(trusted-replace-fetch-response, 'x', 'y')",
+    );
     let got = entries_for(&e, "x.example");
     let names: Vec<&str> = got.iter().map(|(n, _)| n.as_str()).collect();
     assert_eq!(names, vec!["set", "trusted-rpfr"]);

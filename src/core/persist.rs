@@ -85,18 +85,6 @@ pub fn durable_replace(tmp: &Path, dest: &Path) -> std::io::Result<()> {
     replace_with_retry(|| replace_once(tmp, dest))
 }
 
-/// Rename `from` to `to` durably: the same write-through
-/// move as [`durable_replace`], named for the call sites
-/// that rename a REAL file rather than publish a temp —
-/// the download manager's `.part` → final rename, where
-/// the destination name was claimed free by the caller's
-/// dedupe pass immediately before, so the replace flag in
-/// the shared move never actually overwrites anything; it
-/// only keeps the one durable move implementation.
-pub fn durable_rename(from: &Path, to: &Path) -> std::io::Result<()> {
-    durable_replace(from, to)
-}
-
 #[cfg(windows)]
 fn replace_once(tmp: &Path, dest: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;

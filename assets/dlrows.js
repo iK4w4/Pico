@@ -247,6 +247,19 @@ var DlRows = (function () {
     };
   }
 
+  /* The bar is a progressbar for assistive tech, not just a
+     filled div: named for its download, value only when a
+     percent is known — an unknown total is indeterminate
+     and must carry no aria-valuenow at all. */
+  function barAttrs(task, story) {
+    var out = ' role="progressbar" aria-label="Download progress for ' +
+      escapeHtml(task.name) + '" aria-valuemin="0" aria-valuemax="100"';
+    if (story.fillWidth !== null) {
+      out += ' aria-valuenow="' + Math.round(story.fillWidth) + '"';
+    }
+    return out;
+  }
+
   function connOptionsHtml(task) {
     var want = parseInt(task.connections, 10);
     var choices = CONN_CHOICES.slice();
@@ -299,7 +312,7 @@ var DlRows = (function () {
       (task.foreign ? ' data-foreign="1"' : "") + ">" +
       '<div class="dl-name-line"><span class="dl-name">' + escapeHtml(task.name) +
       '</span><span class="dl-status">' + escapeHtml(st) + (task.foreign ? " · another window" : "") + "</span>" + buttons + "</div>" +
-      '<div class="dl-bar">' + fill + "</div>" +
+      '<div class="dl-bar"' + barAttrs(task, story) + '>' + fill + "</div>" +
       '<div class="dl-prog"><span class="dl-prog-text">' + escapeHtml(prog) + "</span>" +
       '<select class="dl-conn" data-dl-action="set-connections" data-dl-id="' + task.id +
       '" aria-label="Connections for this download"' + (st === "done" || task.foreign ? " disabled" : "") + ">" +
@@ -337,7 +350,7 @@ var DlRows = (function () {
       }
     }
     if (metaParts.length) out += '<div class="dlp-meta">' + metaParts.join(" · ") + "</div>";
-    out += '<div class="dlp-bar">' + fill + "</div>";
+    out += '<div class="dlp-bar"' + barAttrs(task, story) + '>' + fill + "</div>";
     if (task.refreshing) {
       out += '<div class="dlp-detail">Refreshing the link…</div>';
     } else if (st === "downloading" || st === "paused" || st === "queued" || st === "failed") {

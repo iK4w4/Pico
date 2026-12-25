@@ -30,11 +30,13 @@ fn userinfo_never_survives() {
 }
 
 #[test]
-fn server_root_tokens_are_paths_but_queries_still_hidden() {
-    // The path (including a root token) stays visible for debugging;
-    // anything after ? does not.
+fn server_root_tokens_are_hidden_like_queries() {
+    // The root token is a credential riding in the path:
+    // hidden like query contents, the rest of the path
+    // stays visible for debugging.
     let out = redact_url("http://127.0.0.1:51000/r/123456789/index.html?key=zzz");
-    assert!(out.starts_with("http://127.0.0.1:51000/r/123456789/index.html"));
+    assert!(out.starts_with("http://127.0.0.1:51000/r/\u{2026}/index.html"));
+    assert!(!out.contains("123456789"));
     assert!(!out.contains("zzz"));
     assert!(out.ends_with("?…"));
 }
@@ -173,4 +175,45 @@ fn second_embedded_url_with_short_prefix_never_leaks_userinfo() {
         "path-embedded password leaked: {nested}"
     );
     assert!(!nested.contains("SECRET"), "query leaked: {nested}");
+}
+
+#[test]
+fn path_embedded_secrets_block_persistence_but_slugs_pass() {
+    use pico_core::core::tabcmd::has_persisted_secret;
+    // Keyword segment + long opaque value, in its common
+    // spellings, is a bearer secret riding in the path.
+    for u in [
+        "https://example.com/reset/aB3dE6gH9jK2mN5pQ8sT",
+        "https://example.com/reset-password/9f2c7a1b8e4d6053a1b2c3d4",
+        "https://example.com/invite/Xk9mQ2wZ8pL4nR7tV3bY6s",
+        "https://example.com/verify/550e8400-e29b-41d4-a716-446655440000",
+        "https://example.com/confirm-email/aB3dE6gH9jK2mN5pQ8sT1vW",
+        "https://example.com/magic-link/Zx8Qw3Er5Ty7Ui9Op2As4D",
+        "https://example.com/password/reset/aB3dE6gH9jK2mN5pQ8sT",
+        "https://example.com/RESET/aB3dE6gH9jK2mN5pQ8sT",
+        "https://example.com/token/aB3dE6gH9jK2mN5pQ8sT/extra",
+        // Keyword earlier, long opaque final segment.
+        "https://example.com/auth/callback/aB3dE6gH9jK2mN5pQ8sT1vW4x",
+        "https://example.com/invite/user/9f2c7a1b8e4d6053a1b2c3d4e5f6",
+    ] {
+        assert!(has_persisted_secret(u), "{u} must block persistence");
+    }
+    // Ordinary slugs, articles, and keyword pages with
+    // only wordy/short neighbours pass.
+    for u in [
+        "https://example.com/auth/login",
+        "https://example.com/password/help",
+        "https://example.com/invite/friends",
+        "https://example.com/reset/how-to-reset-your-password",
+        "https://example.com/auth/top-10-password-tips-for-2024",
+        "https://example.com/blog/how-to-verify-your-email-address",
+        "https://example.com/articles/confirming-your-identity-online",
+        "https://example.com/token/economics-of-token-design-2024",
+        "https://example.com/magic/the-history-of-stage-magic-shows",
+        "https://example.com/password/password-strength-checker-guide",
+        "https://example.com/reset/short123",
+        "https://example.com/app#/route/access_token/123",
+    ] {
+        assert!(!has_persisted_secret(u), "{u} must NOT block persistence");
+    }
 }

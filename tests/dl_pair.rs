@@ -273,11 +273,13 @@ fn no_legacy_download_command_spellings() {
             );
         }
         // `"downloads"` as a quoted string is the deleted
-        // panel command's name — with exactly two benign
-        // survivors, both whitelisted by their immediate
+        // panel command's name — with exactly three benign
+        // survivors, each whitelisted by its immediate
         // context: the downloads BUTTON's element id
         // (`id="downloads"` in the markup,
-        // `getElementById("downloads")` in the script).
+        // `getElementById("downloads")` in the script) and
+        // the multiple-downloads permission kind the prompt
+        // compares against (`s.permission.kind === …`).
         // (The `"#downloads"` selector is not an occurrence:
         // its quote precedes the `#`, not the word.)
         let needle = "\"downloads\"";
@@ -285,7 +287,9 @@ fn no_legacy_download_command_spellings() {
         while let Some(rel_idx) = src[pos..].find(needle) {
             let at = pos + rel_idx;
             let prefix = &src[..at];
-            let benign = prefix.ends_with("id=") || prefix.ends_with("getElementById(");
+            let benign = prefix.ends_with("id=")
+                || prefix.ends_with("getElementById(")
+                || prefix.ends_with("s.permission.kind === ");
             assert!(
                 benign,
                 "{rel}: \"downloads\" occurs outside the whitelisted \

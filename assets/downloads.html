@@ -7,6 +7,13 @@
 <style>
 /*__SHARED_CSS__*/
 
+/* Reserve the scrollbar gutter on both edges: filtering a long
+   list down to a short one removes the scrollbar, and without
+   this the centered column jumps sideways by half its width.
+   both-edges keeps the column dead-center either way. Internal
+   pages only — the chrome never scrolls, so a gutter there
+   would only shift the toolbar. */
+html { scrollbar-gutter: stable both-edges; }
 body { min-height: 100vh; }
 .page { max-width: 880px; margin: 0 auto; padding: 32px 28px 44px; }
 
@@ -28,7 +35,7 @@ body { min-height: 100vh; }
   padding: 0 14px; color: var(--text); font: inherit; font-size: 13px;
   min-width: 160px; user-select: text;
 }
-#dl-search:focus-visible { box-shadow: var(--neu-inset), var(--neu-focus), var(--glow); }
+#dl-search:focus-visible { box-shadow: var(--neu-inset), var(--neu-focus-ring), var(--neu-focus), var(--glow); }
 #dl-chips { display: inline-flex; gap: 6px; flex-wrap: wrap; }
 .dl-chip {
   padding: 6px 12px; border-radius: var(--r-pill); font-size: 12px; font-weight: 650;
@@ -46,7 +53,7 @@ body { min-height: 100vh; }
   padding: 0 12px; color: var(--text); font: inherit; font-size: 13px;
   min-width: 0; user-select: text;
 }
-#dl-add-url:focus-visible { box-shadow: var(--neu-inset), var(--neu-focus), var(--glow); }
+#dl-add-url:focus-visible { box-shadow: var(--neu-inset), var(--neu-focus-ring), var(--neu-focus), var(--glow); }
 .dl-btn {
   display: inline-flex; align-items: center; justify-content: center;
   min-height: 34px; padding: 6px 14px; border-radius: var(--r-md);
@@ -196,7 +203,7 @@ body { min-height: 100vh; }
   padding: 0 14px; color: var(--text); font: inherit; font-size: 12.5px;
   min-width: 0; user-select: text;
 }
-.dlp-refresh input:focus-visible { box-shadow: var(--neu-inset), var(--neu-focus), var(--glow); }
+.dlp-refresh input:focus-visible { box-shadow: var(--neu-inset), var(--neu-focus-ring), var(--neu-focus), var(--glow); }
 
 .empty {
   border-radius: var(--r-xl); padding: 28px 24px; text-align: center; color: var(--faint);
@@ -220,10 +227,11 @@ body { min-height: 100vh; }
     <span class="v" id="dl-ver">__PICO_VERSION__</span>
   </div>
   <p id="dl-count-line"></p>
+  <span class="visually-hidden" id="dl-status" role="status"></span>
 
   <div class="dl-toolbar">
-    <input class="well" id="dl-search" type="text" spellcheck="false" autocomplete="off"
-           placeholder="Search name or host" aria-label="Search downloads">
+    <input class="well" id="dl-search" dir="auto" type="text" spellcheck="false" autocomplete="off" inputmode="search" enterkeyhint="search"
+           placeholder="Search name or host  ( / )" aria-label="Search downloads">
     <div id="dl-chips" role="group" aria-label="Filter downloads by status">
       <button class="dl-chip" type="button" data-chip="all" aria-pressed="true">All</button>
       <button class="dl-chip" type="button" data-chip="downloading" aria-pressed="false">Downloading</button>
@@ -235,7 +243,7 @@ body { min-height: 100vh; }
   </div>
 
   <div class="dl-add-row">
-    <input class="well" id="dl-add-url" type="text" spellcheck="false" autocomplete="off"
+    <input class="well" id="dl-add-url" type="text" spellcheck="false" autocomplete="off" autocapitalize="off" inputmode="url" enterkeyhint="go"
            placeholder="Paste a download link" aria-label="Download link">
     <button class="dl-btn" id="dl-add-btn" type="button">Add</button>
   </div>
@@ -253,6 +261,10 @@ body { min-height: 100vh; }
     <label>Speed limit
       <select id="dl-speed-limit" aria-label="Download speed limit">
         <option value="0">Off</option>
+        <option value="32">32 KB/s</option>
+        <option value="64">64 KB/s</option>
+        <option value="128">128 KB/s</option>
+        <option value="256">256 KB/s</option>
         <option value="512">512 KB/s</option>
         <option value="1024">1 MB/s</option>
         <option value="2048">2 MB/s</option>
@@ -268,7 +280,11 @@ body { min-height: 100vh; }
 
   <div id="dl-page-list"></div>
   <div class="empty" id="dl-page-empty" hidden>No downloads yet — add a link above, or start one from any page.</div>
-  <div class="empty" id="dl-page-nomatch" hidden>Nothing matches.</div>
+  <div class="empty" id="dl-page-nomatch" hidden>
+    <b>Nothing matches.</b><br>
+    No download matches your search and filter.<br>
+    <button class="dl-btn empty-clear" id="dl-nomatch-clear" type="button">Show all downloads</button>
+  </div>
 
   <div class="footer">Pico __PICO_VERSION__ · by @iK4w4</div>
 </div>
@@ -282,6 +298,7 @@ var INIT = __PICO_INIT_JSON__ || {};
    point, the formatters and the icon attach helper) is
    spliced in at assembly from assets/pageruntime.js —
    see core::assets. */
+/*__SEARCHFOLD__*/
 /*__SHARED_JS__*/
 
 var data = INIT;
@@ -292,6 +309,7 @@ var emptyEl = document.getElementById("dl-page-empty");
 var nomatchEl = document.getElementById("dl-page-nomatch");
 var countLineEl = document.getElementById("dl-count-line");
 var searchEl = document.getElementById("dl-search");
+bindSearchKeys(searchEl);
 var addUrlEl = document.getElementById("dl-add-url");
 var maxConcEl = document.getElementById("dl-max-concurrent");
 var speedEl = document.getElementById("dl-speed-limit");
@@ -300,11 +318,13 @@ function snap() { return DlRows.normalizeSnapshot(data); }
 
 function matchesFilter(task) {
   if (activeChip !== "all" && task.status !== activeChip) return false;
-  var q = searchEl.value.trim().toLowerCase();
-  if (!q) return true;
-  var name = String(task.name || "").toLowerCase();
-  var host = String(task.host || "").toLowerCase();
-  return name.indexOf(q) !== -1 || host.indexOf(q) !== -1;
+  var terms = searchFold(searchEl.value.trim()).split(/\s+/).filter(Boolean);
+  if (!terms.length) return true;
+  var name = searchFold(task.name);
+  var host = searchFold(task.host);
+  return terms.every(function (term) {
+    return name.indexOf(term) !== -1 || host.indexOf(term) !== -1;
+  });
 }
 
 /* Render is guarded, like the chrome's
@@ -347,7 +367,9 @@ function renderNow() {
       var opt = document.createElement("option");
       opt.value = wantSpeed;
       opt.textContent = settings.speed_limit_kbps === null
-        ? "Off" : (settings.speed_limit_kbps / 1024) + " MB/s";
+        ? "Off" : settings.speed_limit_kbps < 1024
+          ? settings.speed_limit_kbps + " KB/s"
+          : (settings.speed_limit_kbps / 1024) + " MB/s";
       speedEl.appendChild(opt);
       speedEl.value = wantSpeed;
     }
@@ -359,6 +381,11 @@ function renderNow() {
       " · " + fmtInt(snapshot.active_count) + " active";
 
   var filtered = tasks.filter(matchesFilter);
+  announceCount(document.getElementById("dl-status"),
+    activeChip === "all" && !searchEl.value.trim() ? "" : filtered.length === 0
+      ? "No downloads match."
+      : fmtInt(filtered.length) +
+        (filtered.length === 1 ? " download" : " downloads") + " matching.");
   DlRows.syncTaskList(listEl, { tasks: filtered }, "page", tasks);
   /* Clear completed is gated like the popover's Clear
      finished: hidden unless a done task exists. */
@@ -381,6 +408,12 @@ window.__picoSetDownloads = function (payload) {
 };
 
 /* Toolbar wiring. */
+document.getElementById("dl-nomatch-clear").addEventListener("click", function () {
+  searchEl.value = "";
+  var all = document.querySelector('#dl-chips .dl-chip[data-chip="all"]');
+  if (all) all.click(); else render();
+  searchEl.focus();
+});
 searchEl.addEventListener("input", function () { render(); });
 document.querySelectorAll("#dl-chips .dl-chip").forEach(function (chip) {
   chip.addEventListener("click", function () {

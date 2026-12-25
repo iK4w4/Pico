@@ -177,6 +177,17 @@ pub const FIND_BAR_H: f64 = 44.0;
 pub const TAB_SEARCH_MAX_H: f64 = 420.0;
 pub const SITE_PANEL_H: f64 = 300.0;
 pub const PERMISSION_H: f64 = 120.0;
+/// Shortcuts help card (F1): same anchor as tab search;
+/// the list scrolls inside the card. Taller than tab
+/// search's cap by the Updates row that sits above the
+/// support footer (version + check + automatic toggle +
+/// status, ~80 DIP) so the shortcut list keeps its room.
+pub const HELP_MAX_H: f64 = 500.0;
+/// Update dialog card: same centered anchor as help; the
+/// changelog scrolls inside the card. The CSS in
+/// assets/chrome.html shares this number (#updatepanel
+/// max-height); keep both places in sync.
+pub const UPDATE_DIALOG_MAX_H: f64 = 520.0;
 
 pub fn find_bar_h() -> f64 {
     (SUGGEST_TOP + FIND_BAR_H + 10.0 - CHROME_H).max(0.0)
@@ -192,6 +203,14 @@ pub fn site_panel_h() -> f64 {
 
 pub fn permission_h() -> f64 {
     (SUGGEST_TOP + PERMISSION_H + 10.0 - CHROME_H).max(0.0)
+}
+
+pub fn help_h() -> f64 {
+    (SUGGEST_TOP + HELP_MAX_H + 10.0 - CHROME_H).max(0.0)
+}
+
+pub fn update_dialog_h() -> f64 {
+    (SUGGEST_TOP + UPDATE_DIALOG_MAX_H + 10.0 - CHROME_H).max(0.0)
 }
 
 /// Context menu geometry: Pico's own right-click menu is a
@@ -543,6 +562,17 @@ mod tests {
                 "closed panel == extra 0 at sf {sf}"
             );
         }
+    }
+
+    #[test]
+    fn help_and_update_dialog_h_closed_form_values() {
+        // Help: 80 (anchor) + 500 (card cap, Updates row
+        // included) + 10 (shadow slack) − 86 = 504.
+        assert_eq!(help_h(), 504.0);
+        assert_eq!(HELP_MAX_H, 500.0);
+        // Update dialog: 80 + 520 + 10 − 86 = 524.
+        assert_eq!(update_dialog_h(), 524.0);
+        assert_eq!(UPDATE_DIALOG_MAX_H, 520.0);
     }
 
     #[test]

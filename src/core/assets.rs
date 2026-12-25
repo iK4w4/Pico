@@ -19,6 +19,12 @@ pub const DLROWS: &str = include_str!("../../assets/dlrows.js");
 /// spliced into the chrome too, where this runtime never
 /// loads.)
 pub const PAGERUNTIME: &str = include_str!("../../assets/pageruntime.js");
+/// The search fold shared by every document with a search
+/// box (assets/searchfold.js): one implementation spliced
+/// into the chrome and the three internal pages, so tab
+/// search and shortcut help fold spelling variants exactly
+/// like bookmark, history and download search.
+pub const SEARCHFOLD: &str = include_str!("../../assets/searchfold.js");
 /// The design system shared by both pages (assets/style.css).
 pub const SHARED_CSS: &str = include_str!("../../assets/style.css");
 
@@ -46,6 +52,10 @@ pub const DLROWS_TOKEN: &str = "/*__DLROWS__*/";
 /// page runtime ([`PAGERUNTIME`]) is spliced by the assemble
 /// functions.
 pub const PAGERUNTIME_TOKEN: &str = "/*__SHARED_JS__*/";
+/// Token in all four templates (inside their single inline
+/// `<script>`) where the shared search fold ([`SEARCHFOLD`])
+/// is spliced by the assemble functions.
+pub const SEARCHFOLD_TOKEN: &str = "/*__SEARCHFOLD__*/";
 /// Token in all four templates where the assemble functions
 /// substitute the display version (the version is
 /// single-sourced from `core::DISPLAY_VERSION`; a template
@@ -140,6 +150,29 @@ pub const REQUIRED_CHROME_IDS: &[&str] = &[
     "tabsearch",
     "tabsearch-input",
     "tabsearch-list",
+    "helppanel",
+    "help-close",
+    "help-search-input",
+    "help-empty",
+    "help-diagnostics",
+    // Updates: the help panel's Updates row and the
+    // centered update dialog with its controls.
+    "help-update-version",
+    "help-update-check",
+    "help-update-auto",
+    "help-update-status",
+    "updatepanel",
+    "update-close",
+    "update-title",
+    "update-notes",
+    "update-status",
+    "update-progress",
+    "update-progress-bar",
+    "update-install",
+    "update-restart",
+    "update-later",
+    "update-view-release",
+    "update-cancel",
     "sitepanel",
     "site-origin",
     "site-shield",
@@ -168,7 +201,9 @@ pub const REQUIRED_DOWNLOADS_IDS: &[&str] = &[
     "dl-page-list",
     "dl-page-empty",
     "dl-page-nomatch",
+    "dl-nomatch-clear",
     "dl-count-line",
+    "dl-status",
     "dl-ver",
 ];
 
@@ -181,7 +216,9 @@ pub const REQUIRED_HISTORY_IDS: &[&str] = &[
     "hist-list",
     "hist-empty",
     "hist-nomatch",
+    "hist-nomatch-clear",
     "hist-count-line",
+    "hist-status",
     "hist-ver",
 ];
 
@@ -202,6 +239,7 @@ pub fn shared_css_full() -> &'static str {
 pub fn assemble_chrome_html() -> String {
     CHROME_TEMPLATE
         .replacen(CSS_TOKEN, shared_css_full(), 1)
+        .replacen(SEARCHFOLD_TOKEN, SEARCHFOLD, 1)
         .replacen(DLROWS_TOKEN, DLROWS, 1)
         .replace(VERSION_TOKEN, super::DISPLAY_VERSION)
 }
@@ -215,6 +253,7 @@ pub fn assemble_start_html(init_json: &str) -> String {
     let safe_json = init_json.replace("</", "<\\/");
     START_TEMPLATE
         .replacen(CSS_TOKEN, shared_css_full(), 1)
+        .replacen(SEARCHFOLD_TOKEN, SEARCHFOLD, 1)
         .replacen(PAGERUNTIME_TOKEN, PAGERUNTIME, 1)
         .replacen(INIT_TOKEN, &safe_json, 1)
         .replace(VERSION_TOKEN, super::DISPLAY_VERSION)
@@ -228,6 +267,7 @@ pub fn assemble_downloads_html(init_json: &str) -> String {
     let safe_json = init_json.replace("</", "<\\/");
     DOWNLOADS_TEMPLATE
         .replacen(CSS_TOKEN, shared_css_full(), 1)
+        .replacen(SEARCHFOLD_TOKEN, SEARCHFOLD, 1)
         .replacen(DLROWS_TOKEN, DLROWS, 1)
         .replacen(PAGERUNTIME_TOKEN, PAGERUNTIME, 1)
         .replacen(INIT_TOKEN, &safe_json, 1)
@@ -243,6 +283,7 @@ pub fn assemble_history_html(init_json: &str) -> String {
     let safe_json = init_json.replace("</", "<\\/");
     HISTORY_TEMPLATE
         .replacen(CSS_TOKEN, shared_css_full(), 1)
+        .replacen(SEARCHFOLD_TOKEN, SEARCHFOLD, 1)
         .replacen(PAGERUNTIME_TOKEN, PAGERUNTIME, 1)
         .replacen(INIT_TOKEN, &safe_json, 1)
         .replace(VERSION_TOKEN, super::DISPLAY_VERSION)

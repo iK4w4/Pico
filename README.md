@@ -14,7 +14,7 @@
   <a href="https://github.com/iK4w4/Pico/releases"><img src="https://img.shields.io/github/v/release/iK4w4/Pico" alt="Release"></a>
   <img src="https://img.shields.io/badge/platform-Windows_10_%2F_11-333" alt="Platform">
   <img src="https://img.shields.io/badge/built_with-Rust-007ec6" alt="Built with">
-  <img src="https://img.shields.io/badge/download_size-~2.3_MB-brightgreen" alt="Download size">
+  <img src="https://img.shields.io/badge/download_size-~2.7_MB-brightgreen" alt="Download size">
   <img src="https://img.shields.io/badge/license-MIT-333" alt="License">
   <a href="https://github.com/iK4w4/Pico/actions/workflows/ci.yml"><img src="https://github.com/iK4w4/Pico/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
 </p>
@@ -31,7 +31,8 @@ Get `Pico.exe` from the [Releases](https://github.com/iK4w4/Pico/releases)
 page and run it. It needs the Microsoft Edge WebView2 Runtime, which
 ships with Windows 11 and recent Windows 10.
 
-Each release lists the exe's size and SHA-256 in its notes.
+Each release carries `Pico.exe`, a `.7z` of the same exe for slow
+connections, and the exe's SHA-256 in its notes.
 
 ## Screenshots
 
@@ -49,30 +50,73 @@ Each release lists the exe's size and SHA-256 in its notes.
 |---|---|
 | **Finds your servers** | Dev servers already running on your machine appear as cards on the start page |
 | **Live reload** | Local `.html` files are served from a loopback-only server and reload when the file changes |
-| **Download manager** | Pico's own engine — multi-connection ranged segments that split and rebalance, pause and resume (across restarts too), 1–5 at a time, optional speed limit |
+| **Download manager** | Pico's own engine — multi-connection ranged segments that split and rebalance, pause and resume (across restarts too), 1–5 at a time, optional speed limit down to 32 KB/s for slow lines |
 | **Downloads page & popover** | Toolbar popover with live speed and time left; full page (Ctrl+J) with search, filters, per-file actions and a SHA-256 for finished files |
 | **Refresh link** | A download whose signed link expired re-reads a fresh link from the page it came from, keeping its progress |
-| **Bookmarks & history** | Star or Ctrl+D to bookmark; the address bar suggests bookmarks first, then history ranked by visits and recency; Ctrl+H opens the history page; bookmarks import and export as a standard HTML file |
+| **Bookmarks & history** | Star or Ctrl+D to bookmark; the address bar suggests bookmarks first, then history ranked by visits and recency; Ctrl+H opens the history page; bookmarks sort newest-first or A–Z on the start page and import and export as a standard HTML file |
 | **Site icons** | Bookmark cards, recent tiles and history rows show each site's own favicon, cached locally |
-| **Movable tabs** | Drag tabs to reorder (or Ctrl+Shift+PageUp / PageDown); pin, mute, duplicate, or hand a tab to a new Pico window from its right-click menu |
+| **Movable tabs** | Drag tabs to reorder (or Ctrl+Shift+PageUp / PageDown), scroll the wheel over the strip to move through tabs, middle-click a tab to close it; pin, mute, duplicate (or Alt+Shift+D), or hand a tab to a new Pico window from its right-click menu |
 | **Session restore** | Open tabs come back after a restart or a crash; Ctrl+Shift+T reopens closed tabs (the last 10); Ctrl+Shift+A searches tabs |
-| **Find, zoom, fullscreen** | Ctrl+F find in page; per-site zoom remembered across visits; F11 and fullscreen video fill the screen |
-| **Address-bar answers** | Calculations and unit conversions answered locally in the dropdown — Enter copies the result |
+| **Find, zoom, fullscreen** | Ctrl+F find in page with a match-case toggle; per-site zoom remembered across visits; F11 and fullscreen video fill the screen |
+| **Address-bar answers** | Calculations and unit conversions, encoders both ways (Base64, Base32, Base58, hex, URL, HTML), hashes and check digits (SHA-256, ISBN, IBAN, Luhn, VIN), identifiers read locally (UUID, ULID, KSUID, Nano ID, TypeID and more, with their embedded times), HTTP and security headers in plain words (`csp`, `cookie`, `hsts`, `cors` and more), dates, durations, colors, cron schedules and Unix timestamps both ways — answered in the dropdown, Enter copies the result, and F1 lists the tips |
+| **Phone Teleport** | A QR code sends the current page to your phone over your local network |
 | **Screenshot, print, reader** | Ctrl+Shift+S saves the page as a PNG; Ctrl+P prints; Ctrl+Shift+R lifts the article into a clean column |
-| **Site panel & permissions** | Per-site Shield and Lite switches, zoom, and clearing a site's cookies, storage and permission answers from the address bar; camera, microphone, location and notifications ask first |
+| **Site panel & permissions** | Per-site Shield and Lite switches, zoom, and clearing a site's cookies, storage and permission answers from the address bar, with international (`xn--…`) names called out so a look-alike spelling is easy to spot; camera, microphone, location, notifications, clipboard reading and multiple automatic downloads ask first |
 | **The Shield** | Three-layer ad and tracker blocking on the real EasyList, EasyPrivacy and uBlock lists — downloaded in the background and kept fresh, never bundled; protects with the lists it has while the rest retry; fails open, loopback never blocked |
 | **Lite mode** | A page diet for heavy sites: exactly one video per page may play — the one you chose, and opening a watch page counts as choosing |
 | **16 themes** | Palette themes in light and dark that recolor everything live, internal pages included; or follow the Windows theme |
-| **Own right-click menu** | A menu in Pico's style for links, images, media and selections; the browser's built-in menu is off |
+| **Own right-click menu** | A menu in Pico's style for links, images, media and selections; the browser's built-in menu is off, and links carrying tracking parameters offer a clean copy with the trackers stripped |
+| **Shortcuts help** | F1 lists every keyboard shortcut, grouped and searchable by name or keys, with address-bar tips; its footer copies a short diagnostics report for support |
+| **Updates** | Pico checks for a newer release at startup when one is due (at most once every six hours; check manually any time from F1) and tells you when one is ready — installing is always your click, the download must match the release's SHA-256, and a failed update rolls back to the version you had |
 | **No extras** | No accounts, no sync, no telemetry, no extensions, no settings page |
+
+## Updates
+
+Pico checks for a newer release at startup when a check is due —
+at most once every six hours — and you can check manually any
+time from the F1 help panel. Checking is all it does on its own:
+when a new version is out, Pico tells you and waits — nothing is
+downloaded or installed until you click to install it. You can
+turn the automatic check off. Dismissing a version silences its
+notice pill only: a manual check, or the F1 panel, can still show
+that version and offer to install it.
+
+An install only goes ahead when the downloaded exe matches the
+SHA-256 published with the release. A missing or mismatched hash
+stops the update — there is no way past that check. If the new
+version fails, Pico rolls back to the exe you had, and that
+version is not offered automatically again; a manual check can
+still show it, and installing it again is then your explicit
+choice.
+
+Your data is untouched by an update: settings, bookmarks, history,
+tabs and downloads live in Pico's data folder (below), and the
+update replaces only the exe itself. [SECURITY.md](SECURITY.md)
+describes exactly what the update check requests and what the
+hash does and does not prove.
 
 ## Where your data lives
 
-Nothing is written beside the exe — `Pico.exe` can live anywhere and
-be replaced on its own when you update. Everything Pico keeps lives
-in `%LOCALAPPDATA%\Pico`: settings, bookmarks and history, the log,
-download state, the cached filter lists and the WebView2 profile.
+Nothing is written beside the exe, with one exception: while an
+update installs, its staging files and the backup of the previous
+exe sit beside `Pico.exe` so the swap and any rollback stay in one
+folder. `Pico.exe` can live anywhere. Everything else Pico keeps
+lives in `%LOCALAPPDATA%\Pico`: settings, bookmarks and history,
+the open-tab session, the log, download state, the cached filter
+lists, the site-icon cache and the WebView2 profile.
 Downloaded files land in your Windows Downloads folder.
+
+One setting lives outside that folder: at startup Pico registers
+a high-performance graphics preference for its own exe path in
+the registry (`HKCU\Software\Microsoft\DirectX\UserGpuPreferences`),
+so on a laptop with two GPUs rendering uses the discrete one
+instead of the integrated one. That can use more battery. If you
+set Pico to power saving in Windows Settings (System → Display →
+Graphics), Pico keeps your choice — it does not overwrite it, and
+it drops its force-high-performance switch for that launch too.
+Deleting the data folder does not remove the registry value;
+moving `Pico.exe` registers the preference for its new path on
+the next start.
 
 On first run, an old `data\` folder from beside the exe is moved
 into the new home by itself: the copy is verified before the old
@@ -81,6 +125,15 @@ folder is left exactly where it was and Pico runs from the copies.
 
 ## Troubleshooting
 
+- **Pico says the WebView2 Runtime is not installed** — it ships
+  with Windows 11 and most Windows 10 PCs, but a few do not have
+  it. Get it free from Microsoft's
+  [WebView2 download page](https://developer.microsoft.com/microsoft-edge/webview2#download-the-webview2-runtime):
+  the **Evergreen Bootstrapper** (a small installer that fetches
+  the matching runtime) on a PC with internet, or the
+  **Evergreen Standalone Installer** for your PC type on one
+  without. Run it, then start Pico again. Pico itself never
+  downloads or installs it for you.
 - **A download failed with 403 / an expired link** — open the
   downloads page and use **Refresh link** on that row.
 - **The Shield seems off on first run** — the filter lists download
@@ -89,13 +142,23 @@ folder is left exactly where it was and Pico runs from the copies.
   says `shield: lists compiled` when they land.
 - **A site looks broken** — turn the Shield or Lite off for a moment
   (toolbar toggles); both fail open by design.
+- **Reporting a problem** — make it happen once more, then press
+  **F1** and use **Copy diagnostics** in the footer. Send that report
+  to [@AskKawaBot](https://t.me/AskKawaBot) with what you clicked,
+  what you expected, what happened instead, and the exact error text
+  if there was one; a screenshot of the problem helps too. The report
+  carries no page contents or paths and Pico sends nothing itself —
+  still, look over anything you paste or attach and leave out
+  passwords or other private details.
 
 ## Security
 
 Pico stores no passwords and sends nothing anywhere except the
-requests your browsing makes, a Google search when you type
-non-URL text into the address bar, and the filter-list
-downloads.
+requests your browsing makes, the downloads you start, a Google
+search when you type non-URL text into the address bar, the
+filter-list downloads, and the update check (a single request
+asking for the latest release; the new exe itself is downloaded
+only when you click to install).
 Cookies are scoped per download task and never logged, file names
 are made safe, the local server sits behind a host wall, and Pico's
 internal pages cannot be opened or driven by web content.

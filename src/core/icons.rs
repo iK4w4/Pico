@@ -317,7 +317,15 @@ fn evict(dir: &Path) {
 /// way out (a hand-planted or torn file that is not a
 /// bounded PNG is simply "no icon").
 pub fn load_icon(dir: &Path, host_key: &str) -> Option<Vec<u8>> {
-    let bytes = std::fs::read(icon_path(dir, host_key)).ok()?;
+    // Bounded read: a planted multi-GB file in the icon
+    // cache must not be allocated whole just to be
+    // refused by the length check after.
+    use std::io::Read as _;
+    let file = std::fs::File::open(icon_path(dir, host_key)).ok()?;
+    let mut bytes = Vec::new();
+    file.take(MAX_ICON_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
     if bytes.is_empty() || bytes.len() > MAX_ICON_BYTES || !is_png(&bytes) {
         return None;
     }

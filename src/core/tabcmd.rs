@@ -834,7 +834,16 @@ fn normalized_key_is_secret(segments: &[String], ephemeral: bool) -> bool {
         return true;
     }
     if segments.windows(2).any(|pair| {
-        (pair[0] == "api" && pair[1] == "key") || (pair[0] == "session" && pair[1] == "id")
+        (pair[0] == "api" && pair[1] == "key")
+            || (pair[0] == "session" && pair[1] == "id")
+            // Composed credential names whose parts are
+            // benign alone (bare `key=` / `auth=` still
+            // pass): the pair is the credential shape.
+            || (pair[0] == "auth" && pair[1] == "code")
+            || (pair[0] == "session" && pair[1] == "key")
+            || (pair[0] == "access" && pair[1] == "key")
+            || (pair[0] == "login" && pair[1] == "key")
+            || (pair[0] == "verification" && pair[1] == "code")
     }) {
         return true;
     }
@@ -864,6 +873,7 @@ pub fn has_query_secret(url: &str) -> bool {
     url_param_keys(url)
         .iter()
         .any(|key| normalized_key_is_secret(&normalized_key_segments(key), true))
+        || url_path_carries_secret(url)
 }
 
 /// Does this URL carry a secret that must not PERSIST?
@@ -882,6 +892,161 @@ pub fn has_persisted_secret(url: &str) -> bool {
     url_param_keys(url)
         .iter()
         .any(|key| normalized_key_is_secret(&normalized_key_segments(key), false))
+        || url_carries_bare_jwt(url)
+        || url_path_carries_secret(url)
+}
+
+/// A credential riding in the PATH itself:
+/// `/reset/<token>`, `/invite/<code>`,
+/// `/auth/callback/<token>` — no parameter name for the
+/// key screening to see, yet the URL is a bearer secret
+/// exactly as a `?token=` URL is. Trips only on the
+/// conjunction that makes it a credential shape: a
+/// keyword segment (`reset`, `invite`, `token`,
+/// `verify`, `confirm`, `auth`, `magic`, `password` —
+/// alone or as a hyphen/camel part, `reset-password`,
+/// `magic-link`, `verifyEmail`) followed by a long
+/// opaque segment, or a long opaque FINAL segment with
+/// a keyword anywhere before it. Ordinary slugs and
+/// article paths pass: a slug is lowercase words and
+/// short numbers joined by `-`/`_`, which
+/// [`is_long_opaque_segment`] refuses to call opaque,
+/// and a keyword with only a short or wordy neighbour
+/// (`/auth/login`, `/password/help`,
+/// `/invite/friends`) trips nothing. The fragment is
+/// not path: SPA routes (`#/route/access_token/123`)
+/// stay benign, as before.
+fn url_path_carries_secret(url: &str) -> bool {
+    const KEYWORDS: [&str; 8] = [
+        "reset", "invite", "token", "verify", "confirm", "auth", "magic", "password",
+    ];
+    let head = url.split(['?', '#']).next().unwrap_or(url);
+    let path = match head.split_once("://") {
+        Some((_, rest)) => match rest.find('/') {
+            Some(at) => &rest[at..],
+            None => return false,
+        },
+        None => head,
+    };
+    let segments: Vec<&str> = path
+        .split('/')
+        .filter(|seg| !seg.is_empty())
+        .map(|seg| seg.split(';').next().unwrap_or(seg))
+        .collect();
+    let is_keyword = |seg: &str| {
+        normalized_key_segments(seg)
+            .iter()
+            .any(|part| KEYWORDS.contains(&part.as_str()))
+    };
+    // Keyword immediately followed by a long opaque value.
+    if segments
+        .windows(2)
+        .any(|pair| is_keyword(pair[0]) && is_long_opaque_segment(pair[1], 16))
+    {
+        return true;
+    }
+    // A long opaque final segment with a keyword earlier
+    // in the path (`/auth/callback/<token>`): stricter
+    // length, since the keyword is not adjacent.
+    match segments.split_last() {
+        Some((last, before)) => {
+            is_long_opaque_segment(last, 20) && before.iter().any(|seg| is_keyword(seg))
+        }
+        None => false,
+    }
+}
+
+/// Does this path segment look like a long opaque token
+/// rather than words? At least `min_len` chars of
+/// token charset (alphanumerics and `-_.~+=`), carrying
+/// a digit+letter or upper+lower mix, and NOT slug
+/// shaped: a segment whose `-`/`_`-separated parts are
+/// each pure lowercase words or pure numbers
+/// (`how-to-reset-2024`, `top_10_tips`) is prose, however
+/// long. Hex, UUID, and base64url tokens all carry a
+/// mixed part or no separator at all, so they pass.
+fn is_long_opaque_segment(raw: &str, min_len: usize) -> bool {
+    // Percent-decode only: the key decoder also folds
+    // `+` to a space (query convention), which would
+    // blind this check to base64 tokens carrying `+`.
+    let seg = {
+        let bytes = raw.as_bytes();
+        let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            let hex = |b: u8| match b {
+                b'0'..=b'9' => Some(b - b'0'),
+                b'a'..=b'f' => Some(b - b'a' + 10),
+                b'A'..=b'F' => Some(b - b'A' + 10),
+                _ => None,
+            };
+            let decoded = if bytes[i] == b'%' && i + 2 < bytes.len() {
+                match (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                    (Some(hi), Some(lo)) => Some(hi * 16 + lo),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some(byte) = decoded {
+                out.push(byte);
+                i += 3;
+            } else {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    };
+    if seg.len() < min_len
+        || !seg.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'+' | b'=')
+        })
+    {
+        return false;
+    }
+    let has_digit = seg.bytes().any(|b| b.is_ascii_digit());
+    let has_lower = seg.bytes().any(|b| b.is_ascii_lowercase());
+    let has_upper = seg.bytes().any(|b| b.is_ascii_uppercase());
+    if !((has_digit && (has_lower || has_upper)) || (has_lower && has_upper)) {
+        return false;
+    }
+    let slug_shaped = seg.split(['-', '_']).all(|part| {
+        !part.is_empty()
+            && (part.bytes().all(|b| b.is_ascii_lowercase())
+                || part.bytes().all(|b| b.is_ascii_digit()))
+    });
+    !slug_shaped
+}
+
+/// A JWT riding bare in the query or fragment with no
+/// parameter name at all (`#eyJ... . ... . ...`): the
+/// key-based screening above cannot see it, and a token
+/// in a persisted URL is a credential whatever shape it
+/// wears. Strict shape only: three base64url segments,
+/// the first decoding-shaped (`eyJ` is `{"` in base64url,
+/// how every JWT header starts).
+fn url_carries_bare_jwt(url: &str) -> bool {
+    let tail = match url.find(['?', '#']) {
+        Some(at) => &url[at + 1..],
+        None => return false,
+    };
+    tail.split(['&', ';', '/', '?', '#', '=']).any(|part| {
+        let mut segs = part.split('.');
+        match (segs.next(), segs.next(), segs.next(), segs.next()) {
+            (Some(head), Some(mid), Some(sig), None) => {
+                head.starts_with("eyJ")
+                    && head.len() >= 10
+                    && mid.len() >= 4
+                    && sig.len() >= 8
+                    && [head, mid, sig].iter().all(|seg| {
+                        seg.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                    })
+            }
+            _ => false,
+        }
+    })
 }
 
 /// Assemble a tab's new-Pico facts from its URL and the shell's
@@ -1089,7 +1254,13 @@ pub fn tab_menu_items_full(
     };
     let mut out = vec![
         row(TAB_MENU_RELOAD, "Reload Tab", true),
-        row(TAB_MENU_DUPLICATE, "Duplicate Tab", true),
+        CtxItem {
+            id: TAB_MENU_DUPLICATE,
+            label: "Duplicate Tab",
+            shortcut: Some("Alt+Shift+D"),
+            enabled: true,
+            sep: false,
+        },
         row(
             TAB_MENU_PIN,
             if pinned { "Unpin Tab" } else { "Pin Tab" },
@@ -1436,6 +1607,11 @@ mod tests {
             "https://example.com/cb?sig=abc",
             "https://example.com/cb?jwt=abc",
             "https://example.com/cb?bearer=abc",
+            "https://example.com/cb?authCode=abc",
+            "https://example.com/cb?sessionKey=abc",
+            "https://example.com/cb?access_key=abc",
+            "https://example.com/cb?verification_code=123456",
+            "https://example.com/app#eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.signaturepart",
             "https://example.com/cb?authorization=abc",
             // OAuth implicit flow: secrets in the fragment.
             "https://example.com/app#access_token=abc&id_token=def",

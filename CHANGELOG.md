@@ -3,6 +3,89 @@
 All notable changes to Pico are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## What's different since 0.44.0
+
+### Added
+
+- **Auto-update** — Pico checks for a newer release at startup (at most once every 6 hours, toggle in F1 help, manual Check anytime) and shows the changelog before anything downloads; installing is always your click, the downloaded exe must match the SHA-256 published with the release or the update stops, restart swaps the exe with your session restored, a version that fails to start rolls back to the exe you had and is not auto-offered again, and your data folder is never touched.
+- **High-performance GPU** — on laptops with two graphics chips Pico now asks Windows and the rendering engine for the discrete high-performance GPU instead of the integrated one, while keeping an explicit power-saving choice you made in Windows graphics settings; Copy diagnostics names the graphics preference state.
+- **Address-bar answers, encoders and hashes** — Base64, Base32, Base58, hex, URL and HTML encoding both ways, SHA-256 of typed text, JSON format/minify, identifier case styles and URL slugs, all read locally so nothing is pasted into a converter website; Enter copies the answer.
+- **Address-bar answers, numbers and time** — number bases, colors, Unix timestamps both ways, data rates, microseconds/nanoseconds, durations, dates, aspect ratios, contrast ratios, CSS lengths, coordinates, Roman numerals, text counts and password entropy by planned length only.
+- **Address-bar answers, identifiers** — UUID, ULID, KSUID, XID, CUID, CUID2, Nano ID, TypeID, push ids, ObjectId and snowflake ids read with their embedded times, plus JWT claims with the signature plainly named unverified; secrets are never echoed back.
+- **Address-bar answers, check digits** — ISBN, ISSN, IBAN, Luhn, VIN, ORCID and barcodes verified locally with the expected check digit named when one is wrong, and a pass never claimed as proof the number was assigned.
+- **Address-bar answers, network and system** — IP blocks, CIDR, MAC addresses, ports, DNS record types, HTTP status codes and methods, media types, chmod modes, cron schedules, exit codes, Windows error codes, glob patterns, keyboard keys, semantic versions and version ranges, and DOIs.
+- **Address-bar answers, HTTP headers in plain words** — CSP, Cache-Control, cookies, CORS, HSTS, Referrer-Policy, Permissions-Policy, cross-origin policies, X-Frame-Options, fetch metadata, Clear-Site-Data, Vary, ETags, integrity values, authentication challenges, authorization schemes, content encoding/disposition, client hints and the rest of the header family, read locally with pasted secrets never echoed.
+- **Multi-word search** — address-bar suggestions, history, bookmarks, tab search and downloads now match every word you type across the title and address, in any order.
+- **Keyboard shortcuts help** — F1 opens a grouped list of every shortcut plus a few address-bar tips, from the toolbar or from inside a page; Esc closes it.
+- **Searchable shortcuts help** — the F1 list now filters as you type, by name or by keys (try `reader` or `Ctrl+Shift`), so one shortcut is easy to find in the full list.
+- **Windows contrast themes** — with a contrast theme on, controls, tabs, panels, keyboard focus and pressed or selected states stay clearly outlined instead of blending into the background.
+- **Copy diagnostics** — the F1 help footer's button copies a short support report (version, WebView2 runtime version and architecture, theme, Shield and Lite state including whether Shield's filter lists are actually protecting and how much each engine blocked this session, counts, window size and display scaling, and the recent log) to paste to @AskKawaBot; no page contents, no paths, and Pico sends nothing itself.
+- **Copy clean link** — right-click a link or page carrying tracking parameters (or embedded credentials) and a clean-copy row appears beside the plain copy; it strips the trackers and credentials, including the newer ad and email click ids and the current campaign-tag spelling, and keeps everything the page needs, in order.
+- **Search with the keyboard** — on the start, history and downloads pages, `/` jumps to the search box and Esc clears it; the start page footer now names F1 for the full shortcut list.
+- **Bookmark sort** — the start page bookmarks can switch between newest first and A–Z, so a large collection is easy to scan by name.
+- **Higher-contrast preference** — when the system asks for more contrast, Pico's faintest labels, placeholders and scrollbar lift to the stronger muted tone in every theme, instead of sitting at the lowest contrast the theme allows.
+- **Touch-visible close buttons** — on a screen with no hover, tab close and the start page's remove buttons stay quietly visible instead of waiting for a hover that cannot happen.
+- **Touch keyboards match the field** — on a touch screen, address and download-link fields ask for a Go key with no auto-capitalizing (link fields also get the URL keyboard), and every search box asks for a Search key, instead of one generic keyboard everywhere.
+- **Touch taps answer at once** — tapping a button or field no longer waits to see whether a second tap means double-tap-to-zoom; panning and pinch zoom still work, and web pages keep their own gestures.
+- **Right-to-left typing reads right** — the address bar, find bar and every search box now follow the direction of what you type, so a Persian or Arabic search starts at the right with its punctuation in place, while addresses and English stay left-to-right.
+- **Download speed limit for slow lines** — the limit presets now start at 32 KB/s (then 64, 128 and 256), so a download can leave room for browsing even on a slow connection; before, the lowest choice was 512 KB/s.
+- **Shortcuts a screen reader can announce** — the toolbar, address bar and find bar now expose their keyboard shortcuts to assistive technology, the same chords their tooltips already showed.
+- **Duplicate tab from the keyboard** — Alt+Shift+D duplicates the active tab from the page or the toolbar, and the tab menu's Duplicate row now names the chord; before, duplicating meant right-clicking the tab.
+- **International names are called out** — when a site's address uses characters from another alphabet (shown as `xn--…`), the site panel now says so and reminds you to check the spelling before signing in, since a look-alike name can be a different site.
+- **Panels a screen reader can follow** — the site-information, downloads, send-to-phone and theme buttons now each announce that they open a panel and whether that panel is open.
+- **Notice pill works from the keyboard** — the download and popup notice is now a real button you can Tab to and press with Enter or Space (so a blocked popup can be opened without the mouse), and screen readers hear the notice itself instead of a fixed label.
+- **Tab key lands on the active tab** — tabbing into the tab strip now lands on the active tab and the next Tab moves on, instead of stepping through every open tab; arrow keys still move between tabs.
+- **Suggestions a screen reader can follow** — the address bar now announces its suggestion list opening and which row the arrow keys landed on, instead of the list changing only on screen.
+- **Download progress a screen reader can hear** — each download bar now reports its percent (named for its file) to assistive technology, and a download with no known total reads as indeterminate instead of a made-up number.
+- **Search counts a screen reader can hear** — filtering bookmarks, history or downloads now announces how many items match once you pause typing, instead of changing only on screen.
+- **How to report a problem** — the README's Troubleshooting section now walks through reproducing the fault, copying diagnostics from F1, and what to write beside the report, with a reminder to leave private details out of anything pasted or attached.
+- **Mouse gestures in the help** — the F1 list now names the mouse moves Pico already had: middle-click a tab to close it, Ctrl+click or middle-click a link for a new tab, wheel over the tab strip to move through tabs, and double-click empty top-bar space to maximize or restore.
+- **Missing runtime, explained** — the README's Troubleshooting section now covers the one failure that stops Pico before any page opens: where to get the WebView2 Runtime free from Microsoft, and which installer fits a PC with internet and which fits one without.
+- **No-match states offer a way back** — when a bookmark, history or downloads search finds nothing, the empty panel now carries a Clear search button (downloads resets its status filter too), instead of leaving you to find and empty the box yourself.
+- **Search that reads spelling variants** — bookmark, history, download, tab and shortcut-help search now match Persian and Arabic spellings of one word (either yeh or kaf, with or without vowel marks or a zero-width non-joiner, in any of the three digit sets), and Latin accents fold too, so `cafe` finds `Café`.
+- **Update standing in diagnostics** — Copy diagnostics now also names whether background update checks are on, the update state, and how many install attempts are pending, with no version, address or hash in the report.
+
+### Changed
+
+- The start page stays light with a large bookmark collection: cards below the fold no longer cost layout and paint until you scroll to them, the same way history and downloads rows already behaved.
+- The start, history and downloads pages no longer jump sideways when a search shrinks a long list and the scrollbar disappears; the centered column stays exactly where it was.
+- Printing the start, history or downloads page now gives a clean sheet: dark text on paper white in every theme, no search boxes or buttons, and every row present instead of only the ones on screen.
+- Shield's per-request party check no longer builds throwaway strings: the registrable domain is read straight out of the host name, so every request check does less allocation work with the same answers.
+- Scrollbars on Pico's own pages now match in both directions: the horizontal bar is the same slim size as the vertical one, the thumb strengthens under the pointer and takes the accent while dragged, and the corner where the bars meet no longer shows a light square in dark themes.
+- Pico's own pages now tell the engine which mode is chosen, so the parts it draws itself — native controls, scrollbar fallback, spellcheck underlines — match the light or dark theme instead of rendering light inside a dark one.
+- Headings and empty-state lines on Pico's own pages now balance their line lengths instead of leaving one word stranded on the last line, and longer text wraps the same gentler way.
+- Scrolling the tab strip, a panel or a list to its end now stops there instead of turning into a back, forward or refresh gesture.
+- Panels and lists in the toolbar no longer jump sideways when filtering shrinks them past the point where the scrollbar disappears; the rows keep their width and the spacing stays even on both sides.
+
+### Fixed
+
+- Pico rendered on the integrated GPU on laptops with two graphics chips; it now asks for the discrete high-performance GPU (see Added).
+- A served local page could read Pico's own download records (with their cookies), quarantined data copies and browser profile files through the local server; the sensitive-file deny list now covers them.
+- A download redirect from a public address to a local or private address is refused, so a public link cannot bounce a download onto your own network.
+- Two Pico windows saving at once could interleave when a save lock changed hands mid-wait; the waiter now restarts its clock for the new holder instead of proceeding unlocked.
+- An old interrupted-save copy could resurrect history you had cleared; recovery now only promotes a copy at least as new as the last good save.
+- Address-bar suggestions and per-site settings saves are several times faster with large history, bookmark and site lists.
+- A crash or power cut at the wrong moment no longer loses your open tabs: session restore recovers the newest complete saved copy when the main session file is damaged or missing, and tabs you closed stay closed.
+- The same protection now covers downloads: a damaged or missing download record recovers from the newest complete saved copy instead of vanishing, and a download you deleted stays deleted.
+- A site can no longer read your clipboard silently: clipboard reading asks first and remembers your answer per site, and pasting into a page yourself never asks.
+- Typing certain multibyte text after `uuid` or `typeid` in the address bar no longer crashes Pico; it stays a search.
+- Download bytes are now truly flushed to disk on Windows before Pico records them as saved, so a power cut cannot leave a finished file with silent holes.
+- Duplicating the Downloads or History tab focuses that page instead of opening a blank dead tab, and Reload on a failed tab retries it from the tab menu too.
+- Close Other Tabs from a stale menu can no longer close every tab when the tab it named already closed.
+- Opening a local file can no longer expose Pico's own data files or common credential files sitting in the same folder.
+- The log and diagnostics report hide Pico's local-server token, session ids in paths, and bearer or cookie values.
+- More secret-bearing link shapes stay out of history and bookmarks, including auth-code and session-key parameters and a bare token in the fragment.
+- A failed session save is retried instead of silently dropping tab restore, and a migration that could not copy everything keeps the old folder instead of deleting the only copy.
+- Permission prompts take keyboard focus on Block and Escape answers Block; pinned and muted tabs now have proper names for screen readers.
+- Copy diagnostics now says whether Pico is rendering on the GPU or fell back to software rendering.
+- An explicit power-saving graphics choice in Windows settings is now honored in the rendering process too, not just kept in the registry.
+- Updating from two Pico windows at once can no longer destroy the rollback copy, and the staged update exe is hash-verified again at install time before any swap.
+- Opening a local file inside a sensitive folder (keys, cloud or browser profile folders) no longer serves its neighbours through the local server.
+- A download taken over by another Pico window now reloads the newest saved record first, so a finished or deleted download is never resurrected with stale details.
+- Local-file tabs no longer restore as dead local-server addresses after a restart, and secret-bearing link paths stay out of history and session restore.
+- A download redirect to a bare local hostname or an internal-only name is refused like other local-network redirects.
+- A torn download claim file repairs itself instead of letting two windows own one download, and a save lock is never broken while its holder is still within the stale horizon.
+- The F1 help and notice pill return keyboard focus where it was instead of dropping it, and the update dialog starts focus on Dismiss, not Install.
 
 ## What's different since 0.43.0
 

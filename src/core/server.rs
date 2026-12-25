@@ -516,6 +516,21 @@ impl FileServer {
                 "path resolves to a network location; refusing to serve it",
             ));
         }
+        // A root that IS (or sits inside) a credential store
+        // is refused outright: opening an HTML file inside
+        // `.ssh`/`.git`/the WebView2 profile would otherwise
+        // make that folder the root, and every sibling would
+        // serve under a root-relative name the deny list
+        // never sees. Judged on the canonical path, so an
+        // alias into a sensitive dir is refused too. Generic
+        // folder names (Downloads, Documents, a project dir)
+        // are not sensitive roots and serve as before.
+        if root_is_sensitive_dir(&canon) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to serve a credential or profile directory",
+            ));
+        }
         let mut map = rw_write(&self.roots);
         for (id, entry) in map.iter_mut() {
             if entry.path == canon {
@@ -1776,8 +1791,23 @@ pub fn normalize_relative_path(decoded: &str) -> Result<Vec<String>, u16> {
 /// segments relative to the root (see `resolve_file`), so an
 /// in-root alias cannot smuggle a denied name past it.
 /// Matching is case-insensitive: Windows filesystems are.
+/// Directory names that are credential stores wherever
+/// they appear in a path: a request path containing one is
+/// denied (see [`is_sensitive_path`]), and a serving ROOT
+/// that is or sits inside one is refused (see
+/// [`root_is_sensitive_dir`]). Deliberately only strong
+/// names — generic folders like Downloads or Documents
+/// are normal places to open a page from.
+const STRONG_SENSITIVE_DIRS: &[&str] = &[
+    ".git", ".ssh", ".aws", ".gnupg", ".kube", ".docker", ".azure",
+    // Pico's WebView2 profile (cookies, login data)
+    // and an `.env` directory: neither is ever a web
+    // asset a served page may read.
+    "WebView2", ".env",
+];
+
 pub fn is_sensitive_path(segments: &[String]) -> bool {
-    const DENIED_COMPONENTS: &[&str] = &[".git", ".ssh", ".aws", ".gnupg", ".kube", ".docker"];
+    const DENIED_COMPONENTS: &[&str] = STRONG_SENSITIVE_DIRS;
     const DENIED_BASENAMES: &[&str] = &[
         ".npmrc",
         ".yarnrc",
@@ -1788,13 +1818,35 @@ pub fn is_sensitive_path(segments: &[String]) -> bool {
         ".envrc",
         ".dockercfg",
         "credentials.json",
+        "credentials",
+        "credentials.toml",
+        "kubeconfig",
+        "auth.json",
+        "secrets.json",
+        "wp-config.php",
+        ".pypirc",
+        ".pgpass",
+        ".my.cnf",
+        // Pico's own data files: opening one local page
+        // must never make the browser's history, settings,
+        // session or log fetchable by that page.
+        "nav.json",
+        "state.json",
+        "session.json",
+        // The auto-update record: pending version,
+        // hashes and attempt state are Pico's own
+        // bookkeeping, never a served page's to read.
+        "update.json",
+        "pico.log",
+        "orphan-registry.txt",
         "id_rsa",
         "id_ed25519",
         "id_ecdsa",
         "id_dsa",
     ];
     const DENIED_EXTS: &[&str] = &[
-        "crt", "pem", "key", "p12", "pfx", "cer", "der", "ppk", "kdbx",
+        "crt", "pem", "key", "p12", "pfx", "cer", "der", "ppk", "kdbx", "ovpn", "env", "tfstate",
+        "jks", "keystore",
     ];
     for seg in segments {
         if DENIED_COMPONENTS
@@ -1811,6 +1863,42 @@ pub fn is_sensitive_path(segments: &[String]) -> bool {
     if lower == ".env" || lower.starts_with(".env.") || DENIED_BASENAMES.contains(&lower.as_str()) {
         return true;
     }
+    // Pico's own data files under their working names:
+    // quarantined copies (`nav.json.corrupt`), temp
+    // siblings (`state.json.<pid>.tmp`) and rotated logs
+    // carry the same contents as the denied originals.
+    if ["nav.json.", "state.json.", "session.json.", "update.json."]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+        || (lower.starts_with("pico") && lower.ends_with(".log"))
+    {
+        return true;
+    }
+    // Private keys under a suffix (`id_rsa.bak`); the
+    // `.pub` half is public by definition and serves.
+    if ["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"]
+        .iter()
+        .any(|key| {
+            lower
+                .strip_prefix(key)
+                .is_some_and(|rest| rest.starts_with('.') && rest != ".pub")
+        })
+    {
+        return true;
+    }
+    // Pico's download task records
+    // (`downloads/<id>.json`, sequential ids) carry the
+    // task's cookies, referer and signed URL.
+    if segments.len() >= 2
+        && segments[segments.len() - 2].eq_ignore_ascii_case("downloads")
+        && lower.split_once(".json").is_some_and(|(stem, rest)| {
+            !stem.is_empty()
+                && stem.bytes().all(|b| b.is_ascii_digit())
+                && (rest.is_empty() || rest.starts_with('.'))
+        })
+    {
+        return true;
+    }
     match lower.rsplit_once('.') {
         Some((_, ext)) => DENIED_EXTS.contains(&ext),
         None => false,
@@ -1824,7 +1912,42 @@ pub fn is_sensitive_path(segments: &[String]) -> bool {
 /// A target that does not sit under the root at all is
 /// sensitive by default (the containment check refuses it
 /// either way; this never widens it).
+/// Is `root` itself a sensitive directory, or inside one?
+/// Judged on the root's own trailing segments and
+/// ancestors: any [`STRONG_SENSITIVE_DIRS`] component
+/// anywhere in the canonical root path, or Pico's
+/// download-task state dir (the `Pico/downloads` pair —
+/// a bare `downloads`/`Downloads` folder is a normal
+/// place to serve from and is NOT sensitive on its own).
+/// Without this, opening a page inside `.ssh` made `.ssh`
+/// the root and its siblings served under root-relative
+/// names (`config`, `known_hosts`) the deny list judges
+/// innocent.
+fn root_is_sensitive_dir(root: &Path) -> bool {
+    let segments: Vec<String> = root
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    if segments.iter().any(|seg| {
+        STRONG_SENSITIVE_DIRS
+            .iter()
+            .any(|d| seg.eq_ignore_ascii_case(d))
+    }) {
+        return true;
+    }
+    segments.windows(2).any(|pair| {
+        pair[0].eq_ignore_ascii_case("pico") && pair[1].eq_ignore_ascii_case("downloads")
+    })
+}
+
 fn canonical_is_sensitive(root: &Path, canon: &Path) -> bool {
+    // Defense in depth behind register_root's refusal: a
+    // root inside a sensitive dir serves NOTHING, even if
+    // it was registered before this check existed or by a
+    // path that skipped it.
+    if root_is_sensitive_dir(root) {
+        return true;
+    }
     match canon.strip_prefix(root) {
         Ok(rel) => {
             let segments: Vec<String> = rel
@@ -2342,6 +2465,36 @@ mod tests {
             "keys/backup.ppk",
             "vault.kdbx",
             ".SSH/anything",
+            "nav.json",
+            "sub/state.json",
+            "session.json",
+            "pico.log",
+            "prod.env",
+            "secrets.env",
+            ".pypirc",
+            ".azure/credentials",
+            "client.ovpn",
+            "wp-config.php",
+            "secrets.json",
+            "nav.json.corrupt",
+            "sub/state.json.1234.tmp",
+            "session.json.corrupt",
+            "update.json",
+            "sub/UPDATE.JSON",
+            "update.json.1234.tmp",
+            "update.json.corrupt",
+            "pico-old.log",
+            "AppData/Local/Pico/WebView2/Default/Network/Cookies",
+            "AppData/Local/Pico/downloads/1.json",
+            "downloads/42.json.tmp",
+            "orphan-registry.txt",
+            ".cargo/credentials.toml",
+            "kubeconfig",
+            "auth.json",
+            "infra.tfstate",
+            "release.jks",
+            "id_rsa.bak",
+            ".env/prod",
         ] {
             assert!(is_sensitive_path(&segs(denied)), "denied: {denied}");
         }
@@ -2363,6 +2516,11 @@ mod tests {
             "aws-notes.md",
             "env.js",
             "keynote.html",
+            "downloads/report.json",
+            "downloads/2024-summary.html",
+            "picnic.log.html",
+            "myupdate.json",
+            "updates.json",
         ] {
             assert!(!is_sensitive_path(&segs(allowed)), "allowed: {allowed}");
         }
@@ -2469,6 +2627,71 @@ mod tests {
         assert_eq!(resolve_file("/r/7/sub/", &roots), Err(404));
         assert!(resolve_file("/r/7/ok", &roots).is_ok());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sensitive_root_serves_nothing_and_registration_refuses_it() {
+        // Opening a page INSIDE a credential store must not
+        // make that store the root: siblings would serve
+        // under root-relative names (`config`) the deny
+        // list alone judges innocent.
+        let base = temp_root("sensitive-root");
+        for sensitive in [".ssh", ".git", ".kube", "WebView2"] {
+            let dir = base.join(sensitive);
+            std::fs::create_dir_all(&dir).expect("mkdir sensitive");
+            std::fs::write(dir.join("index.html"), "<p>x</p>").expect("write index");
+            std::fs::write(dir.join("config"), "SECRET").expect("write sibling");
+            let canon = dir.canonicalize().expect("canonical sensitive");
+            let roots = roots_with(&canon);
+            assert_eq!(
+                resolve_file("/r/7/config", &roots),
+                Err(404),
+                "{sensitive} root must serve no sibling"
+            );
+            assert_eq!(
+                resolve_file("/r/7/index.html", &roots),
+                Err(404),
+                "{sensitive} root must serve nothing at all"
+            );
+            assert_eq!(resolve_file("/r/7/", &roots), Err(404));
+            assert!(root_is_sensitive_dir(&canon), "{sensitive} is sensitive");
+        }
+        // A root UNDER a sensitive dir is refused too, as
+        // is Pico's download-task state dir.
+        let under_git = base.join(".git").join("hooks");
+        std::fs::create_dir_all(&under_git).expect("mkdir under .git");
+        assert!(root_is_sensitive_dir(
+            &under_git.canonicalize().expect("canonical hooks")
+        ));
+        let dl_state = base.join("Pico").join("downloads");
+        std::fs::create_dir_all(&dl_state).expect("mkdir dl state");
+        std::fs::write(dl_state.join("1.json"), "{}").expect("write task");
+        let dl_canon = dl_state.canonicalize().expect("canonical dl state");
+        assert!(root_is_sensitive_dir(&dl_canon));
+        assert_eq!(
+            resolve_file("/r/7/1.json", &roots_with(&dl_canon)),
+            Err(404)
+        );
+        // Registration refuses sensitive roots outright…
+        let server = FileServer::start().expect("server starts");
+        assert!(server.register_root(&base.join(".ssh")).is_err());
+        assert!(server.register_root(&under_git).is_err());
+        assert!(server.register_root(&dl_state).is_err());
+        // …while a normal project — including one under a
+        // generic Downloads folder — registers and serves.
+        let project = base.join("Downloads").join("my-site");
+        std::fs::create_dir_all(&project).expect("mkdir project");
+        std::fs::write(project.join("index.html"), "<p>hi</p>").expect("write page");
+        let project_canon = project.canonicalize().expect("canonical project");
+        assert!(!root_is_sensitive_dir(&project_canon));
+        let token = server
+            .register_root(&project)
+            .expect("normal root registers");
+        assert!(server.root_refs(token).is_some());
+        let roots = roots_with(&project_canon);
+        assert!(resolve_file("/r/7/index.html", &roots).is_ok());
+        assert!(resolve_file("/r/7/", &roots).is_ok());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

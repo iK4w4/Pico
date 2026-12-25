@@ -128,6 +128,33 @@ pub(super) fn attach_downloads_shortcut(view: &WebView, proxy: EventLoopProxy<Us
                             let _ = proxy.send_event(UserEvent::FullscreenShortcut);
                             return Ok(());
                         }
+                        // F1 is the bare shortcuts-help chord,
+                        // exact like F11: any modifier makes it
+                        // the page's key again.
+                        if vk == 0x70
+                            && GetKeyState(i32::from(VK_CONTROL)) >= 0
+                            && GetKeyState(i32::from(VK_SHIFT)) >= 0
+                            && GetKeyState(i32::from(VK_MENU)) >= 0
+                        {
+                            args.SetHandled(true)
+                                .map_err(|e| format!("SetHandled(): {e}"))?;
+                            let _ = proxy.send_event(UserEvent::HelpShortcut);
+                            return Ok(());
+                        }
+                        // Alt+Shift+D duplicates the active tab.
+                        // Exact like the Ctrl chords: Alt and
+                        // Shift both down, Ctrl up — Alt+D alone
+                        // and Ctrl+Alt+Shift+D stay the page's.
+                        if vk == 0x44
+                            && GetKeyState(i32::from(VK_MENU)) < 0
+                            && GetKeyState(i32::from(VK_SHIFT)) < 0
+                            && GetKeyState(i32::from(VK_CONTROL)) >= 0
+                        {
+                            args.SetHandled(true)
+                                .map_err(|e| format!("SetHandled(): {e}"))?;
+                            let _ = proxy.send_event(UserEvent::DuplicateTabShortcut);
+                            return Ok(());
+                        }
                         if GetKeyState(i32::from(VK_CONTROL)) >= 0 {
                             return Ok(());
                         }
@@ -1538,10 +1565,11 @@ pub(super) fn attach_element_fullscreen(
 ) {
 }
 
-/// Permission requests: camera, microphone, geolocation and
-/// notifications prompt the user (remembered per origin);
-/// clipboard-read is allowed (paste is a user act);
-/// everything else is denied by default. The handler decides
+/// Permission requests: camera, microphone, geolocation,
+/// notifications, clipboard-read and multiple automatic
+/// downloads prompt the user
+/// (remembered per origin); everything else is denied by
+/// default. The handler decides
 /// synchronously for remembered/denied kinds and defers only
 /// for a prompt, holding the deferral in the shell's pending
 /// slot until the user answers.

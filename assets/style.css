@@ -22,6 +22,14 @@
      a standing red hue otherwise). */
 }
 
+/* The chosen mode also names the scheme for everything the
+   engine draws itself — canvas, native form controls,
+   scrollbar fallback, spellcheck underlines — so none of it
+   renders light inside a dark theme (or the reverse). "only"
+   keeps the engine from overriding the mode the user picked. */
+:root[data-theme="light"] { color-scheme: only light; }
+:root[data-theme="dark"] { color-scheme: only dark; }
+
 * { box-sizing: border-box; }
 
 ::selection {
@@ -47,6 +55,15 @@ html, body {
   -webkit-font-smoothing: antialiased;
 }
 
+/* Short headings and empty-state lines balance their line
+   lengths instead of leaving one word stranded on the last
+   line; longer prose uses the gentler pretty algorithm for
+   the same reason. Targeted only — balancing every element
+   would tax layout for no gain, and unsupported engines
+   simply wrap as before. */
+h1, h2, h3, .empty { text-wrap: balance; }
+p { text-wrap: pretty; }
+
 button {
   font: inherit;
   color: inherit;
@@ -56,6 +73,13 @@ button {
   cursor: pointer;
 }
 
+/* Touch taps on controls answer at once: manipulation keeps
+   panning and pinch zoom but drops double-tap-to-zoom, so the
+   engine need not wait to see whether a second tap is coming
+   before delivering the click. Web pages are separate
+   documents and keep their own gestures. */
+button, a, input, select, textarea, label { touch-action: manipulation; }
+
 /* The hidden attribute must win over every author display
    rule (flex / inline-flex heads and buttons toggle it):
    without this guard the UA's normal [hidden] declaration
@@ -63,11 +87,37 @@ button {
    "hidden" sections stay visible. */
 [hidden] { display: none !important; }
 
+/* Screen-reader-only text (the search-count status regions):
+   clipped, never display:none — a hidden live region is not
+   announced at all. */
+.empty-clear { margin-top: 12px; }
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
 /* Page scrollbars: part of the design system — a slim bar
-   whose thumb is the theme's inset line, on no track. */
-::-webkit-scrollbar { width: 10px; }
+   whose thumb is the theme's inset line, on no track. Width
+   sizes the vertical bar and height the horizontal one, so
+   both are set or a sideways bar keeps the chunky default.
+   The thumb answers the pointer like every other control:
+   stronger on hover, accent while dragged. The corner where
+   the two bars meet stays transparent instead of showing a
+   default light square in dark themes. */
+::-webkit-scrollbar { width: 10px; height: 10px; }
 ::-webkit-scrollbar-thumb { background: var(--inset-line); border-radius: var(--r-pill); }
+::-webkit-scrollbar-thumb:hover { background: var(--muted); }
+::-webkit-scrollbar-thumb:active { background: var(--accent); }
 ::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-corner { background: transparent; }
 
 /* Keyboard focus: no outline anywhere in the app — focus is a
    soft accent ring drawn by the shadow system, the only shadow
@@ -113,5 +163,99 @@ svg.ic {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
+  }
+}
+
+/* Higher-contrast preference: the faintest text tier
+   (placeholders, quiet labels) and the inset line lift to
+   the muted tier's strength, so nothing in the interface
+   sits at the lowest contrast the theme allows. Token
+   remap only — every palette keeps its own colors, and
+   the selector outranks the generated theme blocks
+   ([data-palette][data-theme], appended after this sheet)
+   so the remap actually wins. */
+@media (prefers-contrast: more) {
+  :root[data-palette][data-theme] {
+    --faint: var(--muted);
+    --inset-line: var(--muted);
+  }
+}
+
+/* Windows contrast themes (forced colors): the system forces
+   box-shadow to none and replaces author colors with its own
+   palette, so every shadow-shaped edge, the shadow focus ring
+   and the pressed/selected glow would vanish and controls
+   would be indistinguishable. Inside this query only, edges
+   and state come back as borders and outlines in system
+   colors; the normal themes never see them. */
+@media (forced-colors: active) {
+  button, input, textarea, select,
+  .raised, .raised-sm, .well {
+    border: 1px solid ButtonBorder;
+  }
+  :focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 1px;
+  }
+  [aria-pressed="true"], [aria-selected="true"],
+  [aria-expanded="true"] {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+  /* The update progress track/bar are shadow-and-accent
+     shaped, so both would vanish here: borders (and the
+     system highlight fill) keep the progress readable. */
+  .update-progress-track {
+    border: 1px solid ButtonBorder;
+  }
+  #update-progress-bar {
+    border: 1px solid Highlight;
+    background: Highlight;
+  }
+}
+
+/* Printing Pico's own pages (start, history, downloads):
+   paper cannot click, browsers drop backgrounds to save ink,
+   and a dark theme's light text would vanish on the white
+   sheet. Inside this query only, the tokens remap to the
+   system paper colors, shadows go away, controls hide, and
+   off-screen rows render so nothing is missing from the
+   printout. The selector outranks the generated theme
+   blocks, like the contrast remap above. */
+@media print {
+  :root[data-palette][data-theme] {
+    --bg: Canvas;
+    --surface: Canvas;
+    --text: CanvasText;
+    --muted: CanvasText;
+    --faint: CanvasText;
+    --accent: CanvasText;
+    --accent-text: Canvas;
+    --ok: CanvasText;
+    --warn: CanvasText;
+    --danger: CanvasText;
+    --raised: Canvas;
+    --selection: Canvas;
+    --inset-line: CanvasText;
+    --neu-raised: none;
+    --neu-raised-sm: none;
+    --neu-inset: none;
+    --neu-pressed: none;
+    --neu-focus: none;
+    --neu-focus-ring: none;
+  }
+  button, input, textarea, select {
+    display: none !important;
+  }
+  * {
+    content-visibility: visible !important;
+    box-shadow: none !important;
+  }
+  a {
+    color: CanvasText;
+    text-decoration: none;
+  }
+  .raised, .raised-sm, .well {
+    break-inside: avoid;
   }
 }

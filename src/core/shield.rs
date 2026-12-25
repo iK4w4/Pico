@@ -251,14 +251,39 @@ pub fn host_span(url: &str, host: &str) -> Option<(usize, usize)> {
     Some((host_start, after))
 }
 
+/// The spelling every host classifier compares against:
+/// lowercased, trailing dots trimmed. Host names are
+/// case-insensitive and a trailing-dot FQDN is the same
+/// host, but not every caller hands over a normalized
+/// host — the download transport passes the raw host out
+/// of a redirect URL, so `LOCALHOST`, `x.LOCAL` and
+/// `localhost.` reached the lowercase-literal compares
+/// below unnormalized and classified as public (the LAN
+/// guard bypass). Normalizing HERE, in the classifier,
+/// covers every caller at once. Borrows when the host is
+/// already in canonical spelling (the per-request hot
+/// path through `host_of` always is).
+fn normalized_host(host: &str) -> std::borrow::Cow<'_, str> {
+    if host.ends_with('.') || host.bytes().any(|b| b.is_ascii_uppercase()) {
+        std::borrow::Cow::Owned(host.trim_end_matches('.').to_ascii_lowercase())
+    } else {
+        std::borrow::Cow::Borrowed(host)
+    }
+}
+
 /// Loopback / this-machine hosts: the Shield's second safety law.
 ///
 /// RFC 1122 reserves all of 127/8 as loopback, so the widest
 /// correct definition wins and is now the ONLY one:
 /// `filterpipe::classify_origin` reads this function, Lite
 /// delegates to it, and the document runtimes spell the same
-/// rule for JS. Teleport delegates as well.
+/// rule for JS. Teleport delegates as well. Case and
+/// trailing dots are normalized inside (see
+/// `normalized_host`), so raw hosts classify the same
+/// as `host_of` output.
 pub fn is_local_host(host: &str) -> bool {
+    let normalized = normalized_host(host);
+    let host: &str = &normalized;
     // 0.0.0.0 is this machine too (dev servers
     // print it as a URL host; Teleport already treated it as
     // loopback while the filter layers called it public and
@@ -287,6 +312,96 @@ pub fn is_local_host(host: &str) -> bool {
             None => false,
         },
     }
+}
+
+/// Non-public hosts: loopback (see [`is_local_host`]),
+/// private, link-local, carrier-grade NAT, unspecified,
+/// `.local`/intranet-suffix names and single-label
+/// hostnames — every address a public page
+/// must not be able to reach by bouncing a download
+/// redirect onto the user's own network. A download the
+/// user starts at a local address stays welcome; only
+/// the public → non-public crossing is refused (see
+/// [`redirect_crosses_to_non_public`]). Name-based: a
+/// public name that resolves locally (DNS rebinding)
+/// is out of this classifier's reach.
+pub fn is_non_public_host(host: &str) -> bool {
+    // Same normalization as `is_local_host` (case +
+    // trailing dots): the `.local` compare below is a
+    // lowercase literal, and the download transport hands
+    // over the raw redirect host.
+    let normalized = normalized_host(host);
+    let host: &str = &normalized;
+    if is_local_host(host)
+        || host.ends_with(".local")
+        // Intranet-only suffixes: no public DNS name ends
+        // in these, so a redirect onto one is a redirect
+        // onto the user's own network by construction.
+        || [".internal", ".lan", ".home", ".corp", ".intranet"]
+            .iter()
+            .any(|suffix| host.ends_with(suffix))
+    {
+        return true;
+    }
+    if host.contains(':') {
+        return match host.parse::<std::net::Ipv6Addr>() {
+            Ok(v6) => {
+                v6.is_unspecified()
+                    || v6.is_unique_local()
+                    || v6.is_unicast_link_local()
+                    || v6
+                        .to_ipv4_mapped()
+                        .is_some_and(|v4| is_non_public_ipv4(v4.octets()))
+                    // IPv4-compatible form (`::192.168.0.1`):
+                    // deprecated but still parsed and routed
+                    // as the embedded IPv4 by stacks that
+                    // accept it, so it classifies as that
+                    // IPv4. `to_ipv4` also covers the mapped
+                    // form above; loopback/unspecified are
+                    // already judged (`::1` is local, `::`
+                    // is unspecified).
+                    || v6
+                        .to_ipv4()
+                        .is_some_and(|v4| is_non_public_ipv4(v4.octets()))
+            }
+            Err(_) => false,
+        };
+    }
+    match host.parse::<std::net::Ipv4Addr>() {
+        Ok(v4) => is_non_public_ipv4(v4.octets()),
+        Err(_) => match parse_whatwg_ipv4(host) {
+            Some(addr) => is_non_public_ipv4(addr.to_be_bytes()),
+            // A single-label hostname (`nas`, `router`,
+            // `printer`) has no public DNS existence: it
+            // resolves, if at all, through the LAN's search
+            // domains / mDNS / hosts file. A public page
+            // redirecting a download onto one is reaching
+            // into the local network. (Numeric single
+            // labels were judged as WHATWG IPv4 above, so
+            // `134744072` stays as public as 8.8.8.8.)
+            None => !host.is_empty() && !host.contains('.'),
+        },
+    }
+}
+
+fn is_non_public_ipv4(o: [u8; 4]) -> bool {
+    matches!(o[0], 0 | 10 | 127)
+        || (o[0] == 172 && (16..=31).contains(&o[1]))
+        || (o[0] == 192 && o[1] == 168)
+        || (o[0] == 169 && o[1] == 254)
+        || (o[0] == 100 && (64..=127).contains(&o[1]))
+        || o == [255, 255, 255, 255]
+}
+
+/// May a download redirect go from `current_host` to
+/// `next_host`? Only the public → non-public crossing
+/// is refused: a public URL must not bounce the
+/// download manager onto loopback, the LAN, or a
+/// link-local metadata address. Local → local and
+/// local → public stay welcome (the user asked for a
+/// local download; its redirects are its own).
+pub fn redirect_crosses_to_non_public(current_host: &str, next_host: &str) -> bool {
+    !is_non_public_host(current_host) && is_non_public_host(next_host)
 }
 
 /// Parse a WHATWG IPv4 number-form host into its 32-bit
@@ -438,21 +553,38 @@ const TWO_LEVEL_SUFFIXES: &[&str] = &[
 /// Registrable domain (eTLD+1) under the pragmatic suffix table:
 /// the last two labels, or the last three when the last two form
 /// a known two-level suffix. IP literals are their own domain.
-pub fn registrable_domain(host: &str) -> String {
+/// The answer is always a suffix of the host, so it is returned
+/// as a borrowed slice: this runs twice per request check and
+/// must not allocate.
+pub fn registrable_domain(host: &str) -> &str {
     let host = host.trim_end_matches('.');
-    if host.parse::<std::net::IpAddr>().is_ok() || !host.contains('.') {
-        return host.to_string();
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return host;
     }
-    let labels: Vec<&str> = host.split('.').collect();
-    let n = labels.len();
-    let take = if n >= 3
-        && TWO_LEVEL_SUFFIXES.contains(&format!("{}.{}", labels[n - 2], labels[n - 1]).as_str())
-    {
-        3
+    // The last three dot positions, oldest first; `usize::MAX`
+    // marks a dot the host does not have.
+    let mut dots = [usize::MAX; 3];
+    for (i, b) in host.bytes().enumerate() {
+        if b == b'.' {
+            dots = [dots[1], dots[2], i];
+        }
+    }
+    if dots[2] == usize::MAX {
+        return host; // one label: its own domain
+    }
+    if dots[1] != usize::MAX && TWO_LEVEL_SUFFIXES.contains(&&host[dots[1] + 1..]) {
+        // Three labels, or the whole host when it has only three.
+        return if dots[0] == usize::MAX {
+            host
+        } else {
+            &host[dots[0] + 1..]
+        };
+    }
+    if dots[1] == usize::MAX {
+        host // two labels already
     } else {
-        2
-    };
-    labels[n - take.min(n)..].join(".")
+        &host[dots[1] + 1..]
+    }
 }
 
 /// URL equality for main-frame determination: case-insensitive,
@@ -4898,5 +5030,52 @@ mod tests {
         // An empty origin never exempts.
         assert!(!shield.toggle_site_exemption(""));
         assert!(!shield.site_exempt(""));
+    }
+
+    #[test]
+    fn local_and_non_public_classifiers_ignore_case_and_trailing_dots() {
+        // The download transport passes the RAW redirect
+        // host, so case/trailing-dot spellings must
+        // classify exactly like the canonical ones — the
+        // LAN guard compares lowercase literals.
+        for host in [
+            "LOCALHOST",
+            "LoCaLhOsT",
+            "localhost.",
+            "LOCALHOST.",
+            "dev.LOCALHOST",
+            "dev.localhost.",
+        ] {
+            assert!(is_local_host(host), "{host} must be local");
+            assert!(is_non_public_host(host), "{host} must be non-public");
+        }
+        for host in ["x.LOCAL", "Printer.Local", "printer.local."] {
+            assert!(is_non_public_host(host), "{host} must be non-public");
+            assert!(!is_local_host(host), "{host} is LAN, not loopback");
+        }
+        // The guard itself, with raw spellings on the
+        // crossing side and on the origin side.
+        assert!(redirect_crosses_to_non_public("example.com", "LOCALHOST"));
+        assert!(redirect_crosses_to_non_public("example.com", "x.LOCAL"));
+        assert!(redirect_crosses_to_non_public("EXAMPLE.COM", "localhost."));
+        assert!(!redirect_crosses_to_non_public("LOCALHOST", "example.com"));
+        assert!(!redirect_crosses_to_non_public(
+            "printer.LOCAL",
+            "192.168.1.11"
+        ));
+        // Look-alikes stay public in any case.
+        for host in [
+            "EXAMPLE.COM",
+            "localhost.evil.com",
+            "LOCALHOST.EVIL.COM",
+            "evil-local.com",
+        ] {
+            assert!(!is_local_host(host), "{host} must NOT be local");
+            assert!(!is_non_public_host(host), "{host} must be public");
+        }
+        // A single label is not loopback, but it is
+        // non-public: it can only resolve on the LAN.
+        assert!(!is_local_host("notlocalhost"));
+        assert!(is_non_public_host("notlocalhost"));
     }
 }

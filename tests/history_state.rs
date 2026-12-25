@@ -3,8 +3,8 @@
 
 use pico_core::core::history::{TabHistory, MAX_ENTRIES};
 use pico_core::core::state::{
-    legacy_downloads_candidate_with, load_from_checked, push_recent, save_to, LoadOutcome,
-    PersistState, WindowRect,
+    legacy_downloads_candidate_with, load_from_checked, merge_state_for_save_at, push_recent,
+    save_to, LoadOutcome, PersistState, WindowRect,
 };
 use std::path::{Path, PathBuf};
 
@@ -745,6 +745,94 @@ fn sanitize_drops_hostile_recents_and_bad_theme() {
     let s = s.sanitized();
     assert_eq!(s.theme, "light");
     assert_eq!(s.recents, vec!["/ok/a.html".to_string()]);
+}
+
+#[test]
+fn state_without_update_fields_loads_with_auto_check_on() {
+    // A state file written before auto-update existed:
+    // the check defaults ON (installing stays a click),
+    // nothing is dismissed, no check has run.
+    let dir = temp_state_dir("update-defaults");
+    let path = dir.join("state.json");
+    std::fs::write(
+        &path,
+        r#"{"version":3,"theme":"dark","recents":[],"window":null,
+            "shield_on":true,"blocked_total":0}"#,
+    )
+    .expect("write pre-update state");
+    match load_from_checked(&path) {
+        LoadOutcome::Loaded(loaded) => {
+            assert!(loaded.update_auto_check, "auto-check defaults ON");
+            assert_eq!(loaded.update_dismissed_version, "");
+            assert_eq!(loaded.update_last_check_ms, 0);
+        }
+        other => panic!("expected Loaded, got {other:?}"),
+    }
+    // And the fields round-trip once written.
+    let s = PersistState {
+        update_auto_check: false,
+        update_dismissed_version: "0.45.0".to_string(),
+        update_last_check_ms: 1_700_000_000_000,
+        ..PersistState::default()
+    };
+    save_to(&path, &s).expect("save");
+    match load_from_checked(&path) {
+        LoadOutcome::Loaded(loaded) => {
+            assert!(!loaded.update_auto_check);
+            assert_eq!(loaded.update_dismissed_version, "0.45.0");
+            assert_eq!(loaded.update_last_check_ms, 1_700_000_000_000);
+        }
+        other => panic!("expected Loaded, got {other:?}"),
+    }
+    // An implausible dismissed version clears on sanitize
+    // instead of suppressing a real release forever.
+    let s = PersistState {
+        update_dismissed_version: "9".repeat(65),
+        ..PersistState::default()
+    }
+    .sanitized();
+    assert_eq!(s.update_dismissed_version, "");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn merge_never_reverts_update_fields_from_a_second_process() {
+    // Baseline: both processes started from the defaults.
+    // Disk: the first process turned auto-check off,
+    // dismissed a version and stamped its check. Ours:
+    // the second process changed only the theme — its
+    // save must not revert any of the three.
+    let baseline = PersistState::default();
+    let disk = PersistState {
+        update_auto_check: false,
+        update_dismissed_version: "0.45.0".to_string(),
+        update_last_check_ms: 1_700_000_000_000,
+        ..PersistState::default()
+    };
+    let ours = PersistState {
+        theme: "dark".to_string(),
+        ..PersistState::default()
+    };
+    let merged = merge_state_for_save_at(&baseline, &disk, &ours, 1_700_000_100_000);
+    assert_eq!(merged.theme, "dark", "our own change lands");
+    assert!(!merged.update_auto_check, "peer's toggle survives");
+    assert_eq!(merged.update_dismissed_version, "0.45.0");
+    assert_eq!(merged.update_last_check_ms, 1_700_000_000_000);
+    // And when WE changed them, ours wins over the disk copy.
+    let ours = PersistState {
+        update_auto_check: true,
+        update_dismissed_version: "0.46.0".to_string(),
+        update_last_check_ms: 1_700_000_200_000,
+        ..PersistState::default()
+    };
+    let baseline = PersistState {
+        update_auto_check: false,
+        ..PersistState::default()
+    };
+    let merged = merge_state_for_save_at(&baseline, &disk, &ours, 1_700_000_300_000);
+    assert!(merged.update_auto_check);
+    assert_eq!(merged.update_dismissed_version, "0.46.0");
+    assert_eq!(merged.update_last_check_ms, 1_700_000_200_000);
 }
 
 #[test]

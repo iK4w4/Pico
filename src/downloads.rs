@@ -31,16 +31,17 @@ use std::thread::JoinHandle;
 use std::time::{Duration, UNIX_EPOCH};
 
 use pico_core::core::download::{
-    classify_failure, cookie_header, dedupe_file_name, delete_task_file, eta_seconds, eta_text,
-    failure_hint, file_name_from_url, is_downloadable_url, load_tasks, name_key,
-    name_taken_in_dirs, parse_retry_after_ms, percent, plan_segments_capped, refresh_decision,
-    refresh_validators_unverified, resolve_task_file, resolve_task_part_file, resume_decision,
-    retry_policy_with_retry_after, sanitize_cookies, sanitize_file_name, save_lock_token,
-    save_task, speed_text, straggler_abort, strip_url_userinfo, strong_etag, url_host, Claim,
-    CookiePair, FailureClass, GenerationGate, Planner, RefreshDecision, ResumeDecision,
-    RetryPolicy, SaveLock, Segment, SpeedMeter, TaskState, TaskStatus, TokenBucket,
-    AUTO_RETRY_BACKOFF_MS, AUTO_RETRY_MAX, DEFAULT_CONNECTIONS, MAX_ACTIVE_TASKS, MAX_CONNECTIONS,
-    MIN_CONNECTIONS, STRAGGLER_WINDOW_MS, TASK_FILE_VERSION,
+    atomic_replace_text, classify_failure, cookie_header, dedupe_file_name, delete_task_file,
+    eta_seconds, eta_text, failure_hint, file_name_from_url, is_downloadable_url, load_tasks,
+    name_key, name_taken_in_dirs, parse_retry_after_ms, percent, plan_segments_capped,
+    refresh_decision, refresh_validators_unverified, reload_task_record, resolve_task_file,
+    resolve_task_part_file, resume_decision, retry_policy_with_retry_after, sanitize_cookies,
+    sanitize_file_name, save_lock_token, save_task, speed_text, straggler_abort,
+    strip_url_userinfo, strong_etag, url_host, Claim, CookiePair, FailureClass, GenerationGate,
+    Planner, RefreshDecision, ResumeDecision, RetryPolicy, SaveLock, Segment, SpeedMeter,
+    TaskRecordReload, TaskState, TaskStatus, TokenBucket, AUTO_RETRY_BACKOFF_MS, AUTO_RETRY_MAX,
+    DEFAULT_CONNECTIONS, MAX_ACTIVE_TASKS, MAX_CONNECTIONS, MIN_CONNECTIONS, STRAGGLER_WINDOW_MS,
+    TASK_FILE_VERSION,
 };
 use pico_core::core::sha256::{sha256_hex, Sha256};
 use pico_core::core::stats::humanize_bytes;
@@ -1729,15 +1730,25 @@ fn bump_and_notify(shared: &Arc<Shared>) {
 /// disk must be durable before any persisted record that
 /// claims them. Best-effort with a log line: a sync error
 /// is news, but it must not wedge the manager.
-fn sync_part_file(part: &Path) {
-    match std::fs::File::open(part) {
-        Ok(f) => {
-            if let Err(e) = f.sync_all() {
+fn sync_part_file(part: &Path) -> bool {
+    // The handle must carry WRITE access: on Windows
+    // `sync_all` is FlushFileBuffers, which refuses a
+    // read-only handle every time (the migration copy
+    // learned this first) — a read-only open here meant
+    // the .part was never actually synced on Windows,
+    // while Linux tests passed because fsync accepts a
+    // read-only fd there.
+    match std::fs::OpenOptions::new().write(true).open(part) {
+        Ok(f) => match f.sync_all() {
+            Ok(()) => true,
+            Err(e) => {
                 crate::log::error(&format!("download part fsync failed: {e}"));
+                false
             }
-        }
+        },
         Err(e) => {
             crate::log::error(&format!("download part fsync open failed: {e}"));
+            false
         }
     }
 }
@@ -1762,7 +1773,12 @@ fn sync_part_before_persist(shared: &Arc<Shared>, id: u64, state: &TaskState, pa
     if !advanced || !part.exists() {
         return;
     }
-    sync_part_file(part);
+    if !sync_part_file(part) {
+        // The watermark must not advance past bytes that
+        // are not durable: the next persist retries the
+        // sync instead of claiming them forever.
+        return;
+    }
     let mut inner = lock(&shared.inner);
     if let Some(rt) = inner.tasks.get_mut(&id) {
         rt.synced_downloaded = rt.synced_downloaded.max(downloaded);
@@ -2381,10 +2397,53 @@ fn claim_heartbeat_beat(shared: &Arc<Shared>) {
                         if shared.shutting_down.load(Ordering::SeqCst) {
                             return;
                         }
-                        write_claim_new(
-                            &path,
-                            &claim_content(&shared.process_token, now_ms(), *id, &current_name),
-                        );
+                        let content =
+                            claim_content(&shared.process_token, now_ms(), *id, &current_name);
+                        if path.exists() {
+                            // The claim file exists but did
+                            // not parse (this arm is the
+                            // `read_claim` None arm): a torn
+                            // write left it empty/garbled,
+                            // and `create_new` would fail
+                            // against it on every beat
+                            // forever, so the claim silently
+                            // went stale while this process
+                            // still owned the task. Repair
+                            // it by atomic replace with our
+                            // token — only here, where the
+                            // runtime just re-verified that
+                            // WE are the owner (a foreign
+                            // task's torn claim is never
+                            // touched). The SaveLock
+                            // serializes against a peer's
+                            // stale-reap window, the re-read
+                            // under it proves the file is
+                            // still unparseable, and the
+                            // mtime age guard leaves a
+                            // peer's just-created claim (its
+                            // create/write gap is
+                            // microseconds) for the next
+                            // beat to judge parsed.
+                            let torn_and_settled = std::fs::metadata(&path)
+                                .and_then(|m| m.modified())
+                                .is_ok_and(|mtime| {
+                                    mtime.elapsed().is_ok_and(|age| {
+                                        age.as_millis() as u64 > CLAIM_HEARTBEAT_MS
+                                    })
+                                });
+                            if torn_and_settled {
+                                let guard = SaveLock::acquire(&state_dir);
+                                if guard.is_held()
+                                    && path.exists()
+                                    && read_claim(&path).is_none()
+                                    && !shared.shutting_down.load(Ordering::SeqCst)
+                                {
+                                    atomic_replace_text(&path, &content);
+                                }
+                            }
+                        } else {
+                            write_claim_new(&path, &content);
+                        }
                     }
                 }
             }
@@ -2399,7 +2458,7 @@ fn claim_heartbeat_beat(shared: &Arc<Shared>) {
     // state restored exactly as load restores it.
     let mut reclaimed_any = false;
     let mut retry_rearms: Vec<(u64, u32, u64)> = Vec::new();
-    for (id, name, status) in &foreign_jobs {
+    for (id, _stale_name, _stale_status) in &foreign_jobs {
         if shared.shutting_down.load(Ordering::SeqCst) {
             return;
         }
@@ -2413,17 +2472,77 @@ fn claim_heartbeat_beat(shared: &Arc<Shared>) {
         if !claimable(&id_path) {
             continue;
         }
-        if !try_claim(&state_dir, &id_path, &shared.process_token, *id, name) {
+        // Reload the record from disk BEFORE reclaiming:
+        // the in-memory snapshot is whatever this process
+        // loaded, and the owner may have renamed the task,
+        // refreshed its URL/cookies, advanced its
+        // segments, finished it — or deleted it outright.
+        // Reclaiming from the stale snapshot resurrects
+        // all of that. Gone means drop the runtime entry
+        // (no resurrection, no claim); unreadable means
+        // no evidence, so stay foreign and retry next
+        // beat rather than claim a guess.
+        let disk = match reload_task_record(&state_dir, *id) {
+            TaskRecordReload::Gone => {
+                let dropped = {
+                    let mut inner = lock(&shared.inner);
+                    let dropped = matches!(
+                        inner.tasks.get(id),
+                        Some(rt) if rt.foreign
+                    );
+                    if dropped {
+                        inner.tasks.remove(id);
+                        inner.order.retain(|task_id| task_id != id);
+                    }
+                    dropped
+                };
+                if dropped {
+                    crate::log::info(&format!(
+                        "download ownership: foreign task {id} was deleted by its owner; dropping the stale entry"
+                    ));
+                    reclaimed_any = true;
+                }
+                continue;
+            }
+            TaskRecordReload::Unreadable => continue,
+            TaskRecordReload::Present(task) => *task,
+        };
+        // Adopt the on-disk fields before claiming, so
+        // the claims (and everything after) name the
+        // task as it is, not as it was. Still foreign
+        // until the claims land, so the retry mirror
+        // stays cleared exactly as at load.
+        let (name, status) = {
+            let mut inner = lock(&shared.inner);
+            match inner.tasks.get_mut(id) {
+                Some(rt) if rt.foreign => {
+                    rt.live_downloaded = disk.downloaded();
+                    rt.state = disk;
+                    rt.retry_not_before = 0;
+                    rt.retry_restart = false;
+                    (rt.state.file_name.clone(), rt.state.status)
+                }
+                // Vanished or un-foreigned meanwhile:
+                // nothing here to claim.
+                _ => continue,
+            }
+        };
+        // The owner may have revived (fresh heartbeat)
+        // while the record was being reloaded.
+        if !claimable(&id_path) {
+            continue;
+        }
+        if !try_claim(&state_dir, &id_path, &shared.process_token, *id, &name) {
             continue;
         }
         let needs_name = !matches!(status, TaskStatus::Complete);
         if needs_name
             && !try_claim(
                 &state_dir,
-                &name_claim_path(&state_dir, name),
+                &name_claim_path(&state_dir, &name),
                 &shared.process_token,
                 *id,
-                name,
+                &name,
             )
         {
             // The name is held elsewhere: hand the id
@@ -2449,7 +2568,7 @@ fn claim_heartbeat_beat(shared: &Arc<Shared>) {
             inner.tasks.get(id).is_none_or(|rt| rt.foreign)
         };
         if still_foreign_or_gone {
-            release_task_claims(shared, *id, name);
+            release_task_claims(shared, *id, &name);
             continue;
         }
         crate::log::info(&format!(
@@ -4113,19 +4232,21 @@ fn finalize_gate_alive(shared: &Arc<Shared>, id: u64, tok: u64) -> bool {
 /// that marks a downloaded file as coming from the
 /// internet zone: `ZoneId=3`, plus the referrer and host
 /// URLs when the task carries them. Only origin + path
-/// are written: the query and fragment are stripped, so
-/// a signed URL's token never lands in the stream (the
-/// stream travels with the file wherever it is copied).
+/// are written: userinfo, the query and the fragment are
+/// stripped here at the sink, so embedded credentials or
+/// a signed URL's token never land in the stream (the
+/// stream travels with the file wherever it is copied),
+/// even if an upstream path ever stops stripping them.
 /// A value with control characters (a CR/LF could forge
 /// extra stream lines) is skipped whole, never sanitized
 /// into a different URL.
 fn zone_identifier_content(referer: Option<&str>, url: Option<&str>) -> String {
     let mut out = String::from("[ZoneTransfer]\r\nZoneId=3\r\n");
-    fn clean(value: Option<&str>) -> Option<&str> {
+    fn clean(value: Option<&str>) -> Option<String> {
         let value = value
             .filter(|v| !v.is_empty() && v.len() <= 8192 && !v.chars().any(char::is_control))?;
         let end = value.find(['?', '#']).unwrap_or(value.len());
-        let stripped = &value[..end];
+        let stripped = strip_url_userinfo(&value[..end]);
         if stripped.is_empty() {
             None
         } else {
@@ -4379,7 +4500,16 @@ fn finalize_complete(shared: &Arc<Shared>, id: u64, mut state: TaskState, part: 
     // full length, so its length cannot reveal zero-filled
     // holes. The record of completion must never become
     // durable before the data it describes.
-    sync_part_file(part);
+    if !sync_part_file(part) {
+        fail_task(
+            shared,
+            id,
+            state,
+            "cannot finish download: the file could not be flushed to disk".to_string(),
+            tok,
+        );
+        return;
+    }
     // The fsync was a long stage — if a pause/cancel
     // landed during it, the manager's word stands and this
     // run persists nothing.
@@ -5983,6 +6113,137 @@ mod tests {
     }
 
     #[test]
+    fn foreign_reclaim_adopts_the_on_disk_record() {
+        let (root, downloads_dir, state_dir) = test_dirs("reclaim-adopt");
+        let seeded = bare_state(44, "again.bin", TaskStatus::Paused);
+        save_task(&state_dir, &seeded).expect("seed task");
+        let mgr1 = test_manager(downloads_dir.clone(), state_dir.clone(), 3);
+        let mgr2 = test_manager(downloads_dir.clone(), state_dir.clone(), 3);
+        assert!(
+            mgr2.views()
+                .into_iter()
+                .find(|v| v.id == 44)
+                .expect("view")
+                .foreign,
+            "the second manager starts out foreign"
+        );
+        drop(mgr1);
+        // The owner renamed the task, refreshed its URL
+        // and cookies, and advanced its segments before
+        // dying; only the disk record knows.
+        let mut updated = bare_state(44, "renamed.bin", TaskStatus::Paused);
+        updated.url = "https://example.com/fresh.bin".to_string();
+        updated.segments[0].done = 40;
+        updated.cookies = vec![CookiePair {
+            name: "session".to_string(),
+            value: "fresh".to_string(),
+            domain: "example.com".to_string(),
+            host_only: false,
+            secure: true,
+            path: "/".to_string(),
+            expires_unix_ms: None,
+        }];
+        save_task(&state_dir, &updated).expect("owner's last save");
+        let old = now_ms().saturating_sub(CLAIM_STALE_MS + 60_000);
+        std::fs::write(
+            claim_path(&state_dir, 44),
+            claim_content("dead-token", old, 44, "renamed.bin"),
+        )
+        .expect("plant stale task claim");
+        std::fs::write(
+            name_claim_path(&state_dir, "renamed.bin"),
+            claim_content("dead-token", old, 44, "renamed.bin"),
+        )
+        .expect("plant stale name claim");
+        claim_heartbeat_beat(&mgr2.shared);
+        let view = mgr2.views().into_iter().find(|v| v.id == 44).expect("view");
+        assert!(!view.foreign, "reclaimed");
+        assert_eq!(view.name, "renamed.bin", "on-disk name adopted");
+        assert_eq!(
+            view.url, "https://example.com/fresh.bin",
+            "on-disk URL adopted"
+        );
+        assert_eq!(view.downloaded, 40, "on-disk segments adopted");
+        let inner = lock(&mgr2.shared.inner);
+        let rt = inner.tasks.get(&44).expect("runtime");
+        assert_eq!(rt.state.cookies.len(), 1, "on-disk cookies adopted");
+        assert_eq!(rt.state.cookies[0].value, "fresh");
+        drop(inner);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn foreign_reclaim_drops_a_deleted_record() {
+        let (root, downloads_dir, state_dir) = test_dirs("reclaim-gone");
+        let seeded = bare_state(44, "again.bin", TaskStatus::Paused);
+        save_task(&state_dir, &seeded).expect("seed task");
+        let mgr1 = test_manager(downloads_dir.clone(), state_dir.clone(), 3);
+        let mgr2 = test_manager(downloads_dir.clone(), state_dir.clone(), 3);
+        assert!(
+            mgr2.views()
+                .into_iter()
+                .find(|v| v.id == 44)
+                .expect("view")
+                .foreign
+        );
+        drop(mgr1);
+        // The owner deleted the task before dying: the
+        // record is gone, its claims stale. Reclaim must
+        // drop the entry, never resurrect the snapshot.
+        std::fs::remove_file(state_dir.join("44.json")).expect("owner deleted record");
+        let old = now_ms().saturating_sub(CLAIM_STALE_MS + 60_000);
+        std::fs::write(
+            claim_path(&state_dir, 44),
+            claim_content("dead-token", old, 44, "again.bin"),
+        )
+        .expect("plant stale task claim");
+        claim_heartbeat_beat(&mgr2.shared);
+        assert!(
+            mgr2.views().into_iter().all(|v| v.id != 44),
+            "deleted foreign task is dropped, not resurrected"
+        );
+        assert!(
+            !state_dir.join("44.json").exists(),
+            "no record rewritten from the stale snapshot"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn torn_owned_claim_is_repaired_by_heartbeat() {
+        let (root, downloads_dir, state_dir) = test_dirs("torn-claim");
+        let seeded = bare_state(44, "again.bin", TaskStatus::Paused);
+        save_task(&state_dir, &seeded).expect("seed task");
+        let mgr = test_manager(downloads_dir, state_dir.clone(), 3);
+        // A torn write left both claims empty. create_new
+        // can never succeed against them; the heartbeat
+        // must repair by atomic replace.
+        for path in [
+            claim_path(&state_dir, 44),
+            name_claim_path(&state_dir, "again.bin"),
+        ] {
+            std::fs::write(&path, "").expect("tear claim");
+            let f = std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .expect("open torn claim");
+            f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(5))
+                .expect("age torn claim");
+            drop(f);
+        }
+        claim_heartbeat_beat(&mgr.shared);
+        for path in [
+            claim_path(&state_dir, 44),
+            name_claim_path(&state_dir, "again.bin"),
+        ] {
+            let claim = read_claim(&path).expect("claim repaired to a parseable record");
+            assert_eq!(claim.token, mgr.shared.process_token);
+            assert_eq!(claim.id, 44);
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn finalize_rededuped_name_is_claimed_not_overwritten() {
         let (root, downloads_dir, state_dir) = test_dirs("finrededupe");
         let mgr = test_manager(downloads_dir.clone(), state_dir.clone(), 3);
@@ -6248,6 +6509,14 @@ mod tests {
             ),
             "[ZoneTransfer]\r\nZoneId=3\r\nReferrerUrl=https://example.com/page\r\nHostUrl=https://cdn.example.com/file.exe\r\n",
             "query and fragment are stripped: a signed URL's token never enters the stream"
+        );
+        assert_eq!(
+            zone_identifier_content(
+                Some("https://user:hunter2@example.com/page"),
+                Some("https://user:hunter2@cdn.example.com/file.exe")
+            ),
+            "[ZoneTransfer]\r\nZoneId=3\r\nReferrerUrl=https://example.com/page\r\nHostUrl=https://cdn.example.com/file.exe\r\n",
+            "embedded credentials are stripped at the sink: they never travel with the file"
         );
         assert_eq!(
             zone_identifier_content(None, Some("https://cdn.example.com/file.exe#part")),

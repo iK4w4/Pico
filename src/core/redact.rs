@@ -14,16 +14,11 @@
 //! This is a pure display transformation — it never feeds
 //! navigation.
 //!
-//! A stated trade-off: the PATH is kept
-//! whole, and Pico's own server URLs carry the per-process
-//! root token in the path (`/r/<token>/…`). An earlier draft
-//! of this module's rationale implied the token was protected
-//! too; it is not, deliberately: pico.log's reader is the user
-//! on their own machine (the file exists to be pasted back to
-//! support), the server is loopback-only with a Host wall the
-//! token alone cannot pass from another machine, and the
-//! token dies with the process. Query and fragment CONTENTS —
-//! where real credentials live — are always hidden.
+//! The path is kept for recognition, with two exceptions:
+//! Pico's own server root token (`/r/<token>/…`) is hidden,
+//! and matrix-parameter values (`;jsessionid=…`) are hidden
+//! like query contents — both are credentials riding in
+//! the path, and the log is meant to be pasted to support.
 
 /// Maximum characters of a redacted value kept for the log.
 pub const MAX_LOG_VALUE_CHARS: usize = 300;
@@ -86,6 +81,39 @@ fn is_valid_scheme(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
 }
 
+/// Hide credential shapes that ride in a path: Pico's
+/// server root token (`/r/<token>/…` → `/r/…/…`) and
+/// matrix-parameter values (`;name=value` → `;name=…`).
+fn scrub_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    let mut prev_was_root_marker = false;
+    for (i, seg) in path.split('/').enumerate() {
+        if i > 0 {
+            out.push('/');
+        }
+        if prev_was_root_marker && !seg.is_empty() {
+            out.push('\u{2026}');
+        } else if let Some((name, _)) = seg.split_once(';') {
+            out.push_str(name);
+            // Keep parameter names, hide every value.
+            for param in seg[name.len() + 1..].split(';') {
+                out.push(';');
+                match param.split_once('=') {
+                    Some((key, _)) => {
+                        out.push_str(key);
+                        out.push_str("=\u{2026}");
+                    }
+                    None => out.push_str(param),
+                }
+            }
+        } else {
+            out.push_str(seg);
+        }
+        prev_was_root_marker = seg == "r";
+    }
+    out
+}
+
 pub fn redact_url(url: &str) -> String {
     let (scheme, rest) = match url.split_once("://") {
         Some((s, r))
@@ -107,7 +135,7 @@ pub fn redact_url(url: &str) -> String {
             let stripped = strip_embedded_userinfo(url);
             let url = stripped.as_str();
             let cut = url.find(['?', '#']).unwrap_or(url.len());
-            let mut out = url[..cut].to_string();
+            let mut out = scrub_path(&url[..cut]);
             let tail = &url[cut..];
             if tail.starts_with('?') {
                 out.push_str("?\u{2026}");
@@ -137,9 +165,9 @@ pub fn redact_url(url: &str) -> String {
     out.push_str("://");
     out.push_str(host_port);
     if path.contains("://") {
-        out.push_str(&strip_embedded_userinfo(path));
+        out.push_str(&scrub_path(&strip_embedded_userinfo(path)));
     } else {
-        out.push_str(path);
+        out.push_str(&scrub_path(path));
     }
     if suffix.starts_with('?') {
         out.push_str("?\u{2026}");
@@ -160,11 +188,27 @@ pub fn redact_url(url: &str) -> String {
 /// never carry a query string into the shareable log.
 pub fn redact_free_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len().min(MAX_LOG_VALUE_CHARS));
+    let mut hide_next = false;
     for (i, token) in text.split_whitespace().enumerate() {
         if i > 0 {
             out.push(' ');
         }
-        if token.contains("://") || token.contains('?') && token.contains('=') {
+        if hide_next {
+            out.push('\u{2026}');
+            hide_next = false;
+            continue;
+        }
+        let lower = token.to_ascii_lowercase();
+        // `Authorization: Bearer <token>` / `Cookie: a=b`:
+        // the credential is the NEXT token (or the value
+        // after `=`), with no URL shape to catch it.
+        if lower == "bearer" || lower == "basic" {
+            out.push_str(token);
+            hide_next = true;
+        } else if lower.starts_with("cookie:") || lower.starts_with("set-cookie:") {
+            out.push_str(&token[..token.find(':').unwrap_or(token.len()) + 1]);
+            hide_next = true;
+        } else if token.contains("://") || token.contains('?') && token.contains('=') {
             out.push_str(&redact_url(token));
         } else {
             out.push_str(token);
@@ -263,6 +307,21 @@ mod tests {
             "https://ex.test/a?\u{2026}#\u{2026}"
         );
         assert_eq!(redact_url("https://ex.test/plain"), "https://ex.test/plain");
+    }
+
+    #[test]
+    fn path_credentials_never_survive() {
+        // Pico's own root token and matrix-parameter values
+        // ride in the path; both are hidden, names stay.
+        let out = redact_url("http://127.0.0.1:9/r/987654321/index.html");
+        assert_eq!(out, "http://127.0.0.1:9/r/\u{2026}/index.html");
+        let out = redact_url("https://ex.test/app;jsessionid=SECRET/page");
+        assert!(!out.contains("SECRET"), "{out}");
+        assert!(out.contains("jsessionid=\u{2026}"), "{out}");
+        let out = redact_free_text("Authorization: Bearer SECRETTOKEN failed");
+        assert!(!out.contains("SECRETTOKEN"), "{out}");
+        let out = redact_free_text("Cookie: session=SECRETVALUE");
+        assert!(!out.contains("SECRETVALUE"), "{out}");
     }
 
     #[test]

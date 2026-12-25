@@ -12,7 +12,11 @@
 //!   page can never be written into a download or counted as
 //!   progress. The raw final status still
 //!   surfaces (200/206/404/416/…) because the CALLER judges
-//!   what it means for the task.
+//!   what it means for the task. [`fetch_range_ex`] is the
+//!   same fetch with caller headers and an optional host
+//!   allowlist (the auto-update fetch): every hop must be
+//!   https/443 on an exactly-listed host with no userinfo,
+//!   and credential headers are refused outright.
 //!
 //! Discipline:
 //!
@@ -857,7 +861,7 @@ fn next_hop(
     }
     let next = resolve_redirect(current, location.unwrap_or(""))
         .ok_or_else(|| FetchError::Failed(format!("unfollowable redirect (HTTP {status})")))?;
-    if let (Some((cur_secure, _, _, _)), Some((next_secure, _, _, _))) =
+    if let (Some((cur_secure, cur_host, _, _)), Some((next_secure, next_host, _, _))) =
         (split_url(current), split_url(&next))
     {
         if cur_secure && !next_secure {
@@ -865,8 +869,81 @@ fn next_hop(
                 "redirect from https to http refused".to_string(),
             ));
         }
+        // A public URL must not bounce the download onto
+        // this machine or the LAN: the GET would fire
+        // outside the page's private-network controls.
+        if pico_core::core::shield::redirect_crosses_to_non_public(&cur_host, &next_host) {
+            return Err(FetchError::Failed(
+                "redirect from a public address to a local or private address refused".to_string(),
+            ));
+        }
     }
     Ok(next)
+}
+
+/// Extra caller headers for [`fetch_range_ex`] are
+/// refused up front when they could carry a credential
+/// or smuggle a second header. The update caller passes
+/// only `Accept` / `X-GitHub-Api-Version`; `Cookie` and
+/// `Authorization` (and their kin) are refused
+/// defensively whatever the caller intended, so no
+/// future call site can turn the update fetch into a
+/// credentialed one by passing a header through.
+fn validate_extra_headers(extra_headers: &[(String, String)]) -> Result<(), FetchError> {
+    const CREDENTIAL_HEADERS: [&str; 5] = [
+        "cookie",
+        "cookie2",
+        "authorization",
+        "proxy-authorization",
+        "set-cookie",
+    ];
+    for (name, value) in extra_headers {
+        if name.is_empty() || name.contains(['\r', '\n', ':']) || value.contains(['\r', '\n']) {
+            return Err(FetchError::Failed("invalid request header".to_string()));
+        }
+        if CREDENTIAL_HEADERS
+            .iter()
+            .any(|denied| name.eq_ignore_ascii_case(denied))
+        {
+            return Err(FetchError::Failed("credential header refused".to_string()));
+        }
+    }
+    Ok(())
+}
+
+/// One hop of an allowlisted fetch ([`fetch_range_ex`]
+/// with `allowed_hosts`): the hop must be https on port
+/// 443 (spelled or default), its host must match the
+/// list exactly (case-insensitive, no subdomains, no
+/// trailing dot), and the URL must carry no userinfo.
+/// Anything else is refused BEFORE the request is made,
+/// so a refused hop's body is never read — it is never
+/// even asked for. The message names no host or URL.
+fn validate_allowed_hop(url: &str, allowed_hosts: &[&str]) -> Result<(), FetchError> {
+    let refused = || FetchError::Failed("download host refused".to_string());
+    let (secure, host, port, _) = split_url(url).ok_or_else(refused)?;
+    if !secure || port != 443 || host.ends_with('.') {
+        return Err(refused());
+    }
+    // Userinfo: an '@' inside the authority (before the
+    // first path/query/fragment delimiter). `split_url`
+    // strips it for the connect; an allowlisted fetch
+    // refuses the URL outright instead of silently
+    // dropping credentials it was never meant to carry.
+    let authority = url
+        .split_once("://")
+        .map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or(""))
+        .unwrap_or("");
+    if authority.contains('@') {
+        return Err(refused());
+    }
+    if !allowed_hosts
+        .iter()
+        .any(|allowed| host.eq_ignore_ascii_case(allowed))
+    {
+        return Err(refused());
+    }
+    Ok(())
 }
 
 /// Probe a URL: HEAD first (no body). The HEAD answer is final
@@ -1047,6 +1124,54 @@ pub fn fetch_range(
     should_stop: &dyn Fn() -> bool,
     sink: &mut dyn FnMut(&[u8]) -> Result<(), String>,
 ) -> Result<FetchOutcome, FetchError> {
+    fetch_range_ex(
+        url,
+        range,
+        if_range,
+        expected_total,
+        cookie_for,
+        referer,
+        should_stop,
+        sink,
+        &[],
+        None,
+    )
+}
+
+/// [`fetch_range`] with caller headers and an optional
+/// host allowlist — the auto-update fetch's shape.
+/// `extra_headers` are sent on EVERY hop (redirects
+/// included), after the per-hop headers, so an `Accept`
+/// reaches the asset host too; credential header names
+/// are refused (see [`validate_extra_headers`]). When
+/// `allowed_hosts` is `Some`, EVERY hop — the first URL
+/// and each redirect target — must pass
+/// [`validate_allowed_hop`] (https, port 443, exact
+/// host match, no trailing dot, no userinfo) before its
+/// request is made, and no `Cookie` or `Referer` is
+/// sent at all: an allowlisted fetch carries no
+/// credentials and no page address, whatever
+/// `cookie_for`/`referer` would have produced. A
+/// refused hop fails the whole fetch with a plain
+/// message; its body is never read.
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+pub fn fetch_range_ex(
+    url: &str,
+    range: Option<(u64, u64)>,
+    if_range: Option<&str>,
+    expected_total: Option<u64>,
+    cookie_for: &dyn Fn(&str) -> Option<String>,
+    referer: Option<&str>,
+    should_stop: &dyn Fn() -> bool,
+    sink: &mut dyn FnMut(&[u8]) -> Result<(), String>,
+    extra_headers: &[(String, String)],
+    allowed_hosts: Option<&[&str]>,
+) -> Result<FetchOutcome, FetchError> {
+    validate_extra_headers(extra_headers)?;
+    if let Some(allowed) = allowed_hosts {
+        validate_allowed_hop(url, allowed)?;
+    }
     let session = open_session()?;
     // If-Range scoping compares the full origin tuple (scheme,
     // host, port).
@@ -1060,6 +1185,14 @@ pub fn fetch_range(
         let Some(current_parts) = split_url(&current) else {
             return Err(FetchError::Failed("unsupported URL".to_string()));
         };
+        // Allowlisted fetch: every hop is judged before
+        // its request is made (the first hop was already
+        // judged above; redirect targets are judged
+        // here, so a refused target is never requested
+        // and its body never read).
+        if let Some(allowed) = allowed_hosts {
+            validate_allowed_hop(&current, allowed)?;
+        }
         let same_origin = match (&origin, &current_parts) {
             (Some((o_secure, o_host, o_port, _)), (secure, host, port, _)) => {
                 secure == o_secure && port == o_port && host.eq_ignore_ascii_case(o_host)
@@ -1071,7 +1204,13 @@ pub fn fetch_range(
         } else {
             None
         };
-        let headers = hop_headers(cookie_for, referer, &current, range, if_range_here);
+        let mut headers = if allowed_hosts.is_some() {
+            // Allowlisted: no Cookie, no Referer, ever.
+            hop_headers(&|_| None, None, &current, range, if_range_here)
+        } else {
+            hop_headers(cookie_for, referer, &current, range, if_range_here)
+        };
+        headers.extend(extra_headers.iter().cloned());
         let resp = open_request(
             &session,
             "GET",
@@ -1134,8 +1273,35 @@ pub fn probe(
 }
 
 #[cfg(not(windows))]
+#[allow(clippy::too_many_arguments)]
 pub fn fetch_range(
-    _url: &str,
+    url: &str,
+    range: Option<(u64, u64)>,
+    if_range: Option<&str>,
+    expected_total: Option<u64>,
+    cookie_for: &dyn Fn(&str) -> Option<String>,
+    referer: Option<&str>,
+    should_stop: &dyn Fn() -> bool,
+    sink: &mut dyn FnMut(&[u8]) -> Result<(), String>,
+) -> Result<FetchOutcome, FetchError> {
+    fetch_range_ex(
+        url,
+        range,
+        if_range,
+        expected_total,
+        cookie_for,
+        referer,
+        should_stop,
+        sink,
+        &[],
+        None,
+    )
+}
+
+#[cfg(not(windows))]
+#[allow(clippy::too_many_arguments)]
+pub fn fetch_range_ex(
+    url: &str,
     _range: Option<(u64, u64)>,
     _if_range: Option<&str>,
     _expected_total: Option<u64>,
@@ -1143,7 +1309,16 @@ pub fn fetch_range(
     _referer: Option<&str>,
     _should_stop: &dyn Fn() -> bool,
     _sink: &mut dyn FnMut(&[u8]) -> Result<(), String>,
+    extra_headers: &[(String, String)],
+    allowed_hosts: Option<&[&str]>,
 ) -> Result<FetchOutcome, FetchError> {
+    // Stub parity: the same pure refusals run before the
+    // platform answer, so a refused hop or credential
+    // header fails identically on every host.
+    validate_extra_headers(extra_headers)?;
+    if let Some(allowed) = allowed_hosts {
+        validate_allowed_hop(url, allowed)?;
+    }
     Err(FetchError::Failed(
         "winhttp transport unavailable on this platform".to_string(),
     ))
@@ -1151,7 +1326,10 @@ pub fn fetch_range(
 
 #[cfg(test)]
 mod tests {
-    use super::{origin_form, resolve_redirect, scoped_referer, split_url};
+    use super::{
+        origin_form, resolve_redirect, scoped_referer, split_url, validate_allowed_hop,
+        validate_extra_headers,
+    };
 
     #[test]
     fn resolve_redirect_preserves_query_urls_and_rejects_non_http_schemes() {
@@ -1233,5 +1411,66 @@ mod tests {
         );
         // An unparseable referer is omitted, never sent raw.
         assert_eq!(scoped_referer("not a url", "https://x.test/"), None);
+    }
+
+    #[test]
+    fn allowed_hop_requires_https_443_exact_host_no_userinfo() {
+        let allowed = ["api.example.com", "cdn.example.net"];
+        for ok in [
+            "https://api.example.com/repos/x/releases/latest",
+            "https://API.EXAMPLE.COM/repos/x",
+            "https://api.example.com:443/repos/x",
+            "HTTPS://cdn.example.net/asset.zip?sig=a@b",
+        ] {
+            assert!(validate_allowed_hop(ok, &allowed).is_ok(), "allow {ok}");
+        }
+        for refused in [
+            "http://api.example.com/repos/x",
+            "https://api.example.com:8443/repos/x",
+            "https://evil.example/repos/x",
+            "https://api.example.com.evil.example/repos/x",
+            "https://sub.api.example.com/repos/x",
+            "https://api.example.com./repos/x",
+            "https://user@api.example.com/repos/x",
+            "https://user:pass@api.example.com/repos/x",
+            "//api.example.com/repos/x",
+            "ftp://api.example.com/repos/x",
+            "https://127.0.0.1/repos/x",
+        ] {
+            assert!(
+                validate_allowed_hop(refused, &allowed).is_err(),
+                "refuse {refused}"
+            );
+        }
+        // An empty allowlist allows nothing.
+        assert!(validate_allowed_hop("https://api.example.com/x", &[]).is_err());
+    }
+
+    #[test]
+    fn extra_headers_refuse_credentials_and_smuggling() {
+        let ok = vec![
+            ("Accept".to_string(), "application/json".to_string()),
+            ("X-GitHub-Api-Version".to_string(), "2022-11-28".to_string()),
+        ];
+        assert!(validate_extra_headers(&ok).is_ok());
+        assert!(validate_extra_headers(&[]).is_ok());
+        for name in [
+            "Cookie",
+            "cookie",
+            "Authorization",
+            "AUTHORIZATION",
+            "Proxy-Authorization",
+            "Set-Cookie",
+        ] {
+            let headers = vec![(name.to_string(), "x".to_string())];
+            assert!(validate_extra_headers(&headers).is_err(), "refuse {name}");
+        }
+        for headers in [
+            vec![("Accept".to_string(), "a\r\nCookie: x".to_string())],
+            vec![("Accept: x".to_string(), "y".to_string())],
+            vec![(String::new(), "y".to_string())],
+        ] {
+            assert!(validate_extra_headers(&headers).is_err());
+        }
     }
 }

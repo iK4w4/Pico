@@ -3,8 +3,8 @@
    into each page's single inline <script> at assembly, next to
    the shared CSS. It carries the pieces every internal page
    needs exactly once: the IPC post helper, the theme entry
-   point, the byte/duration formatters, and the favicon attach
-   helper. The chrome document does NOT load it (the chrome has
+   point, the byte/duration formatters, the favicon attach
+   helper, and the search-box keys. The chrome document does NOT load it (the chrome has
    its own command senders), and DlRows keeps its own guarded
    formatter copies: DlRows is spliced into the chrome as well,
    where this runtime never loads, and its formatters return ""
@@ -151,4 +151,71 @@ function attachIcon(slot, v) {
   img.src = uri;
   img.addEventListener("error", function () { img.remove(); });
   slot.appendChild(img);
+}
+
+/* Search-box keys for Pico's own pages: "/" jumps to the page's
+   search box from anywhere on the page (unless the user is
+   already typing in a field), and Esc inside the box clears it
+   and hands focus back to the page. The clear goes through a
+   real input event, so each page's own filter runs exactly as
+   if the text had been deleted by hand. */
+function bindSearchKeys(input) {
+  if (!input) return;
+  document.addEventListener("keydown", function (ev) {
+    if (ev.key !== "/" || ev.ctrlKey || ev.metaKey || ev.altKey) return;
+    var t = ev.target;
+    var tag = t && t.tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" ||
+        (t && t.isContentEditable)) return;
+    ev.preventDefault();
+    input.focus();
+    input.select();
+  });
+  input.addEventListener("keydown", function (ev) {
+    if (ev.key !== "Escape") return;
+    ev.preventDefault();
+    if (input.value !== "") {
+      input.value = "";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    input.blur();
+  });
+}
+
+/* Search-count announcements for assistive technology: the
+   count lines update visually as the user types, which a
+   screen reader never hears. Each page carries an empty
+   role="status" region in its initial markup (a region added
+   together with its message is not announced), and this
+   helper speaks the count into it once typing pauses —
+   never per keystroke. The same message twice is spoken
+   once, so a page that re-renders on a timer (downloads
+   progress) neither spams nor keeps pushing the pause back;
+   an empty message cancels any pending announcement and
+   clears the region. A trailing no-break space alternates
+   so a repeated count still counts as a change. */
+var _announceTimer = null;
+var _announcePending = "";
+var _announceLast = "";
+var _announceBump = false;
+function announceCount(el, message) {
+  if (!el) return;
+  if (!message) {
+    if (_announceTimer !== null) clearTimeout(_announceTimer);
+    _announceTimer = null;
+    _announcePending = "";
+    _announceLast = "";
+    el.textContent = "";
+    return;
+  }
+  if (message === _announcePending || message === _announceLast) return;
+  if (_announceTimer !== null) clearTimeout(_announceTimer);
+  _announcePending = message;
+  _announceTimer = setTimeout(function () {
+    _announceTimer = null;
+    _announcePending = "";
+    _announceLast = message;
+    _announceBump = !_announceBump;
+    el.textContent = _announceBump ? message : message + "\u00a0";
+  }, 1000);
 }

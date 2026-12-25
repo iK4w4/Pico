@@ -617,12 +617,6 @@ impl PendingVisit {
         }
     }
 
-    /// Has a verdict already proved navigation `nav_id`
-    /// displayed no page?
-    pub fn has_failed_verdict(&self, nav_id: u64) -> bool {
-        self.failed_verdicts.contains(&nav_id)
-    }
-
     /// A repeat `nav_id` replaces its URL in place (same queue
     /// position). When the queue exceeds
     /// [`MAX_PENDING_VISITS`], the OLDEST candidate is evicted
@@ -705,11 +699,16 @@ impl PendingVisit {
     }
 }
 
-/// Case-insensitive substring match of an ALREADY-LOWERCASED
-/// query (`q`, produced once per search by the caller) against
-/// a record's title, URL, and host. An empty query matches
-/// everything (the dropdown's "just focused" shape and the
-/// history page's unfiltered list both rely on it).
+/// Case-insensitive match of an ALREADY-LOWERCASED query
+/// (`q`, produced once per search by the caller) against a
+/// record's title, URL, and host. Every whitespace-separated
+/// term must appear somewhere across the three fields, so
+/// "pico github" finds a page whose title says one word and
+/// whose host says the other, in either order; a single term
+/// is the plain substring match it always was. An empty (or
+/// all-whitespace) query matches everything (the dropdown's
+/// "just focused" shape and the history page's unfiltered
+/// list both rely on it).
 ///
 /// The query lowercase is now hoisted to the two call sites
 /// (computed once per search, not once per entry); the three
@@ -727,10 +726,11 @@ impl PendingVisit {
 // scratch's differential test pins against.
 #[allow(dead_code)]
 fn matches_query(q: &str, title: &str, url: &str) -> bool {
-    if q.is_empty() {
-        return true;
-    }
-    title.to_lowercase().contains(q) || url.to_lowercase().contains(q) || host_of(url).contains(q)
+    let title_l = title.to_lowercase();
+    let url_l = url.to_lowercase();
+    let host = host_of(url);
+    q.split_whitespace()
+        .all(|term| title_l.contains(term) || url_l.contains(term) || host.contains(term))
 }
 
 /// The scratch lives only for the duration of one
@@ -743,18 +743,81 @@ struct QueryScratch {
 }
 
 fn query_scratch(title: &str, url: &str) -> QueryScratch {
-    QueryScratch {
-        title_l: title.to_lowercase(),
-        url_l: url.to_lowercase(),
-        host: host_of(url),
+    let mut scratch = QueryScratch {
+        title_l: String::new(),
+        url_l: String::new(),
+        host: String::new(),
+    };
+    scratch.fill(title, url);
+    scratch
+}
+
+impl QueryScratch {
+    /// Refill for the next entry, reusing the buffers:
+    /// at the store caps a keystroke scans 3000 entries,
+    /// and fresh lowercase allocations per entry were
+    /// most of the scan's cost.
+    fn fill(&mut self, title: &str, url: &str) {
+        fill_lower(&mut self.title_l, title);
+        fill_lower(&mut self.url_l, url);
+        // For an ASCII http(s) URL with a plain host,
+        // the host is an ASCII-lowercased substring of
+        // the URL, so `host.contains(term)` can never
+        // match anything `url_l.contains(term)` missed
+        // — computing it (the scan's biggest cost) is
+        // redundant. IPv6 hosts are canonicalized, file
+        // URLs name the file, and non-ASCII hosts fold
+        // differently, so those keep the real host.
+        if host_is_url_substring(url) {
+            self.host.clear();
+        } else {
+            self.host = host_of(url);
+        }
     }
 }
 
-fn matches_scratch(q: &str, s: &QueryScratch) -> bool {
-    if q.is_empty() {
-        return true;
+fn fill_lower(buf: &mut String, text: &str) {
+    buf.clear();
+    if text.is_ascii() {
+        // `to_lowercase` on ASCII is ASCII lowercase.
+        buf.push_str(text);
+        buf.make_ascii_lowercase();
+    } else {
+        // Full Unicode folding exactly as `to_lowercase`
+        // does it — context-sensitive (Greek final
+        // sigma), so per-char folding would diverge.
+        buf.push_str(&text.to_lowercase());
     }
-    s.title_l.contains(q) || s.url_l.contains(q) || s.host.contains(q)
+}
+
+fn host_is_url_substring(url: &str) -> bool {
+    if !url.is_ascii() {
+        return false;
+    }
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    !host_port.starts_with('[')
+}
+
+/// Test-only form: the differential test pins the
+/// scratch against `matches_query` through this.
+#[cfg(test)]
+fn matches_scratch(q: &str, s: &QueryScratch) -> bool {
+    q.split_whitespace()
+        .all(|term| s.title_l.contains(term) || s.url_l.contains(term) || s.host.contains(term))
+}
+
+fn matches_terms(terms: &[&str], s: &QueryScratch) -> bool {
+    terms
+        .iter()
+        .all(|term| s.title_l.contains(term) || s.url_l.contains(term) || s.host.contains(term))
 }
 
 /// ```text
@@ -889,7 +952,12 @@ impl NavStore {
                 continue;
             }
             let key = canonical_nav_key(&b.url);
-            if let Some(&at) = tombstone_at.get(tombstone_key_hash(&key).as_str()) {
+            // Hashing every key when no tombstone exists
+            // was pure waste at the caps; skip it.
+            if let Some(&at) = (!tombstone_at.is_empty())
+                .then(|| tombstone_at.get(tombstone_key_hash(&key).as_str()))
+                .flatten()
+            {
                 if b.added_at.min(now_ms) <= at {
                     continue;
                 }
@@ -941,7 +1009,10 @@ impl NavStore {
                 continue;
             }
             let key = canonical_nav_key(&e.url);
-            if let Some(&at) = tombstone_at.get(tombstone_key_hash(&key).as_str()) {
+            if let Some(&at) = (!tombstone_at.is_empty())
+                .then(|| tombstone_at.get(tombstone_key_hash(&key).as_str()))
+                .flatten()
+            {
                 if e.last_visited <= at {
                     continue;
                 }
@@ -1234,16 +1305,6 @@ impl NavStore {
         self.record_visit_inner(url, title, now_ms, typed, verdict, false)
     }
 
-    /// A verdict-less FLUSH record (tab close, app
-    /// close, next-navigation CommitStart). Unlike a
-    /// verdict-confirmed record, a flush record must respect the
-    /// `history_cleared_at` watermark: when the caller knows the
-    /// visit began at or before the clear (`began_at_ms`), a
-    /// flush landing after the clear must not resurrect it.
-    pub fn record_visit_flush(&mut self, url: &str, title: &str, now_ms: u64, typed: bool) -> bool {
-        self.record_visit_inner(url, title, now_ms, typed, None, true)
-    }
-
     /// May a flush-originated record for a visit that
     /// STARTED at `began_at_ms` be recorded, given the clear
     /// watermark? A visit that began at or before the last
@@ -1427,12 +1488,17 @@ impl NavStore {
     /// most-recent-first.
     pub fn search_history(&self, query: &str) -> Vec<HistoryEntry> {
         let q = query.trim().to_lowercase();
-        // One scratch per entry per pass.
-        self.history
-            .iter()
-            .filter(|e| matches_scratch(&q, &query_scratch(&e.title, &e.url)))
-            .cloned()
-            .collect()
+        let terms: Vec<&str> = q.split_whitespace().collect();
+        // One scratch, refilled per entry.
+        let mut scratch = query_scratch("", "");
+        let mut out = Vec::new();
+        for e in &self.history {
+            scratch.fill(&e.title, &e.url);
+            if matches_terms(&terms, &scratch) {
+                out.push(e.clone());
+            }
+        }
+        out
     }
 
     // -- suggestions -------------------------------------------------
@@ -1447,13 +1513,15 @@ impl NavStore {
     /// it is not data, the chrome appends it itself.
     pub fn suggestions(&self, query: &str, now_ms: u64, limit: usize) -> Vec<Suggestion> {
         let q = query.trim().to_lowercase();
+        let terms: Vec<&str> = q.split_whitespace().collect();
+        let mut scratch = query_scratch("", "");
         let mut out: Vec<Suggestion> = Vec::new();
         for b in &self.bookmarks {
             if out.len() >= limit {
                 return out;
             }
-            // Scratch built once per entry.
-            if matches_scratch(&q, &query_scratch(&b.title, &b.url)) {
+            scratch.fill(&b.title, &b.url);
+            if matches_terms(&terms, &scratch) {
                 out.push(Suggestion {
                     url: b.url.clone(),
                     title: b.title.clone(),
@@ -1473,16 +1541,20 @@ impl NavStore {
         // scores are then precomputed ONCE per surviving entry
         // and carried into the sort, instead of being
         // recomputed on both sides of every comparison.
-        let mut hist: Vec<(&HistoryEntry, u64)> = self
-            .history
-            .iter()
-            .filter(|e| !e.unproven)
-            .filter(|e| matches_scratch(&q, &query_scratch(&e.title, &e.url)))
-            .filter(|e| {
-                bookmark_keys.is_empty() || !bookmark_keys.contains(&canonical_nav_key(&e.url))
-            })
-            .map(|e| (e, frecency_score(e, now_ms)))
-            .collect();
+        let mut hist: Vec<(&HistoryEntry, u64)> = Vec::new();
+        for e in &self.history {
+            if e.unproven {
+                continue;
+            }
+            scratch.fill(&e.title, &e.url);
+            if !matches_terms(&terms, &scratch) {
+                continue;
+            }
+            if !bookmark_keys.is_empty() && bookmark_keys.contains(&canonical_nav_key(&e.url)) {
+                continue;
+            }
+            hist.push((e, frecency_score(e, now_ms)));
+        }
         hist.sort_by(|(a, a_score), (b, b_score)| {
             // The comparator principle —
             // has-been-typed beats never-typed, ahead of
@@ -1641,7 +1713,15 @@ fn temp_siblings(path: &Path) -> Vec<PathBuf> {
         for entry in entries.flatten() {
             let p = entry.path();
             let fname = entry.file_name().to_string_lossy().into_owned();
-            if fname.starts_with(&prefix) && fname.ends_with(".tmp") {
+            // Digits-only pid segment: `nav.json.<pid>.tmp`
+            // is the only shape a save writes, so a planted
+            // `nav.json.evil.tmp` is never a recovery source.
+            let pid_segment = fname
+                .strip_prefix(&prefix)
+                .and_then(|rest| rest.strip_suffix(".tmp"));
+            if pid_segment
+                .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
+            {
                 let mtime = entry
                     .metadata()
                     .and_then(|m| m.modified())
@@ -1685,10 +1765,36 @@ fn clean_stale_temps(path: &Path, now_ms: u64) {
 /// bound the main load does, so a huge planted or
 /// crashed temp is never read whole into memory.
 fn recover_from_temp(path: &Path, now_ms: u64) -> Option<NavStore> {
+    // A temp older than the main file predates the last
+    // good save: promoting it would resurrect whatever
+    // the user cleared since. Only a temp at least as
+    // new as the main file can be an interrupted save
+    // of newer state. (Main missing: the temp is the
+    // only copy, whatever its age.)
+    // The corrupt main may already sit quarantined as
+    // `<name>.corrupt` (rename keeps its mtime), so both
+    // names witness the last good save's age.
+    let corrupt = path.with_file_name(format!(
+        "{}.corrupt",
+        path.file_name().map_or_else(
+            || "nav.json".to_string(),
+            |n| n.to_string_lossy().into_owned()
+        )
+    ));
+    let main_mtime = std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .or_else(|| std::fs::metadata(&corrupt).and_then(|m| m.modified()).ok());
     for temp in temp_siblings(path) {
         match std::fs::metadata(&temp) {
             Ok(meta) if meta.len() > MAX_NAV_BYTES => continue,
-            Ok(_) => {}
+            Ok(meta) => {
+                if let (Some(main), Ok(temp_mtime)) = (main_mtime, meta.modified()) {
+                    if temp_mtime < main {
+                        continue;
+                    }
+                }
+            }
             Err(_) => continue,
         }
         let Ok(text) = std::fs::read_to_string(&temp) else {
@@ -1898,14 +2004,16 @@ pub fn merge_nav_stores(ours: &NavStore, disk: &NavStore) -> NavStore {
     out.history.retain(|e| {
         e.last_visited > cleared_at
             && !in_cleared_range(&out.history_cleared_ranges, e.last_visited)
-            && tombstone_at
-                .get(tombstone_key_hash(&canonical_nav_key(&e.url)).as_str())
-                .is_none_or(|&at| e.last_visited > at)
+            && (tombstone_at.is_empty()
+                || tombstone_at
+                    .get(tombstone_key_hash(&canonical_nav_key(&e.url)).as_str())
+                    .is_none_or(|&at| e.last_visited > at))
     });
     out.bookmarks.retain(|b| {
-        tombstone_at
-            .get(tombstone_key_hash(&canonical_nav_key(&b.url)).as_str())
-            .is_none_or(|&at| b.added_at > at)
+        tombstone_at.is_empty()
+            || tombstone_at
+                .get(tombstone_key_hash(&canonical_nav_key(&b.url)).as_str())
+                .is_none_or(|&at| b.added_at > at)
     });
     out
 }
@@ -2436,6 +2544,21 @@ mod tests {
     }
 
     #[test]
+    fn multi_word_search_matches_terms_across_title_and_url() {
+        // Every term must land somewhere across title, URL, and
+        // host, in any order — "beta example.org" finds the page
+        // whose title carries one word and whose host the other,
+        // where the exact phrase appears in neither field.
+        let s = store_with_visits();
+        assert_eq!(s.search_history("beta example.org").len(), 1);
+        assert_eq!(s.search_history("example.org beta").len(), 1);
+        assert_eq!(s.suggestions("alpha example.com", NOW, 8).len(), 1);
+        // One unmatched term sinks the whole query.
+        assert!(s.search_history("beta nope").is_empty());
+        assert!(s.suggestions("alpha nope", NOW, 8).is_empty());
+    }
+
+    #[test]
     fn scratch_matcher_matches_reference_verdicts() {
         // The scratch matcher must agree with the original
         // per-entry matcher on every shape, including the
@@ -2450,6 +2573,11 @@ mod tests {
             ("log", "ΛΟΓΟΣ", "https://example.com/"),
             ("file", "x", "file:///C:/dev/page.html"),
             ("page.html", "x", "file:///C:/dev/page.html"),
+            ("alpha example", "Alpha Page", "https://example.com/a"),
+            ("example alpha", "Alpha Page", "https://example.com/a"),
+            ("alpha beta", "Alpha Page", "https://example.com/a"),
+            ("  alpha   page  ", "Alpha Page", "https://example.com/a"),
+            ("   ", "anything", "https://example.com/"),
         ];
         for (q, title, url) in cases {
             let scratch = query_scratch(title, url);

@@ -330,9 +330,41 @@ fn tab_and_tool_commands_parse() {
         ("teleport", Command::Teleport),
         ("teleport_close", Command::TeleportClose),
         ("teleport_copy", Command::TeleportCopy),
+        ("help_open", Command::HelpOpen),
+        ("help_close", Command::HelpClose),
+        ("diagnostics_copy", Command::DiagnosticsCopy),
     ] {
         let env = parse_command(&cmd_json(wire)).expect(wire);
         assert_eq!(env.cmd, want, "{wire}");
+    }
+}
+
+#[test]
+fn update_commands_parse_and_carry_no_payload() {
+    // The wire names the chrome page emits for updates.
+    for (wire, want) in [
+        ("update_check", Command::UpdateCheck),
+        ("update_install", Command::UpdateInstall),
+        ("update_restart", Command::UpdateRestart),
+        ("update_dismiss", Command::UpdateDismiss),
+        ("update_auto_toggle", Command::UpdateAutoToggle),
+        ("update_open", Command::UpdateOpen),
+        ("update_close", Command::UpdateClose),
+        ("update_cancel", Command::UpdateCancel),
+        ("update_view_release", Command::UpdateViewRelease),
+    ] {
+        let env = parse_command(&cmd_json(wire)).expect(wire);
+        assert_eq!(env.cmd, want, "{wire}");
+        // No URL, version or hash may ride an update verb:
+        // the app holds the release, the chrome only names
+        // the action.
+        for field in ["url", "version", "sha256", "text", "id"] {
+            let body = format!(r#"{{"v":1,"boot":"b","req":1,"t":"{wire}","{field}":"x"}}"#);
+            assert!(
+                parse_command(&body).is_err(),
+                "{wire} with a {field} field must be rejected"
+            );
+        }
     }
 }
 

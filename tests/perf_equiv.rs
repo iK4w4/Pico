@@ -256,13 +256,12 @@ fn merge_ref(ours: &NavStore, disk: &NavStore) -> NavStore {
 }
 
 fn matches_ref(query: &str, title: &str, url: &str) -> bool {
-    if query.is_empty() {
-        return true;
-    }
     let q = query.to_lowercase();
-    title.to_lowercase().contains(&q)
-        || url.to_lowercase().contains(&q)
-        || host_of(url).contains(&q)
+    let title_l = title.to_lowercase();
+    let url_l = url.to_lowercase();
+    let host = host_of(url);
+    q.split_whitespace()
+        .all(|term| title_l.contains(term) || url_l.contains(term) || host.contains(term))
 }
 
 fn suggestions_ref(store: &NavStore, query: &str, now_ms: u64, limit: usize) -> Vec<Suggestion> {
@@ -422,6 +421,9 @@ const QUERY_POOL: &[&str] = &[
     "articles/1",
     ".example.org/",
     "zzz-no-match",
+    "example articles",
+    "articles example",
+    "example zzz-no-match",
     "🎉",
     "c:/dev",
     "page.html",

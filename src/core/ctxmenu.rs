@@ -8,7 +8,7 @@
 //! none of its verbs route through the shell. So the content
 //! WebView's stock menu is suppressed in the app layer and
 //! this module decides, purely, what Pico's menu contains:
-//! a fixed table of fourteen ids ([`CTX_IDS`]), fixed labels
+//! a fixed table of ids ([`CTX_IDS`]), fixed labels
 //! and shortcuts, and groups that appear only when the right-
 //! click target carries what they act on. There are simply
 //! no other ids in the table, so the model is incapable of
@@ -98,7 +98,7 @@ impl CtxItem {
     }
 }
 
-/// The fourteen ids Pico's context menu can ever emit, in
+/// The ids Pico's context menu can ever emit, in
 /// menu order. This is also the parse whitelist for the
 /// `ctx_pick` IPC command (`core::ipc` validates against
 /// it): a pick naming anything else — a stock-menu verb, a
@@ -110,6 +110,7 @@ pub const CTX_IDS: &[&str] = &[
     "open_link",
     "open_link_background",
     "copy_link",
+    "copy_clean_link",
     "download_link",
     "bookmark_link",
     "open_image",
@@ -126,6 +127,7 @@ pub const CTX_IDS: &[&str] = &[
     "media_pip",
     "save_media",
     "copy_page_url",
+    "copy_clean_page_url",
     "view_source",
     "print_page",
     "screenshot_page",
@@ -145,6 +147,7 @@ fn label_shortcut(id: &str) -> (&'static str, Option<&'static str>) {
         "open_link" => ("Open Link in New Tab", None),
         "open_link_background" => ("Open Link in Background Tab", None),
         "copy_link" => ("Copy Link", None),
+        "copy_clean_link" => ("Copy Clean Link", None),
         "download_link" => ("Download Link", None),
         "bookmark_link" => ("Bookmark Link", None),
         "open_image" => ("Open Image in New Tab", None),
@@ -161,6 +164,7 @@ fn label_shortcut(id: &str) -> (&'static str, Option<&'static str>) {
         "media_pip" => ("Picture in Picture", None),
         "save_media" => ("Save Media As", None),
         "copy_page_url" => ("Copy Page Address", None),
+        "copy_clean_page_url" => ("Copy Clean Page Address", None),
         "view_source" => ("View Page Source", Some("Ctrl+U")),
         "print_page" => ("Print", Some("Ctrl+P")),
         "screenshot_page" => ("Screenshot Page", Some("Ctrl+Shift+S")),
@@ -190,6 +194,178 @@ fn item(id: &'static str, enabled: bool) -> CtxItem {
 /// group gates below all use this one test.
 fn present(url: &Option<String>) -> bool {
     url.as_deref().is_some_and(|u| !u.trim().is_empty())
+}
+
+/// Query-parameter names that exist only to track where a
+/// click came from. Deliberately a short, well-known set:
+/// a parameter a page might actually need (`v`, `q`, `t`,
+/// `ref`, a signed link's token) is never on it, so a
+/// cleaned link still opens the same page.
+const TRACKING_PARAMS: &[&str] = &[
+    "fbclid",
+    "gclid",
+    "dclid",
+    "gclsrc",
+    "gad_source",
+    "gbraid",
+    "wbraid",
+    "srsltid",
+    "_gl",
+    "msclkid",
+    "twclid",
+    "ttclid",
+    "li_fat_id",
+    "sccid",
+    "rdt_cid",
+    "epik",
+    "ysclid",
+    "vero_id",
+    "hsctatracking",
+    "igsh",
+    "igshid",
+    "mc_eid",
+    "mc_cid",
+    "mkt_tok",
+    "_hsenc",
+    "_hsmi",
+    "__hstc",
+    "__hssc",
+    "__hsfp",
+    "wickedid",
+    "yclid",
+    "rb_clickid",
+    "s_cid",
+    "__s",
+    "_openstat",
+    "oly_enc_id",
+    "oly_anon_id",
+    "ss_email_id",
+    "ef_id",
+    "s_kwcid",
+    "mkwid",
+    "pcrid",
+    "gdfms",
+    "gdftrk",
+    "gdffi",
+    "trk_contact",
+    "trk_msg",
+    "trk_module",
+    "trk_sid",
+];
+
+/// Tracking-parameter name families, matched by prefix.
+/// `mtm_` is the current spelling of the campaign family
+/// the older `pk_` / `piwik_` / `matomo_` prefixes cover.
+const TRACKING_PREFIXES: &[&str] = &["utm_", "pk_", "piwik_", "matomo_", "mtm_", "hsa_"];
+
+/// Is this query-parameter name (percent-decoded, lowercased
+/// by the caller) a known tracking parameter?
+fn is_tracking_param(name: &str) -> bool {
+    TRACKING_PARAMS.contains(&name) || TRACKING_PREFIXES.iter().any(|p| name.starts_with(p))
+}
+
+/// The name half of one `name=value` query segment,
+/// percent-decoded where the escapes are plain ASCII and
+/// lowercased, for tracking-name matching only. The segment
+/// itself is never rewritten — kept parameters stay
+/// byte-for-byte as the page wrote them.
+fn param_name_key(segment: &str) -> String {
+    let raw = segment.split('=').next().unwrap_or("");
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = |b: u8| -> Option<u8> {
+                match b {
+                    b'0'..=b'9' => Some(b - b'0'),
+                    b'a'..=b'f' => Some(b - b'a' + 10),
+                    b'A'..=b'F' => Some(b - b'A' + 10),
+                    _ => None,
+                }
+            };
+            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                let byte = hi * 16 + lo;
+                if byte.is_ascii() {
+                    out.push((byte as char).to_ascii_lowercase());
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push((bytes[i] as char).to_ascii_lowercase());
+        i += 1;
+    }
+    out
+}
+
+/// A shareable form of an http(s) link: known tracking
+/// parameters removed and any userinfo (credentials) in
+/// the authority dropped. Everything else — scheme, host,
+/// port, path, the parameters that stay, the fragment —
+/// is preserved byte-for-byte, in order. A link with
+/// nothing to remove, a non-http(s) link, and anything
+/// malformed come back exactly as given, so callers can
+/// offer the clean copy only when it differs.
+pub fn clean_link(url: &str) -> String {
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return url.to_string();
+    }
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_string();
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return url.to_string();
+    }
+    let auth_len = rest
+        .find(|c| ['/', '?', '#'].contains(&c))
+        .unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(auth_len);
+    if authority.is_empty() {
+        return url.to_string();
+    }
+    let mut changed = false;
+    let authority = match authority.rfind('@') {
+        Some(at) => {
+            changed = true;
+            &authority[at + 1..]
+        }
+        None => authority,
+    };
+    if authority.is_empty() {
+        return url.to_string();
+    }
+    let (before_frag, fragment) = match tail.find('#') {
+        Some(i) => (&tail[..i], &tail[i..]),
+        None => (tail, ""),
+    };
+    let (path, query) = match before_frag.find('?') {
+        Some(i) => (&before_frag[..i], Some(&before_frag[i + 1..])),
+        None => (before_frag, None),
+    };
+    let kept: Vec<&str> = match query {
+        Some(q) => q
+            .split('&')
+            .filter(|seg| {
+                let keep = !is_tracking_param(&param_name_key(seg));
+                if !keep {
+                    changed = true;
+                }
+                keep
+            })
+            .collect(),
+        None => Vec::new(),
+    };
+    if !changed {
+        return url.to_string();
+    }
+    let mut out = format!("{scheme}://{authority}{path}");
+    if kept.iter().any(|seg| !seg.is_empty()) {
+        out.push('?');
+        out.push_str(&kept.join("&"));
+    }
+    out.push_str(fragment);
+    out
 }
 
 /// The pure item model for one right-click: the ordered rows
@@ -233,13 +409,22 @@ pub fn menu_items(target: &CtxTarget, can_back: bool, can_forward: bool) -> Vec<
         groups.push(media);
     } else {
         if present(&target.link_url) {
-            groups.push(vec![
+            let mut link = vec![
                 item("open_link", true),
                 item("open_link_background", true),
                 item("copy_link", true),
-                item("download_link", true),
-                item("bookmark_link", true),
-            ]);
+            ];
+            // The clean copy is offered only when cleaning
+            // would actually change the link — a row that
+            // copies the same text as Copy Link is noise.
+            if let Some(u) = &target.link_url {
+                if clean_link(u) != *u {
+                    link.push(item("copy_clean_link", true));
+                }
+            }
+            link.push(item("download_link", true));
+            link.push(item("bookmark_link", true));
+            groups.push(link);
         }
         if target.kind == CtxKind::Image && present(&target.source_url) {
             groups.push(vec![
@@ -259,13 +444,17 @@ pub fn menu_items(target: &CtxTarget, can_back: bool, can_forward: bool) -> Vec<
             groups.push(vec![item("copy", true), item("search_selection", true)]);
         }
     }
-    groups.push(vec![
-        item("copy_page_url", true),
+    let mut page = vec![item("copy_page_url", true)];
+    if clean_link(&target.page_url) != target.page_url {
+        page.push(item("copy_clean_page_url", true));
+    }
+    page.extend([
         item("view_source", true),
         item("print_page", true),
         item("screenshot_page", true),
         item("reader_mode", true),
     ]);
+    groups.push(page);
     let mut out = Vec::new();
     for (i, group) in groups.into_iter().enumerate() {
         if i > 0 {
@@ -737,8 +926,7 @@ mod tests {
 
     #[test]
     fn maximal_menu_stays_inside_the_whitelist() {
-        // Every group present at once: the full fourteen-id
-        // menu. Every emitted non-separator id is in CTX_IDS
+        // Every group present at once: the full menu. Every emitted non-separator id is in CTX_IDS
         // (there is no other id the model can produce), and
         // no label carries a stock-menu phrase.
         let mut t = base();
@@ -801,6 +989,86 @@ mod tests {
         for pair in items.windows(2) {
             assert!(!(pair[0].sep && pair[1].sep), "no double separators");
         }
+    }
+
+    #[test]
+    fn clean_link_strips_tracking_and_credentials_only() {
+        // Tracking parameters go; the page's own stay, in
+        // order, byte-for-byte, fragment included.
+        assert_eq!(
+            clean_link("https://example.com/watch?v=abc&utm_source=feed&t=42&fbclid=xyz#top"),
+            "https://example.com/watch?v=abc&t=42#top"
+        );
+        // Every parameter tracking: the bare address remains.
+        assert_eq!(
+            clean_link("https://example.com/post?utm_campaign=x&gclid=y"),
+            "https://example.com/post"
+        );
+        // Credentials in the authority never ride a share.
+        assert_eq!(
+            clean_link("https://user:pass@example.com/a?x=1"),
+            "https://example.com/a?x=1"
+        );
+        // Case and percent-escapes do not hide a tracker.
+        assert_eq!(
+            clean_link("https://example.com/?UTM_Source=x&utm%5Fmedium=y&keep=1"),
+            "https://example.com/?keep=1"
+        );
+        // The newer ad click ids go too, in whatever case
+        // the landing page spelled them; the page's own
+        // parameters stay.
+        assert_eq!(
+            clean_link(
+                "https://example.com/p?id=7&gbraid=a&wbraid=b&srsltid=c&_gl=d&ttclid=e\
+                 &li_fat_id=f&ScCid=g&rdt_cid=h&epik=i&ysclid=j&vero_id=k\
+                 &hsCtaTracking=l&igsh=m"
+            ),
+            "https://example.com/p?id=7"
+        );
+        // Email and ad click ids, and the current campaign
+        // prefix spelling, go the same way.
+        assert_eq!(
+            clean_link(
+                "https://example.com/p?id=7&mtm_campaign=spring&mtm_cid=a&ss_email_id=b\
+                 &ef_id=c&s_kwcid=d&mkwid=e&pcrid=f&gdfms=g&gdftrk=h&gdffi=i\
+                 &trk_contact=j&trk_msg=k&trk_module=l&trk_sid=m"
+            ),
+            "https://example.com/p?id=7"
+        );
+        // Nothing to remove: byte-for-byte the input, signed
+        // links and lookalike names included.
+        for url in [
+            "https://example.com/watch?v=abc&t=42",
+            "https://example.com/dl?token=abc&expires=9",
+            "https://example.com/?ref=main&utm=1",
+            "https://example.com/?mtm=1&trk=1&ef=1",
+            "mailto:someone@example.com?subject=hi&utm_source=x",
+            "not a url?utm_source=x",
+            "https://example.com/path#section?utm_source=x",
+        ] {
+            assert_eq!(clean_link(url), url, "{url} is already clean");
+        }
+    }
+
+    #[test]
+    fn clean_copy_rows_appear_only_when_cleaning_changes_the_link() {
+        let mut t = base();
+        t.page_url = "https://example.com/post?utm_source=feed".to_string();
+        t.link_url = Some("https://example.com/docs?gclid=abc&id=7".to_string());
+        let items = menu_items(&t, true, true);
+        let got = ids(&items);
+        let pos = |id: &str| got.iter().position(|i| *i == id).expect("row present");
+        assert_eq!(pos("copy_clean_link"), pos("copy_link") + 1);
+        assert_eq!(pos("copy_clean_page_url"), pos("copy_page_url") + 1);
+        assert_eq!(find(&items, "copy_clean_link").label, "Copy Clean Link");
+        assert_eq!(
+            find(&items, "copy_clean_page_url").label,
+            "Copy Clean Page Address"
+        );
+        // Clean links get no extra rows (the plain-page and
+        // link-group tests pin the full lists).
+        let items = menu_items(&base(), true, true);
+        assert!(!ids(&items).contains(&"copy_clean_page_url"));
     }
 
     // -------------------------------------------------------

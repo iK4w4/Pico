@@ -9,6 +9,7 @@
 
 html, body { height: 86px; overflow: hidden; user-select: none; background: transparent; }
 
+
 #shell { position: relative; height: 86px; }
 
 /* Row 1 (40): brand block · tab strip · window controls. The
@@ -78,8 +79,34 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
   flex: 1 1 auto; min-width: 0; height: 40px;
   display: flex; align-items: flex-end; gap: 6px;
   padding: 0 12px; overflow-x: auto; overflow-y: hidden; scrollbar-width: none;
+  /* The sticky new-tab button overlays the strip's right
+     edge; scroll padding keeps a scrolled-to tab (and its
+     close box) clear of it. */
+  scroll-padding-right: 42px;
 }
 #tabstrip::-webkit-scrollbar { display: none; }
+
+/* Every scroller in the chrome keeps its scroll to itself:
+   reaching the end of the tab strip, a panel or a list must
+   not chain into a navigation gesture — a sideways swipe
+   over the tabs is for the tabs, never back or forward, and
+   a pull over a panel never refreshes anything. Contain,
+   not none, so the scroller's own edge feedback stays. */
+#tabstrip, #suggest, #ppanel, #dl-list, #tpanel,
+#tabsearch-list, #help-list, #sitepanel {
+  overscroll-behavior: contain;
+}
+
+/* The vertical scrollers reserve their scrollbar's space on
+   both edges whether or not a bar is showing, so filtering
+   a list across the overflow line never narrows the rows
+   and jumps them sideways, and the padding stays symmetric
+   around the content either way. The tab strip scrolls
+   sideways with no bar at all, so it is not in this list. */
+#suggest, #ppanel, #dl-list, #tpanel,
+#tabsearch-list, #help-list, #sitepanel {
+  scrollbar-gutter: stable both-edges;
+}
 .tab {
   position: relative; z-index: 0; display: flex; align-items: center; gap: 6px;
   min-width: 100px; max-width: 200px; height: 34px; flex: 0 1 200px;
@@ -154,6 +181,9 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
   opacity: 0; transition: opacity 120ms ease, box-shadow 120ms ease, color 120ms ease;
 }
 .tab:hover .x, .tab:focus-visible .x, .tab[aria-selected="true"] .x { opacity: 1; }
+/* No hover to reveal it (touch): the close button stays
+   quietly visible, like the bookmark remove button. */
+@media (hover: none) { .tab .x { opacity: 0.55; } }
 .tab .x:hover { box-shadow: var(--neu-raised-sm); color: var(--text); }
 .tab .x:active { box-shadow: var(--neu-pressed); color: var(--text); }
 .tab.dragging { opacity: 0.5; }
@@ -430,7 +460,7 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
   padding: 0 8px; color: var(--text); font: inherit; font-size: 12px;
   min-width: 0; user-select: text;
 }
-#dl-add-url:focus-visible { box-shadow: var(--neu-inset), var(--neu-focus), var(--glow); }
+#dl-add-url:focus-visible { box-shadow: var(--neu-inset), var(--neu-focus-ring), var(--neu-focus), var(--glow); }
 #dl-add-btn {
   height: 30px; flex: none; padding: 4px 8px;
   border-radius: var(--r-md); font-size: 12px; font-weight: 600;
@@ -559,7 +589,7 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
   display: none; align-items: center; gap: 8px;
   background: var(--surface); border-radius: var(--r-lg);
   box-shadow: var(--neu-raised);
-  padding: 8px 12px; cursor: pointer;
+  padding: 8px 12px; cursor: pointer; text-align: left;
   font-size: 12px; line-height: 18px;
   transition: box-shadow 120ms ease;
 }
@@ -655,7 +685,7 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
   padding: 0 12px; color: var(--text); font: inherit; font-size: 12px;
   text-overflow: ellipsis; user-select: text;
 }
-#tpanel .tp-url:focus-visible { box-shadow: var(--neu-inset), var(--neu-focus), var(--glow); }
+#tpanel .tp-url:focus-visible { box-shadow: var(--neu-inset), var(--neu-focus-ring), var(--neu-focus), var(--glow); }
 #tpanel .tp-note { font-size: 11px; line-height: 1.5; color: var(--muted); }
 #tpanel .tp-copy {
   align-self: flex-start; padding: 6px 12px;
@@ -737,7 +767,7 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
   transition: box-shadow 120ms ease;
 }
 #find-input::placeholder { color: var(--faint); }
-#find-input:focus-visible { box-shadow: var(--neu-inset), var(--neu-focus), var(--glow); }
+#find-input:focus-visible { box-shadow: var(--neu-inset), var(--neu-focus-ring), var(--neu-focus), var(--glow); }
 #find-count {
   font-size: 11px; font-weight: 600; color: var(--muted);
   min-width: 58px; text-align: center; flex: none;
@@ -752,6 +782,8 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
 }
 .find-btn:hover { color: var(--text); box-shadow: var(--neu-raised-sm), var(--glow); }
 .find-btn:active { box-shadow: var(--neu-pressed); }
+#find-case { font-size: 12px; font-weight: 600; }
+#find-case[aria-pressed="true"] { color: var(--accent); box-shadow: var(--neu-pressed); }
 #tabsearch {
   position: fixed; top: 80px; left: 50%; transform: translateX(-50%); z-index: 7;
   display: none; flex-direction: column; gap: 8px;
@@ -767,16 +799,16 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
   border-radius: var(--r-pill); padding: 0 12px;
   transition: box-shadow 120ms ease;
 }
-.ts-search:focus-within { box-shadow: var(--neu-inset), var(--neu-focus), var(--glow); }
+.ts-search:focus-within { box-shadow: var(--neu-inset), var(--neu-focus-ring), var(--neu-focus), var(--glow); }
 .ts-search svg.ic { color: var(--faint); }
-#tabsearch-input {
+#tabsearch-input, #help-search-input {
   flex: 1; min-width: 0; height: 34px; padding: 0;
   border: none; background: none; outline: none;
   color: var(--text); font: inherit; font-size: 14px;
   user-select: text; caret-color: var(--accent);
 }
-#tabsearch-input::placeholder { color: var(--faint); }
-#tabsearch-input:focus-visible { box-shadow: none; }
+#tabsearch-input::placeholder, #help-search-input::placeholder { color: var(--faint); }
+#tabsearch-input:focus-visible, #help-search-input:focus-visible { box-shadow: none; }
 #tabsearch-list { overflow-y: auto; display: flex; flex-direction: column; gap: 2px; min-height: 0; }
 /* Rows speak the suggest panel's language: flat at rest,
    pressed into the slab on hover/selection — never a fill. */
@@ -809,6 +841,123 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
 .ts-empty {
   padding: 16px 8px; text-align: center;
   font-size: 12px; line-height: 18px; color: var(--muted);
+}
+/* Shortcuts help (F1): a centered card like tab search,
+   same anchor, 500 cap (core::layout HELP_MAX_H); the
+   list scrolls, the head and support line stay put. */
+#helppanel {
+  position: fixed; top: 80px; left: 50%; transform: translateX(-50%); z-index: 7;
+  display: none; flex-direction: column; gap: 8px;
+  width: 560px; max-width: calc(100vw - 24px);
+  max-height: min(500px, calc(100vh - 90px));
+  padding: 12px; background: var(--surface); border-radius: var(--r-xl);
+  box-shadow: var(--neu-raised); font-size: 13px;
+}
+#helppanel.on { display: flex; animation: panel-in-c 120ms ease; }
+#helppanel .panel-head { flex: none; }
+#help-list { overflow-y: auto; display: flex; flex-direction: column; min-height: 0; }
+#help-empty { padding: 8px; color: var(--muted); font-size: 12px; }
+.help-head {
+  font-size: 11px; font-weight: 650; letter-spacing: 0.04em;
+  text-transform: uppercase; color: var(--muted); padding: 12px 8px 2px;
+}
+.help-row {
+  display: flex; align-items: center; gap: 12px; min-height: 30px; flex: none;
+  padding: 2px 8px; border-radius: var(--r-md); color: var(--text);
+}
+.help-row:hover { box-shadow: var(--neu-pressed); }
+.help-row .help-what { flex: 1; min-width: 0; }
+.help-row kbd {
+  flex: none; padding: 2px 8px; border-radius: var(--r-pill);
+  background: var(--surface); box-shadow: var(--neu-raised-sm);
+  color: var(--muted); font: inherit; font-size: 11px; font-weight: 650;
+  white-space: nowrap;
+}
+#help-foot {
+  flex: none; display: flex; align-items: center; gap: 12px;
+  padding: 2px 8px 0; font-size: 12px; color: var(--muted);
+}
+#help-foot b { color: var(--text); font-weight: 650; }
+#help-foot .help-foot-text { flex: 1; min-width: 0; }
+#help-diagnostics {
+  flex: none; padding: 6px 12px; border-radius: var(--r-pill);
+  background: var(--surface); box-shadow: var(--neu-raised-sm);
+  color: var(--text); font-size: 12px; font-weight: 650;
+  transition: box-shadow 120ms ease;
+}
+#help-diagnostics:hover { box-shadow: var(--neu-raised-sm), var(--glow); }
+#help-diagnostics:active { box-shadow: var(--neu-pressed); }
+/* Updates row above the help footer: two raised rows in the
+   site panel's language (label + hint, control at the right
+   edge), tokens only. */
+#help-updates { flex: none; display: flex; flex-direction: column; gap: 6px; }
+#help-updates .site-btn { min-width: 52px; }
+#help-update-check { color: var(--text); }
+#help-update-status { overflow: visible; white-space: normal; }
+/* Update dialog: the help card's centered shape (same anchor,
+   core::layout UPDATE_DIALOG_MAX_H), changelog scrolling
+   inside, actions pinned below. Tokens only, like every
+   panel, so all themes and both modes follow. */
+#updatepanel {
+  position: fixed; top: 80px; left: 50%; transform: translateX(-50%); z-index: 8;
+  display: none; flex-direction: column; gap: 8px;
+  width: 560px; max-width: calc(100vw - 24px);
+  max-height: min(520px, calc(100vh - 90px));
+  padding: 12px; background: var(--surface); border-radius: var(--r-xl);
+  box-shadow: var(--neu-raised); font-size: 13px;
+}
+#updatepanel.on { display: flex; animation: panel-in-c 120ms ease; }
+#updatepanel .panel-head { flex: none; }
+#update-notes {
+  overflow-y: auto; min-height: 0; padding: 4px 8px;
+  color: var(--text); line-height: 1.5; user-select: text;
+}
+#update-notes:focus-visible { box-shadow: var(--neu-inset), var(--neu-focus-ring), var(--neu-focus), var(--glow); }
+.update-note-heading { font-size: 15px; font-weight: 700; color: var(--text); margin: 4px 0 6px; }
+.update-note-section {
+  font-size: 11px; font-weight: 650; letter-spacing: 0.04em;
+  text-transform: uppercase; color: var(--muted); margin: 12px 0 4px;
+}
+.update-note-para { margin: 0 0 8px; color: var(--muted); }
+#update-notes ul { margin: 0 0 8px; padding-left: 16px; color: var(--muted); }
+#update-notes li { margin: 2px 0; }
+#update-notes strong { color: var(--text); font-weight: 650; }
+#update-notes code {
+  font: inherit; font-size: 12px; color: var(--accent);
+  padding: 0 4px; border-radius: var(--r-md); box-shadow: var(--neu-pressed);
+}
+#update-status { flex: none; margin: 0; padding: 0 8px; color: var(--muted); line-height: 1.45; }
+#update-downloads-warn { flex: none; margin: 0; padding: 0 8px; color: var(--warn); line-height: 1.45; }
+#update-progress { flex: none; display: flex; align-items: center; gap: 12px; padding: 0 8px; }
+#update-progress[hidden] { display: none; }
+.update-progress-track {
+  flex: 1; height: 8px; border-radius: var(--r-pill);
+  background: var(--surface); box-shadow: var(--neu-pressed); overflow: hidden;
+}
+#update-progress-bar {
+  height: 100%; width: 0; border-radius: var(--r-pill);
+  background: var(--accent); transition: width 160ms ease;
+}
+#update-progress-text {
+  flex: none; font-size: 12px; font-weight: 650; color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.update-actions { flex: none; display: flex; align-items: center; gap: 8px; padding: 2px 0 0; }
+.update-actions .grow { flex: 1; }
+.update-btn {
+  height: 30px; padding: 0 16px; border-radius: var(--r-md); flex: none;
+  font-size: 12px; font-weight: 650; color: var(--muted);
+  background: var(--surface); box-shadow: var(--neu-raised-sm);
+  transition: color 120ms ease, box-shadow 120ms ease;
+}
+.update-btn:hover { color: var(--text); box-shadow: var(--neu-raised-sm), var(--glow); }
+.update-btn:active { box-shadow: var(--neu-pressed); }
+.update-btn.primary { background: var(--accent); color: var(--accent-text); }
+.update-btn.primary:hover { color: var(--accent-text); }
+.update-btn:disabled { color: var(--faint); box-shadow: none; cursor: default; }
+.update-btn:disabled:hover { color: var(--faint); box-shadow: none; }
+.update-btn:focus-visible, #help-updates .site-btn:focus-visible {
+  box-shadow: var(--neu-raised-sm), var(--neu-focus-ring), var(--neu-focus), var(--glow);
 }
 #sitepanel {
   position: fixed; top: 80px; left: 12px; z-index: 7;
@@ -955,7 +1104,7 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
   transition: color 120ms ease, box-shadow 120ms ease;
 }
 #site-btn:hover { color: var(--text); box-shadow: var(--neu-raised-sm), var(--glow); }
-#site-btn:active { box-shadow: var(--neu-pressed); }
+#site-btn:active, #site-btn[aria-expanded="true"] { box-shadow: var(--neu-pressed); }
 #site-btn.secure { color: var(--accent); }
 #site-btn.secure:hover { color: var(--accent); }
 #site-btn.insecure { color: var(--danger); }
@@ -979,6 +1128,24 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
    icon-only tab reads as a deliberate control, not an empty
    slot; the active pinned tab keeps its glow. */
 .tab.pinned:not([aria-selected="true"])::before { box-shadow: var(--neu-raised-sm); }
+/* Windows contrast themes: the shared sheet restores generic
+   edges, focus and pressed/selected state; the chrome's own
+   shadow-only surfaces and keyboard-selected rows get the
+   same treatment here. System colors only, and only inside
+   this query — normal themes are untouched. */
+@media (forced-colors: active) {
+  .tab, .panel, #suggest, #ctxmenu, #tabmenu, #findbar,
+  #tabsearch, #helppanel, #updatepanel, #sitepanel, #permprompt, #dl-toast, #errbar,
+  #shellwarn { border: 1px solid ButtonBorder; }
+  .sug-row.sel, .ts-row.sel, .ctx-row:hover:not(.off) {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+  .tab .spin {
+    border-color: ButtonBorder;
+    border-top-color: Highlight;
+  }
+}
 </style>
 </head>
 <body>
@@ -987,7 +1154,7 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
       <div class="brand"><span class="dot">P</span> Pico <span class="ver" id="ver">__PICO_VERSION__</span><button class="byline" id="brand-by" title="Telegram — @iK4w4" aria-label="Open the author's Telegram">by @iK4w4</button></div>
       <div id="tabstrip" role="tablist" aria-label="Tabs">
         <div id="tab-drop" aria-hidden="true"></div>
-        <button id="newtab" title="New tab (Ctrl+T)" aria-label="New tab">
+        <button id="newtab" title="New tab (Ctrl+T)" aria-label="New tab" aria-keyshortcuts="Control+T">
           <svg viewBox="0 0 24 24" class="ic"><path d="M12 5v14M5 12h14"/></svg>
         </button>
       </div>
@@ -1006,32 +1173,33 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
 
     <div id="navbar">
       <div class="cluster" role="group" aria-label="Navigation">
-        <button class="nbtn" id="back" title="Back (Alt+Left)" aria-label="Back">
+        <button class="nbtn" id="back" title="Back (Alt+Left)" aria-label="Back" aria-keyshortcuts="Alt+ArrowLeft">
           <svg viewBox="0 0 24 24" class="ic"><path d="M15 5l-7 7 7 7"/></svg>
         </button>
-        <button class="nbtn" id="fwd" title="Forward (Alt+Right)" aria-label="Forward">
+        <button class="nbtn" id="fwd" title="Forward (Alt+Right)" aria-label="Forward" aria-keyshortcuts="Alt+ArrowRight">
           <svg viewBox="0 0 24 24" class="ic"><path d="M9 5l7 7-7 7"/></svg>
         </button>
-        <button class="nbtn" id="reload" title="Reload (Ctrl+R)" aria-label="Reload">
+        <button class="nbtn" id="reload" title="Reload (Ctrl+R)" aria-label="Reload" aria-keyshortcuts="Control+R F5">
           <svg viewBox="0 0 24 24" class="ic"><path d="M20 12a8 8 0 1 1-2.34-5.66M20 3v4h-4"/></svg>
         </button>
-        <button class="nbtn" id="home" title="Start page (Alt+Home)" aria-label="Start page">
+        <button class="nbtn" id="home" title="Start page (Alt+Home)" aria-label="Start page" aria-keyshortcuts="Alt+Home">
           <svg viewBox="0 0 24 24" class="ic"><path d="M4 11l8-7 8 7v9a1 1 0 0 1-1 1h-5v-6h-4v6H5a1 1 0 0 1-1-1z"/></svg>
         </button>
-        <button class="nbtn" id="openfile" title="Open a local HTML file" aria-label="Open a local HTML file">
+        <button class="nbtn" id="openfile" title="Open a local HTML file (Ctrl+O)" aria-label="Open a local HTML file" aria-keyshortcuts="Control+O">
           <svg viewBox="0 0 24 24" class="ic"><path d="M3 8a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
         </button>
       </div>
       <span class="vsep" aria-hidden="true"></span>
       <div id="addr-wrap" class="well">
-        <button id="site-btn" title="Site information" aria-label="Site information">
+        <button id="site-btn" title="Site information" aria-label="Site information" aria-haspopup="dialog" aria-expanded="false" aria-controls="sitepanel">
           <svg viewBox="0 0 24 24" class="ic" id="site-icon"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.6 3.9 5.7 3.9 9S14.5 18.4 12 21c-2.5-2.6-3.9-5.7-3.9-9S9.5 5.6 12 3z"/></svg>
         </button>
-        <input id="addr" type="text" spellcheck="false" autocomplete="off"
+        <input id="addr" dir="auto" type="text" spellcheck="false" autocomplete="off" autocapitalize="off" enterkeyhint="go"
                placeholder="Search or enter address — try localhost:3000 or a file path"
-               aria-label="Address">
+               aria-label="Address" aria-keyshortcuts="Control+L" role="combobox" aria-expanded="false"
+               aria-controls="suggest" aria-autocomplete="list">
         <button id="zoom-ind" title="Zoom — click to reset" aria-label="Reset zoom"></button>
-        <button id="bookmark-star" title="Bookmark this page (Ctrl+D)" aria-label="Bookmark this page" aria-pressed="false">
+        <button id="bookmark-star" title="Bookmark this page (Ctrl+D)" aria-label="Bookmark this page" aria-pressed="false" aria-keyshortcuts="Control+D">
           <svg viewBox="0 0 24 24" class="ic"><path d="M12 3.6l2.5 5.2 5.7.7-4.2 3.9 1.1 5.6L12 16.2 6.9 19l1.1-5.6-4.2-3.9 5.7-.7z"/></svg>
         </button>
       </div>
@@ -1050,13 +1218,13 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
       </div>
       <span class="vsep" aria-hidden="true"></span>
       <div class="cluster" role="group" aria-label="Send and appearance">
-        <button class="nbtn" id="downloads" title="Downloads (Ctrl+J)" aria-label="Downloads" aria-expanded="false" aria-controls="dpanel">
+        <button class="nbtn" id="downloads" title="Downloads (Ctrl+J)" aria-label="Downloads" aria-haspopup="dialog" aria-expanded="false" aria-controls="dpanel" aria-keyshortcuts="Control+J">
           <svg viewBox="0 0 24 24" class="ic"><path d="M12 3v11M7.5 10L12 14.5 16.5 10M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
         </button>
-        <button class="nbtn" id="teleport" title="Send to phone" aria-label="Send this page to your phone" aria-expanded="false" aria-controls="tpanel">
+        <button class="nbtn" id="teleport" title="Send to phone" aria-label="Send this page to your phone" aria-haspopup="dialog" aria-expanded="false" aria-controls="tpanel">
           <svg viewBox="0 0 24 24" class="ic"><rect x="7" y="2.5" width="10" height="19" rx="2"/><path d="M10.5 5h3M13.5 17.5l2.5 2.5 2.5-2.5M16 20V10"/></svg>
         </button>
-        <button class="nbtn" id="palette" title="Themes" aria-label="Choose a theme" aria-expanded="false" aria-controls="ppanel">
+        <button class="nbtn" id="palette" title="Themes" aria-label="Choose a theme" aria-haspopup="dialog" aria-expanded="false" aria-controls="ppanel">
           <svg viewBox="0 0 24 24" class="ic"><circle cx="12" cy="12" r="9"/><circle cx="8.5" cy="10" r="0.6"/><circle cx="12" cy="7.5" r="0.6"/><circle cx="15.5" cy="10" r="0.6"/><path d="M12 21c5 0 9-4 9-9"/></svg>
         </button>
         <button class="nbtn" id="theme" title="Toggle light / dark" aria-label="Toggle light or dark mode">
@@ -1103,7 +1271,7 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
         </button>
       </div>
       <div class="dp-add">
-        <input class="well" id="dl-add-url" type="text" spellcheck="false" autocomplete="off"
+        <input class="well" id="dl-add-url" type="text" spellcheck="false" autocomplete="off" autocapitalize="off" inputmode="url" enterkeyhint="go"
                placeholder="Paste a download link" aria-label="Download link">
         <button id="dl-add-btn">Add</button>
       </div>
@@ -1112,12 +1280,13 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
       <div class="dp-foot"><button id="dl-all" type="button">All downloads</button><button id="dl-clear-finished" type="button" hidden>Clear finished</button><button id="dl-open-folder" type="button" aria-label="Open downloads folder" title="Open downloads folder"><svg viewBox="0 0 24 24" class="ic"><path d="M3 8a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg></button></div>
     </div>
 
-    <div id="dl-toast" role="status" aria-label="Download notification" title="Open Downloads">
-      <svg viewBox="0 0 24 24" class="ic" id="dl-toast-icon"><path d="M12 3v11M7.5 10L12 14.5 16.5 10M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
+    <button id="dl-toast" type="button" title="Open Downloads">
+      <svg viewBox="0 0 24 24" class="ic" id="dl-toast-icon" aria-hidden="true"><path d="M12 3v11M7.5 10L12 14.5 16.5 10M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
       <span class="dt-lead" id="dl-toast-lead">Download started</span>
       <span class="dt-name" id="dl-toast-name"></span>
       <span class="dt-action" id="dl-toast-action" aria-hidden="true"></span>
-    </div>
+    </button>
+    <span class="visually-hidden" id="dl-toast-status" role="status"></span>
 
     <div id="ctxmenu" role="menu" aria-label="Context menu"></div>
 
@@ -1125,19 +1294,106 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
 
     <div id="findbar" role="search" aria-label="Find in page">
       <span class="find-icon" aria-hidden="true"><svg viewBox="0 0 24 24" class="ic"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg></span>
-      <input id="find-input" class="well" type="text" spellcheck="false" autocomplete="off" placeholder="Find in page" aria-label="Find in page">
+      <input id="find-input" dir="auto" class="well" type="text" spellcheck="false" autocomplete="off" enterkeyhint="search" placeholder="Find in page" aria-label="Find in page" aria-keyshortcuts="Control+F">
       <span id="find-count" aria-live="polite"></span>
-      <button class="find-btn" id="find-prev" title="Previous match (Shift+Enter)" aria-label="Previous match"><svg viewBox="0 0 24 24" class="ic"><path d="M5 15l7-7 7 7"/></svg></button>
-      <button class="find-btn" id="find-next" title="Next match (Enter)" aria-label="Next match"><svg viewBox="0 0 24 24" class="ic"><path d="M5 9l7 7 7-7"/></svg></button>
-      <button class="find-btn" id="find-close" title="Close (Esc)" aria-label="Close find bar"><svg viewBox="0 0 24 24" class="ic"><path d="M5 5l14 14M19 5L5 19"/></svg></button>
+      <button class="find-btn" id="find-case" title="Match case" aria-label="Match case" aria-pressed="false">Aa</button>
+      <button class="find-btn" id="find-prev" title="Previous match (Shift+Enter)" aria-label="Previous match" aria-keyshortcuts="Shift+Enter"><svg viewBox="0 0 24 24" class="ic"><path d="M5 15l7-7 7 7"/></svg></button>
+      <button class="find-btn" id="find-next" title="Next match (Enter)" aria-label="Next match" aria-keyshortcuts="Enter"><svg viewBox="0 0 24 24" class="ic"><path d="M5 9l7 7 7-7"/></svg></button>
+      <button class="find-btn" id="find-close" title="Close (Esc)" aria-label="Close find bar" aria-keyshortcuts="Escape"><svg viewBox="0 0 24 24" class="ic"><path d="M5 5l14 14M19 5L5 19"/></svg></button>
     </div>
 
     <div id="tabsearch" role="dialog" aria-label="Search tabs">
       <div class="ts-search well">
         <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg>
-        <input id="tabsearch-input" type="text" spellcheck="false" autocomplete="off" placeholder="Search tabs" aria-label="Search tabs">
+        <input id="tabsearch-input" dir="auto" type="text" spellcheck="false" autocomplete="off" inputmode="search" enterkeyhint="search" placeholder="Search tabs" aria-label="Search tabs">
       </div>
       <div id="tabsearch-list"></div>
+    </div>
+
+    <div id="helppanel" role="dialog" aria-modal="true" aria-label="Keyboard shortcuts">
+      <div class="panel-head">
+        <span class="panel-title">Keyboard shortcuts</span>
+        <button class="panel-x" id="help-close" title="Close (Esc)" aria-label="Close keyboard shortcuts">
+          <svg viewBox="0 0 24 24" class="ic"><path d="M5 5l14 14M19 5L5 19"/></svg>
+        </button>
+      </div>
+      <div class="ts-search well">
+        <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg>
+        <input id="help-search-input" dir="auto" type="text" spellcheck="false" autocomplete="off" inputmode="search" enterkeyhint="search" placeholder="Search shortcuts — try reader or Ctrl+Shift" aria-label="Search shortcuts">
+      </div>
+      <div id="help-list">
+        <div class="help-head">Tabs and windows</div>
+        <div class="help-row"><span class="help-what">New tab</span><kbd>Ctrl+T</kbd></div>
+        <div class="help-row"><span class="help-what">Close tab</span><kbd>Ctrl+W</kbd></div>
+        <div class="help-row"><span class="help-what">Reopen closed tab</span><kbd>Ctrl+Shift+T</kbd></div>
+        <div class="help-row"><span class="help-what">Duplicate tab</span><kbd>Alt+Shift+D</kbd></div>
+        <div class="help-row"><span class="help-what">Next / previous tab</span><kbd>Ctrl+Tab</kbd><kbd>Ctrl+Shift+Tab</kbd></div>
+        <div class="help-row"><span class="help-what">Jump to a tab (9 is the last)</span><kbd>Ctrl+1-9</kbd></div>
+        <div class="help-row"><span class="help-what">Search tabs</span><kbd>Ctrl+Shift+A</kbd></div>
+        <div class="help-row"><span class="help-what">Move tab left / right</span><kbd>Ctrl+Shift+PageUp</kbd><kbd>Ctrl+Shift+PageDown</kbd></div>
+        <div class="help-row"><span class="help-what">New window</span><kbd>Ctrl+N</kbd></div>
+        <div class="help-row"><span class="help-what">Close window</span><kbd>Ctrl+Shift+W</kbd></div>
+        <div class="help-head">Page</div>
+        <div class="help-row"><span class="help-what">Address bar</span><kbd>Ctrl+L</kbd></div>
+        <div class="help-row"><span class="help-what">Back / forward</span><kbd>Alt+Left</kbd><kbd>Alt+Right</kbd></div>
+        <div class="help-row"><span class="help-what">Start page</span><kbd>Alt+Home</kbd></div>
+        <div class="help-row"><span class="help-what">Reload</span><kbd>Ctrl+R</kbd><kbd>F5</kbd></div>
+        <div class="help-row"><span class="help-what">Find in page</span><kbd>Ctrl+F</kbd></div>
+        <div class="help-row"><span class="help-what">Bookmark this page</span><kbd>Ctrl+D</kbd></div>
+        <div class="help-row"><span class="help-what">History</span><kbd>Ctrl+H</kbd></div>
+        <div class="help-row"><span class="help-what">Downloads</span><kbd>Ctrl+J</kbd></div>
+        <div class="help-row"><span class="help-what">Open a local file</span><kbd>Ctrl+O</kbd></div>
+        <div class="help-row"><span class="help-what">Start page and bookmarks</span><kbd>Ctrl+Shift+O</kbd></div>
+        <div class="help-row"><span class="help-what">Print</span><kbd>Ctrl+P</kbd></div>
+        <div class="help-row"><span class="help-what">View source</span><kbd>Ctrl+U</kbd></div>
+        <div class="help-row"><span class="help-what">Reader mode</span><kbd>Ctrl+Shift+R</kbd></div>
+        <div class="help-row"><span class="help-what">Screenshot to Downloads</span><kbd>Ctrl+Shift+S</kbd></div>
+        <div class="help-row"><span class="help-what">Zoom in / out / reset</span><kbd>Ctrl+Plus</kbd><kbd>Ctrl+Minus</kbd><kbd>Ctrl+0</kbd></div>
+        <div class="help-row"><span class="help-what">Fullscreen</span><kbd>F11</kbd></div>
+        <div class="help-row"><span class="help-what">This help</span><kbd>F1</kbd></div>
+        <div class="help-head">Good to know</div>
+        <div class="help-row"><span class="help-what">Type a calculation or a conversion in the address bar, like 2+2, 5 ft in m, 255 in hex, #ff8800 in rgb, unix 1700000000, base64 decode aGVsbG8=, base32 decode NBSWY3DP, url encode a b&c, hex decode 68656c6c6f, sha256 hello, jwt decode &lt;token&gt;, uuid &lt;value&gt; cron 0 9 * * 1-5 or cidr 192.168.1.10/24 or chmod 755 or chmod u=rwx,go=rx or contrast #767676 #ffffff or json format {"a":1} or http 404 or port 443 or aspect 1920x1080 or semver 1.0.0-alpha 1.0.0 or semver ^1.2.3 or duration PT1H30M or roman 2026 or ip 192.168.1.1 or mime .png or date 2026-12-24 or count hello world or case max retry count or entropy 16 or entropy 6 words or mac 00-50-56-AB-CD-EF or html escape &lt;b&gt;&amp; or html decode &amp;lt;b&amp;gt; or slug My New Post or exit 137 or dns MX or csp script-src or csp unsafe-inline or cache no-cache or cache max-age=3600 or cookie SameSite=Strict or cookie HttpOnly or method PUT or cors allow-origin=* or cors preflight or glob *.rs main.rs or winerr 32 or winerr ERROR_SHARING_VIOLATION or referrer strict-origin-when-cross-origin or key Enter or keycode 13 or hsts max-age=31536000 or hsts preload or css 24px or css 1.5rem root 10 or permissions camera=() or permissions geolocation=(self) or coop same-origin or coep require-corp or corp same-site or isbn 978-0-306-40615-7 or frame deny or frame allow-from or iban GB82 WEST 1234 5698 7654 32 or sri sha384-&lt;digest&gt; or coords 40.75, -73.985656 or etag W/"0815" or ean 4006381333931 or upc 03600029145 or nosniff script text/plain or luhn 79927398713 or luhn digit 7992739871 or sec-fetch-site cross-site or sec-fetch-mode no-cors or sec-fetch-dest empty or issn 0378-5955 or vin 1HGCM82633A004352 or clear-site-data "cookies", "storage" or vary Accept-Encoding, Origin or vary * or orcid 0000-0002-1825-0097 or x-xss-protection 1; mode=block or doi 10.1000/182 or content-encoding br or content-encoding deflate, gzip or ulid 01ARZ3NDEKTSV4RRFFQ69G5FAV or content-disposition attachment; filename="report.pdf" or snowflake 1888944671579078978 epoch 1288834974657 or www-authenticate Basic realm="Dev", charset="UTF-8" or www-authenticate Bearer error="invalid_token" or ksuid 0ujtsYcgvSTl8PAuAdqWYSMnLOv or alt-svc h3=":443"; ma=86400 or alt-svc clear or objectid 507f1f77bcf86cd799439011 or authorization Bearer &lt;token&gt; or authorization Basic &lt;base64&gt; or xid 9m4e2mr0ui3e8a215n4g or nanoid V1StGXR8_Z5jdHi6B-myT or reporting-endpoints csp-endpoint="&lt;address&gt;" or integrity-policy blocked-destinations=(script), endpoints=(integrity-endpoint) or typeid user_01h2xcejqtf2nbrexx3vqjhp41 or timing-allow-origin * or cuid cloyw3v280016a1b209ixl62u or origin-agent-cluster ?1 or pushid -NjEtLV-abc123XYZ_09 or x-dns-prefetch-control off or cuid2 tz4a98xxat96iws9zmbrgj3a or x-permitted-cross-domain-policies none or base58 encode Hello World! or base58check 1AGNa15ZQXAZUgFiqJ2i7Z2DPU2J6hW62i or accept-ch Sec-CH-UA-Model, ECT or critical-ch Sec-CH-Prefers-Color-Scheme — Enter copies the answer</span></div>
+        <div class="help-row"><span class="help-what">Type a local address like localhost:3000 to open a dev server running on this machine</span></div>
+        <div class="help-row"><span class="help-what">Right-click a tab to pin, mute, duplicate or move it to a new window</span></div>
+        <div class="help-row"><span class="help-what">Middle-click a tab to close it; Ctrl+click or middle-click a link to open it in a new tab</span></div>
+        <div class="help-row"><span class="help-what">Scroll the wheel over the tab strip to move through tabs; double-click empty top-bar space to maximize or restore</span></div>
+      </div>
+      <div id="help-empty" hidden>No shortcuts match.</div>
+      <div id="help-updates">
+        <div class="site-row">
+          <span class="grow"><span class="site-label" id="help-update-version">Pico __PICO_VERSION__</span><span class="site-hint" id="help-update-status" role="status" aria-live="polite">Updates</span></span>
+          <button class="site-btn" id="help-update-check" type="button">Check for updates</button>
+        </div>
+        <div class="site-row">
+          <span class="grow"><span class="site-label">Check automatically</span><span class="site-hint">Look for a new version now and then</span></span>
+          <button class="site-btn" id="help-update-auto" type="button" aria-pressed="true" aria-label="Check for updates automatically">On</button>
+        </div>
+      </div>
+      <div id="help-foot"><span class="help-foot-text">Need a hand? Message <b>@AskKawaBot</b> on Telegram.</span><button id="help-diagnostics" type="button" title="Copy a short support report — version, settings and the recent log, no page contents">Copy diagnostics</button></div>
+    </div>
+
+    <div id="updatepanel" role="dialog" aria-modal="true" aria-labelledby="update-title" aria-describedby="update-status">
+      <div class="panel-head">
+        <span class="panel-title" id="update-title">Update available</span>
+        <button class="panel-x" id="update-close" title="Close (Esc)" aria-label="Close the update dialog">
+          <svg viewBox="0 0 24 24" class="ic"><path d="M5 5l14 14M19 5L5 19"/></svg>
+        </button>
+      </div>
+      <div id="update-notes" tabindex="0" aria-label="What's new"></div>
+      <div id="update-progress" hidden>
+        <div class="update-progress-track" id="update-progress-track" role="progressbar" aria-label="Update download progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div id="update-progress-bar"></div></div>
+        <span id="update-progress-text"></span>
+      </div>
+      <p id="update-status" role="status" aria-live="polite"></p>
+      <p id="update-downloads-warn" hidden>Downloads in progress will pause for the restart and resume after.</p>
+      <div class="update-actions">
+        <button class="update-btn" id="update-view-release" type="button">View release</button>
+        <span class="grow"></span>
+        <button class="update-btn" id="update-cancel" type="button" hidden>Cancel</button>
+        <button class="update-btn" id="update-later" type="button" title="Silence the notice for this version — a manual check in F1 can still show it">Dismiss</button>
+        <button class="update-btn primary" id="update-install" type="button">Install update</button>
+        <button class="update-btn primary" id="update-restart" type="button" hidden>Restart to update</button>
+      </div>
     </div>
 
     <div id="sitepanel" role="dialog" aria-label="Site information">
@@ -1166,6 +1422,10 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
         <span class="grow"><span class="site-label">Zoom</span><span class="site-hint">Page zoom for this tab</span></span>
         <span class="zoom-stepper well"><button id="site-zoom-out" aria-label="Zoom out">−</button><span id="site-zoom-val">100%</span><button id="site-zoom-in" aria-label="Zoom in">+</button></span>
       </div>
+      <div class="site-row" id="site-idn" hidden>
+        <span class="site-ic" aria-hidden="true"><svg viewBox="0 0 24 24" class="ic"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.6 3.9 5.7 3.9 9S14.5 18.4 12 21c-2.5-2.6-3.9-5.7-3.9-9S9.5 5.6 12 3z"/></svg></span>
+        <span class="grow"><span class="site-label">International name</span><span class="site-hint" title="Uses characters from another alphabet — check the spelling before signing in">Check the spelling before signing in</span></span>
+      </div>
       <div class="site-row" id="site-shield-lists" hidden>
         <span class="lists-dot" aria-hidden="true"></span>
         <span class="grow"><span class="site-label">Shield lists</span><span class="site-hint" id="site-shield-lists-text"></span></span>
@@ -1178,7 +1438,7 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
       </div>
     </div>
 
-    <div id="permprompt" role="alertdialog" aria-label="Permission request">
+    <div id="permprompt" role="alertdialog" aria-label="Permission request" aria-describedby="perm-text">
       <div class="perm-main">
         <span class="perm-icon" id="perm-icon" aria-hidden="true"><svg viewBox="0 0 24 24" class="ic"><path d="M12 3l7 2.8V11c0 4.6-3 7.9-7 9.2C8 18.9 5 15.6 5 11V5.8z"/><path d="M12 8v4M12 15.5h.01"/></svg></span>
         <div id="perm-text"></div>
@@ -1210,6 +1470,7 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
 
 <script>
 "use strict";
+/*__SEARCHFOLD__*/
 /*__DLROWS__*/
 var boot = "b" + Date.now().toString(36) + Math.floor(Math.random() * 1e9).toString(36);
 var req = 0;
@@ -1240,9 +1501,23 @@ function syncTabEl(el, tab) {
      in its tooltip. */
   el.className = "tab" + (tab.start ? " start" : "") + (tab.loading ? " loading" : "") + ((tab.failed || tab.procFailed) ? " failed" : "") + (tab.pinned ? " pinned" : "") + (tab.muted ? " muted" : "");
   el.setAttribute("aria-selected", tab.id === state.active ? "true" : "false");
+  /* Roving tabindex (ARIA tabs pattern): only the active
+     tab is a Tab stop, so Tab lands on it and the next Tab
+     leaves the strip; arrows/Home/End move within it.
+     Inactive tabs stay focusable programmatically. */
+  el.tabIndex = tab.id === state.active ? 0 : -1;
   el.title = (tab.url || tab.title || "") + (tab.procFailed ? " — this tab's process failed" : "");
   var tt = el.querySelector(".tt");
   if (tt) tt.textContent = tab.title || "Tab";
+  /* Accessible name: pinned tabs hide their title text,
+     and state (muted/loading/failed/pinned) is otherwise
+     visual only — name all of it for screen readers. */
+  var label = tab.title || "Tab";
+  if (tab.pinned) label += ", pinned";
+  if (tab.muted) label += ", muted";
+  if (tab.loading) label += ", loading";
+  if (tab.failed || tab.procFailed) label += ", failed";
+  el.setAttribute("aria-label", label);
 }
 
 function sendTab(payload) {
@@ -1650,6 +1925,12 @@ function renderTabs(s) {
   }
   tabstrip.scrollLeft = scroll;
   var activeEl = tabstrip.querySelector('[aria-selected="true"]');
+  /* No active tab in the snapshot must not strand the
+     strip outside the tab order entirely. */
+  if (!activeEl) {
+    var firstTab = tabstrip.querySelector(".tab");
+    if (firstTab) firstTab.tabIndex = 0;
+  }
   if (s.active !== lastActiveTabId) {
     lastActiveTabId = s.active;
     /* Focus follows activation: when DOM focus sits on a tab
@@ -1863,6 +2144,7 @@ function picoApply(s) {
 /* Find bar, tab search, site panel, permission prompt,
    zoom + security indicators. */
 var findWasOpen = false;
+var helpReturnEl = null; /* focus to restore when F1 help closes */
 var permToken = null; /* the showing prompt's token; answers echo it */
 var tabSearchWasOpen = false;
 function renderShellExtras(s) {
@@ -1873,6 +2155,7 @@ function renderShellExtras(s) {
     fi.focus(); fi.select();
   }
   findWasOpen = !!s.findOpen;
+  document.getElementById("find-case").setAttribute("aria-pressed", s.findCase ? "true" : "false");
   var fc = document.getElementById("find-count");
   if (s.findCount >= 0) {
     fc.textContent = s.findCount === 0 ? "No matches" :
@@ -1890,10 +2173,37 @@ function renderShellExtras(s) {
     renderTabSearchList("");
   }
   tabSearchWasOpen = !!s.tabSearchOpen;
+  var hp = document.getElementById("helppanel");
+  var helpWasOpen = hp.classList.contains("on");
+  hp.classList.toggle("on", !!s.helpOpen);
+  if (s.helpOpen && !helpWasOpen) {
+    /* Record where focus returns on Esc/close BEFORE taking
+       it; a body focus (the page held it) returns to the
+       address bar, never nowhere. */
+    var ae = document.activeElement;
+    helpReturnEl = (ae && ae !== document.body && !hp.contains(ae)) ? ae : addr;
+    var hi = document.getElementById("help-search-input");
+    hi.value = ""; filterHelp(""); hi.focus();
+  } else if (!s.helpOpen && helpWasOpen) {
+    returnFocusIfOrphaned(helpReturnEl, hp);
+    helpReturnEl = null;
+  }
+  guardSection("update", function () { renderUpdate(s); });
   var sp = document.getElementById("sitepanel");
   sp.classList.toggle("on", !!s.sitePanelOpen);
+  document.getElementById("site-btn").setAttribute(
+    "aria-expanded", s.sitePanelOpen ? "true" : "false");
   if (s.site) {
     document.getElementById("site-origin").textContent = s.site.origin;
+    /* International name: an xn-- label (or a host already
+       shown in its own alphabet) can look like a familiar
+       name while being a different site, so the panel says
+       so plainly instead of leaving the spelling to guess. */
+    var hostPart = String(s.site.origin || "").replace(/^[a-z]+:\/\//i, "");
+    document.getElementById("site-idn").hidden =
+      !hostPart.split(".").some(function (label) {
+        return /^xn--/i.test(label) || /[^\x00-\x7f]/.test(label);
+      });
     var sh = document.getElementById("site-shield");
     sh.disabled = false;
     sh.textContent = s.site.shieldOff ? "Off" : "On";
@@ -1915,6 +2225,7 @@ function renderShellExtras(s) {
        per-site controls — never leave the previous site's
        origin and toggles standing. */
     document.getElementById("site-origin").textContent = "No site for this page";
+    document.getElementById("site-idn").hidden = true;
     var shOff = document.getElementById("site-shield");
     shOff.textContent = "—";
     shOff.setAttribute("aria-pressed", "false");
@@ -1976,19 +2287,27 @@ function renderShellExtras(s) {
       permText.textContent = "";
       var strong = document.createElement("span");
       strong.className = "perm-origin";
-      strong.textContent = String(s.permission.origin || "");
+      strong.textContent = String(s.permission.origin || "This page");
       permText.appendChild(strong);
       permText.appendChild(document.createTextNode(
-        " wants to use your " + String(s.permission.kind || "") + "."));
+        s.permission.kind === "downloads"
+          ? " wants to download multiple files automatically."
+          : " wants to use your " + String(s.permission.kind || "") + "."));
       var kindIcons = {
         camera: '<svg viewBox="0 0 24 24" class="ic"><path d="M4 8h3l2-2.5h6L17 8h3a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1z"/><circle cx="12" cy="13.5" r="3.5"/></svg>',
         microphone: '<svg viewBox="0 0 24 24" class="ic"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21"/></svg>',
         location: '<svg viewBox="0 0 24 24" class="ic"><path d="M12 21s7-5.6 7-11a7 7 0 1 0-14 0c0 5.4 7 11 7 11z"/><circle cx="12" cy="10" r="2.8"/></svg>',
-        notifications: '<svg viewBox="0 0 24 24" class="ic"><path d="M6 16v-5a6 6 0 1 1 12 0v5l1.5 3h-15zM10 21a2.2 2.2 0 0 0 4 0"/></svg>'
+        notifications: '<svg viewBox="0 0 24 24" class="ic"><path d="M6 16v-5a6 6 0 1 1 12 0v5l1.5 3h-15zM10 21a2.2 2.2 0 0 0 4 0"/></svg>',
+        clipboard: '<svg viewBox="0 0 24 24" class="ic"><rect x="6" y="4.5" width="12" height="17" rx="2"/><rect x="9" y="2.5" width="6" height="4" rx="1"/></svg>',
+        downloads: '<svg viewBox="0 0 24 24" class="ic"><path d="M12 4v10M7.5 10.5L12 15l4.5-4.5M5 19.5h14"/></svg>'
       };
       document.getElementById("perm-icon").innerHTML =
         kindIcons[s.permission.kind] ||
         '<svg viewBox="0 0 24 24" class="ic"><path d="M12 3l7 2.8V11c0 4.6-3 7.9-7 9.2C8 18.9 5 15.6 5 11V5.8z"/><path d="M12 8v4M12 15.5h.01"/></svg>';
+      /* An alertdialog takes focus: Block is the safe
+         default, and keyboard/screen-reader users land
+         on the decision instead of hunting for it. */
+      document.getElementById("perm-deny").focus();
     }
   }
   var zi = document.getElementById("zoom-ind");
@@ -2029,7 +2348,14 @@ function renderTabSearchList(q) {
   var list = document.getElementById("tabsearch-list");
   list.innerHTML = "";
   if (!state) return;
-  q = (q || "").toLowerCase();
+  var terms = searchFold(q || "").split(/\s+/).filter(Boolean);
+  function tabMatches(t) {
+    var title = searchFold(t.title || "");
+    var url = searchFold(t.url || "");
+    return terms.every(function (term) {
+      return title.indexOf(term) >= 0 || url.indexOf(term) >= 0;
+    });
+  }
   function row(tab, closed, action) {
     var b = document.createElement("button");
     b.className = "ts-row" + (closed ? " closed" : "") +
@@ -2056,7 +2382,7 @@ function renderTabSearchList(q) {
     list.appendChild(b);
   }
   var open = (state.tabs || []).filter(function (t) {
-    return !q || (t.title || "").toLowerCase().indexOf(q) >= 0 || (t.url || "").toLowerCase().indexOf(q) >= 0;
+    return tabMatches(t);
   });
   if (open.length) {
     var h = document.createElement("div"); h.className = "ts-head"; h.textContent = "Open tabs";
@@ -2069,7 +2395,7 @@ function renderTabSearchList(q) {
     });
   }
   var closed = (state.closedTabs || []).filter(function (t) {
-    return !q || (t.title || "").toLowerCase().indexOf(q) >= 0 || (t.url || "").toLowerCase().indexOf(q) >= 0;
+    return tabMatches(t);
   });
   if (closed.length) {
     var h2 = document.createElement("div"); h2.className = "ts-head"; h2.textContent = "Recently closed";
@@ -2086,7 +2412,7 @@ function renderTabSearchList(q) {
   if (!open.length && !closed.length) {
     var empty = document.createElement("div");
     empty.className = "ts-empty";
-    empty.textContent = q ? "No tabs match your search" : "No tabs to show";
+    empty.textContent = terms.length ? "No tabs match your search" : "No tabs to show";
     list.appendChild(empty);
   }
 }
@@ -2268,6 +2594,12 @@ var shellNoticeSeq = 0;
 var shellNoticeShown = false;
 var shellNoticeKind = null;
 var shellNoticeTimer = null;
+/* Update pill: snapshot-driven (s.update.banner), no expiry —
+   it stays until the update is dismissed, installed, or the
+   dialog opens. Its own shown flag + paint key, distinct
+   from the shell notice's lifecycle above. */
+var updatePillShown = false;
+var updatePillKey = "";
 /* Dismiss ONLY: expiry and panel-open retirement land here,
    and a dismiss never opens a blocked popup — opening is
    the pill click's own verb (popup_open). */
@@ -2282,6 +2614,16 @@ function dismissShellNotice(notify) {
   toast.classList.remove("warn");
   toast.title = "Open Downloads";
   if (notify) send({ t: "shell_notice_dismiss" });
+}
+
+/* The pill is a button (keyboard-operable); announcements
+   ride a separate non-interactive status region, so a
+   screen reader hears the message itself, not a label. */
+function announceToast() {
+  var lead = document.getElementById("dl-toast-lead").textContent;
+  var name = document.getElementById("dl-toast-name").textContent;
+  document.getElementById("dl-toast-status").textContent =
+    name ? lead + ": " + name : lead;
 }
 
 function sendDl(payload) {
@@ -2321,6 +2663,7 @@ function closeSuggest(notify) {
   suggestSel = -1;
   suggestEl.classList.remove("on");
   suggestListEl.textContent = "";
+  syncSuggestAria();
   /* The app owns the chrome-rect extension for this
      overlay; tell it the dropdown closed so the rect is
      restored (opening is implied by the query itself). */
@@ -2331,12 +2674,28 @@ function sugIconUri(v) {
   return typeof v === "string" && v.indexOf("data:image/png;base64,") === 0 ? v : null;
 }
 
+/* The address bar is a combobox over the suggestion
+   listbox: expanded state and the active descendant
+   follow the painted rows, so a screen reader hears
+   the popup open and which row the arrows landed on
+   while DOM focus stays in the bar. */
+function syncSuggestAria() {
+  addr.setAttribute("aria-expanded", suggestOpen ? "true" : "false");
+  if (suggestOpen && suggestSel >= 0) {
+    addr.setAttribute("aria-activedescendant", "sug-opt-" + suggestSel);
+  } else {
+    addr.removeAttribute("aria-activedescendant");
+  }
+}
+
 function paintSuggest() {
   suggestListEl.textContent = "";
   suggestRows.forEach(function (row, i) {
     var el = document.createElement("div");
     el.className = "sug-row" + (row.go ? " go" : "") + (i === suggestSel ? " sel" : "");
     el.setAttribute("role", "option");
+    el.id = "sug-opt-" + i;
+    el.setAttribute("aria-selected", i === suggestSel ? "true" : "false");
     el.dataset.idx = String(i);
     var kind = document.createElement("span");
     kind.className = "sug-kind";
@@ -2384,6 +2743,7 @@ function paintSuggest() {
     }
     suggestListEl.appendChild(el);
   });
+  syncSuggestAria();
 }
 
 /* The app's answer push: {query, items:[{url,title,kind}]}.
@@ -2549,6 +2909,7 @@ function syncDownloads(s) {
         '<path d="M12 3v11M7.5 10L12 14.5 16.5 10M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/>';
       toast.classList.toggle("warn", blocked || failedNotice);
       document.getElementById("dl-toast-action").textContent = "Open";
+      announceToast();
       toast.classList.add("on");
       dlToastShown = true;
       badge.classList.remove("pulse");
@@ -2589,6 +2950,7 @@ function syncDownloads(s) {
         : shellNotice.kind === "reader" ? "Reader"
         : shellNotice.kind === "address" ? "Address"
         : shellNotice.kind === "session" ? "Session"
+        : shellNotice.kind === "update" ? "Update"
         : shellNotice.success ? "Done" : "Notice";
       var noticeText = shellNotice.text || "";
       /* The popup notice's text already leads with "Popup
@@ -2611,6 +2973,7 @@ function syncDownloads(s) {
         ? '<path d="M4.5 12.5l5 5L19.5 7"/>'
         : '<path d="M12 4L2.8 20h18.4z"/><path d="M12 10v4.5M12 17.5h.01"/>';
       toast.classList.toggle("warn", !shellNotice.success);
+      announceToast();
       toast.classList.add("shell-notice");
       toast.title = isPopup ? "Open the blocked popup" : "Dismiss";
       toast.classList.add("on");
@@ -2625,6 +2988,53 @@ function syncDownloads(s) {
        retired it): mirror the clear locally, no verb. */
     shellNoticeSeq = 0;
     if (shellNoticeShown) dismissShellNotice(false);
+  }
+  /* The update pill rides the same toast element, below
+     download and shell notices and every panel, with NO
+     expiry: an available update waits until the user acts.
+     A click opens the dialog (the click handler's first
+     branch). Painted from the snapshot's banner flag, so a
+     dismissal or an opened dialog retires it in Rust and
+     this mirrors that. */
+  var upd = (s.update && typeof s.update === "object") ? s.update : null;
+  var wantUpdatePill = !!(upd && upd.banner && !upd.open &&
+    !(notice && notice.open) && !shellNoticeShown &&
+    !wantOpen && !ppOpen && !tpOpen &&
+    !s.helpOpen && !s.tabSearchOpen && !s.sitePanelOpen);
+  if (wantUpdatePill) {
+    var pillKey = String(upd.state || "") + "|" + String(upd.version || "");
+    if (!updatePillShown || pillKey !== updatePillKey) {
+      updatePillKey = pillKey;
+      document.getElementById("dl-toast-lead").textContent = "Update available";
+      document.getElementById("dl-toast-name").textContent =
+        upd.state === "staged"
+          ? "Pico " + (upd.version || "") + " is ready to install"
+          : "Pico " + (upd.version || "") + " — see what's new";
+      document.getElementById("dl-toast-action").textContent = "View";
+      document.getElementById("dl-toast-icon").innerHTML =
+        '<path d="M12 3v11M7.5 10L12 14.5 16.5 10M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/>';
+      toast.classList.remove("warn");
+      toast.classList.add("shell-notice");
+      toast.title = "View the update";
+      toast.classList.add("on");
+      announceToast();
+    }
+    updatePillShown = true;
+  } else if (updatePillShown) {
+    updatePillShown = false;
+    updatePillKey = "";
+    /* Only hide the element when no other notice owns it. */
+    if (!shellNoticeShown && !(notice && notice.open)) {
+      var pillHadFocus = document.activeElement === toast;
+      toast.classList.remove("on");
+      toast.classList.remove("shell-notice");
+      toast.title = "Open Downloads";
+      /* A focused pill must not drop focus to <body> when it
+         hides (dismissed, a panel opened, the dialog opened):
+         land on the address bar, which the dialog then also
+         records as its return target. */
+      if (pillHadFocus) addr.focus();
+    }
   }
   /* Global default connections: never revalue while focused. */
   var defSel = document.getElementById("dl-default-conn");
@@ -2691,6 +3101,22 @@ document.getElementById("downloads").addEventListener("click", function () {
 });
 document.getElementById("dp-close").addEventListener("click", function () { closeDownloads(); });
 document.getElementById("dl-toast").addEventListener("click", function () {
+  /* The update pill's click opens the update dialog; it
+     never dismisses the update (Dismiss in the dialog does).
+     The pill itself is about to hide, so it can never be the
+     dialog's return target: record the address bar BEFORE
+     hiding it, and the dialog returns focus there. */
+  if (updatePillShown) {
+    updateReturnEl = addr;
+    updatePillShown = false;
+    updatePillKey = "";
+    var utoast = document.getElementById("dl-toast");
+    utoast.classList.remove("on");
+    utoast.classList.remove("shell-notice");
+    utoast.title = "Open Downloads";
+    send({ t: "update_open" });
+    return;
+  }
   /* The pill click is the ONLY path that opens a blocked
      popup; expiry/panel retirement dismiss only. Other
      shell notices dismiss. A download notice does what
@@ -3039,7 +3465,243 @@ document.getElementById("site-zoom-in").addEventListener("click", function () { 
 document.getElementById("site-zoom-out").addEventListener("click", function () { send({ t: "zoom", dir: -1 }); });
 document.getElementById("perm-allow").addEventListener("click", function () { send({ t: "permission_answer", allow: true, token: permToken }); });
 document.getElementById("perm-deny").addEventListener("click", function () { send({ t: "permission_answer", allow: false, token: permToken }); });
+document.getElementById("find-case").addEventListener("click", function () { send({ t: "find_case_toggle" }); document.getElementById("find-input").focus(); });
 document.getElementById("find-close").addEventListener("click", function () { send({ t: "find_close" }); });
+/* Filter the shortcut rows by name or keys: every word
+   typed must appear in the row, any order (the same
+   multi-word rule as the other search boxes). A group
+   head shows only while one of its rows does. */
+function filterHelp(query) {
+  var terms = searchFold(query).split(/\s+/).filter(function (t) { return t; });
+  var head = null, headShown = false, any = false;
+  document.querySelectorAll("#help-list .help-head, #help-list .help-row").forEach(function (el) {
+    if (el.classList.contains("help-head")) {
+      if (head) head.style.display = headShown ? "" : "none";
+      head = el; headShown = false;
+      return;
+    }
+    var text = searchFold(el.textContent);
+    var show = terms.every(function (t) { return text.indexOf(t) !== -1; });
+    el.style.display = show ? "" : "none";
+    if (show) { headShown = true; any = true; }
+  });
+  if (head) head.style.display = headShown ? "" : "none";
+  document.getElementById("help-empty").hidden = any;
+}
+document.getElementById("help-search-input").addEventListener("input", function (ev) {
+  filterHelp(ev.target.value);
+});
+document.getElementById("help-close").addEventListener("click", function () { send({ t: "help_close" }); });
+/* The help dialog is modal while open: Tab cycles inside it
+   (the update dialog's pattern). */
+document.getElementById("helppanel").addEventListener("keydown", function (ev) {
+  if (ev.key !== "Tab") return;
+  var els = Array.prototype.slice.call(
+    this.querySelectorAll("button:not([hidden]):not(:disabled), input:not([hidden]):not(:disabled)"));
+  if (!els.length) return;
+  var idx = els.indexOf(document.activeElement);
+  ev.preventDefault();
+  var next = ev.shiftKey
+    ? els[(idx <= 0 ? els.length : idx) - 1]
+    : els[(idx + 1) % els.length];
+  next.focus();
+});
+document.getElementById("help-diagnostics").addEventListener("click", function () { send({ t: "diagnostics_copy" }); });
+
+/* --- updates ------------------------------------------------------
+   One snapshot field (s.update) drives the help panel's
+   Updates row, the dialog and the notice pill. The chrome
+   sends payload-free verbs only; the release, its notes and
+   every URL stay on the Rust side. Notes arrive as parsed
+   blocks and are built with DOM nodes and textContent —
+   release text is never markup here. */
+var updateWasOpen = false;
+var updateReturnEl = null;
+var updateNotesKey = "";
+
+function updateStatusText(u) {
+  var v = u.version ? "Pico " + u.version : "A new version";
+  switch (u.state) {
+    case "checking": return "Checking for updates…";
+    case "available": return v + " is available";
+    case "downloading": return "Downloading " + v + "… " + (u.progressPct || 0) + "%";
+    case "verifying": return "Verifying the download…";
+    case "staged": return v + " is ready — restart to finish";
+    case "failed": return u.error || "The update did not finish";
+    case "up_to_date": return "Pico is up to date";
+    default: return "No update waiting";
+  }
+}
+
+function renderUpdateNotes(blocks) {
+  var key = JSON.stringify(blocks || []);
+  if (key === updateNotesKey) return;
+  updateNotesKey = key;
+  var box = document.getElementById("update-notes");
+  while (box.firstChild) box.removeChild(box.firstChild);
+  var list = null;
+  function spansInto(el, spans) {
+    (spans || []).forEach(function (span) {
+      var node = document.createTextNode(String(span.text || ""));
+      if (span.code) {
+        var code = document.createElement("code");
+        code.appendChild(node);
+        node = code;
+      }
+      if (span.bold) {
+        var strong = document.createElement("strong");
+        strong.appendChild(node);
+        node = strong;
+      }
+      el.appendChild(node);
+    });
+  }
+  (blocks || []).forEach(function (block) {
+    if (block.kind === "bullet") {
+      if (!list) { list = document.createElement("ul"); box.appendChild(list); }
+      var li = document.createElement("li");
+      spansInto(li, block.spans);
+      list.appendChild(li);
+      return;
+    }
+    list = null;
+    /* Headings and sections are real h3 elements, so a
+       screen reader can navigate the notes by heading. */
+    var el = document.createElement(
+      block.kind === "heading" || block.kind === "section" ? "h3" : "p");
+    el.className = block.kind === "heading" ? "update-note-heading" :
+      block.kind === "section" ? "update-note-section" : "update-note-para";
+    spansInto(el, block.spans);
+    box.appendChild(el);
+  });
+  if (!box.firstChild) {
+    var p = document.createElement("p");
+    p.className = "update-note-para";
+    p.textContent = "No release notes for this version.";
+    box.appendChild(p);
+  }
+}
+
+function renderUpdate(s) {
+  var u = (s.update && typeof s.update === "object") ? s.update
+    : { state: "idle", open: false, version: "", progressPct: 0, autoCheck: true };
+  var busy = u.state === "downloading" || u.state === "verifying";
+  document.getElementById("help-update-version").textContent =
+    "Pico " + (u.currentVersion || s.version || "");
+  document.getElementById("help-update-status").textContent = updateStatusText(u);
+  var checkBtn = document.getElementById("help-update-check");
+  var hasRelease = !!u.version;
+  checkBtn.textContent =
+    (u.state === "available" || u.state === "staged" ||
+     (u.state === "failed" && hasRelease)) ? "View update" : "Check for updates";
+  checkBtn.disabled = busy || u.state === "checking";
+  var autoBtn = document.getElementById("help-update-auto");
+  autoBtn.setAttribute("aria-pressed", u.autoCheck ? "true" : "false");
+  autoBtn.textContent = u.autoCheck ? "On" : "Off";
+
+  var panel = document.getElementById("updatepanel");
+  var open = !!u.open;
+  panel.classList.toggle("on", open);
+  document.getElementById("update-title").textContent =
+    u.state === "staged" ? "Restart to update" :
+    u.state === "downloading" || u.state === "verifying" ? "Downloading update" :
+    u.state === "failed" ? "Update did not finish" :
+    hasRelease ? "Pico " + u.version + " is available" : "Update available";
+  renderUpdateNotes(u.notesBlocks);
+  var progress = document.getElementById("update-progress");
+  progress.hidden = !busy;
+  if (busy) {
+    var pct = u.state === "verifying" ? 100 : Math.max(0, Math.min(100, u.progressPct || 0));
+    document.getElementById("update-progress-bar").style.width = pct + "%";
+    document.getElementById("update-progress-track").setAttribute("aria-valuenow", String(pct));
+    document.getElementById("update-progress-text").textContent =
+      u.state === "verifying" ? "Verifying…" : pct + "%";
+  }
+  document.getElementById("update-status").textContent =
+    u.state === "available" ? "Installing downloads the new version first. Pico restarts only when you say so, and your tabs come back." :
+    u.state === "staged" ? "The new version is downloaded and checked. Restarting swaps it in and reopens your tabs." :
+    u.state === "downloading" ? "You can keep browsing. Cancel stops the download and keeps this version." :
+    u.state === "verifying" ? "Checking the download before it is staged." :
+    updateStatusText(u);
+  var dlActive = 0;
+  try { dlActive = dlSnapshotOf(s).active_count || 0; } catch (e) { dlActive = 0; }
+  document.getElementById("update-downloads-warn").hidden =
+    !((u.state === "available" || u.state === "staged") && dlActive > 0);
+  var installBtn = document.getElementById("update-install");
+  installBtn.hidden = !(u.state === "available" || (u.state === "failed" && hasRelease));
+  installBtn.textContent = u.state === "failed" ? "Try again" : "Install update";
+  document.getElementById("update-restart").hidden = u.state !== "staged";
+  document.getElementById("update-cancel").hidden = u.state !== "downloading";
+  document.getElementById("update-later").hidden = busy;
+  document.getElementById("update-view-release").hidden = busy;
+  document.getElementById("update-close").hidden = busy;
+
+  function focusSafe() {
+    /* Dismiss is the safe landing spot — never Install or
+       Restart, which a stray Enter would trigger. While
+       busy Dismiss hides and Cancel is the safe action. */
+    var ids = ["update-later", "update-cancel", "update-close", "update-install", "update-restart"];
+    for (var i = 0; i < ids.length; i++) {
+      var el = document.getElementById(ids[i]);
+      if (!el.hidden && !el.disabled) { el.focus(); return; }
+    }
+  }
+  if (open && !updateWasOpen) {
+    /* Keep a return target recorded before the pill hid;
+       otherwise record the current focus, unless it is
+       <body> or the (now hidden) pill — those return to
+       the address bar instead of nowhere. */
+    var ae = document.activeElement;
+    if (ae && ae !== document.body && ae.id !== "dl-toast" && !panel.contains(ae)) {
+      updateReturnEl = ae;
+    } else if (!updateReturnEl || !document.contains(updateReturnEl)) {
+      updateReturnEl = addr;
+    }
+    focusSafe();
+  } else if (open && (!document.activeElement ||
+      document.activeElement === document.body ||
+      (document.activeElement.hidden && panel.contains(document.activeElement)))) {
+    /* The button that held focus just hid (Install became
+       Cancel, say): land on the safe action, never nowhere. */
+    focusSafe();
+  } else if (!open && updateWasOpen) {
+    returnFocusIfOrphaned(updateReturnEl, panel);
+    updateReturnEl = null;
+  }
+  updateWasOpen = open;
+}
+
+document.getElementById("help-update-check").addEventListener("click", function () {
+  var u = state && state.update;
+  if (u && (u.state === "available" || u.state === "staged" ||
+      (u.state === "failed" && u.version))) {
+    send({ t: "update_open" });
+  } else {
+    send({ t: "update_check" });
+  }
+});
+document.getElementById("help-update-auto").addEventListener("click", function () {
+  send({ t: "update_auto_toggle" });
+});
+document.getElementById("update-install").addEventListener("click", function () { send({ t: "update_install" }); });
+document.getElementById("update-restart").addEventListener("click", function () { send({ t: "update_restart" }); });
+document.getElementById("update-later").addEventListener("click", function () { send({ t: "update_dismiss" }); });
+document.getElementById("update-cancel").addEventListener("click", function () { send({ t: "update_cancel" }); });
+document.getElementById("update-close").addEventListener("click", function () { send({ t: "update_close" }); });
+document.getElementById("update-view-release").addEventListener("click", function () { send({ t: "update_view_release" }); });
+/* The dialog is modal while open: Tab cycles inside it. */
+document.getElementById("updatepanel").addEventListener("keydown", function (ev) {
+  if (ev.key !== "Tab") return;
+  var els = Array.prototype.slice.call(
+    this.querySelectorAll("button:not([hidden]):not(:disabled), #update-notes"));
+  if (!els.length) return;
+  var idx = els.indexOf(document.activeElement);
+  ev.preventDefault();
+  var next = ev.shiftKey
+    ? els[(idx <= 0 ? els.length : idx) - 1]
+    : els[(idx + 1) % els.length];
+  next.focus();
+});
 document.getElementById("find-next").addEventListener("click", function () { send({ t: "find_step", dir: 1 }); });
 document.getElementById("find-prev").addEventListener("click", function () { send({ t: "find_step", dir: -1 }); });
 var findTimer = null;
@@ -3093,6 +3755,7 @@ addr.addEventListener("input", function () {
      and any keyboard selection into them. */
   suggestGen++;
   suggestSel = -1;
+  syncSuggestAria();
   addrDirtyTabId = state ? state.active : null;
   if (suggestTimer !== null) clearTimeout(suggestTimer);
   var q = addr.value.trim();
@@ -3172,7 +3835,21 @@ addr.addEventListener("paste", function (ev) {
 window.addEventListener("blur", function () { if (dragTab) endDrag(); });
 
 document.addEventListener("keydown", function (ev) {
+  if (ev.key === "Escape" && state && state.permission) {
+    send({ t: "permission_answer", allow: false, token: permToken });
+    return;
+  }
   if (ev.key === "Escape" && dragTab) { endDrag(); return; }
+  if (ev.key === "Escape" && state && state.update && state.update.open) {
+    /* Esc closes the dialog only while it is not busy; mid-
+       download it is swallowed here so it cannot stop the
+       page load behind the dialog either. */
+    if (state.update.state !== "downloading" && state.update.state !== "verifying") {
+      send({ t: "update_close" });
+    }
+    return;
+  }
+  if (ev.key === "Escape" && state && state.helpOpen) { send({ t: "help_close" }); return; }
   if (ev.key === "Escape" && state && state.tabSearchOpen) { send({ t: "tab_search_close" }); return; }
   if (ev.key === "Escape" && state && state.sitePanelOpen) { send({ t: "site_panel_close" }); return; }
   if (ev.key === "Escape" && state && state.findOpen) { send({ t: "find_close" }); return; }
@@ -3229,7 +3906,15 @@ document.addEventListener("keydown", function (ev) {
   else if (mod && !ev.altKey && ev.key === "PageDown") { ev.preventDefault(); send({ t: "cycle_tab", dir: 1 }); }
   else if (mod && !ev.altKey && ev.key === "PageUp") { ev.preventDefault(); send({ t: "cycle_tab", dir: -1 }); }
   else if (!mod && !ev.shiftKey && !ev.altKey && ev.key === "F11") { ev.preventDefault(); send({ t: "fullscreen_toggle" }); }
+  else if (!mod && !ev.shiftKey && !ev.altKey && ev.key === "F1") {
+    ev.preventDefault();
+    send({ t: state && state.helpOpen ? "help_close" : "help_open" });
+  }
   else if (!ev.shiftKey && !ev.altKey && ev.key === "F5") { ev.preventDefault(); send({ t: "reload" }); }
+  else if (ev.altKey && ev.shiftKey && !mod && (ev.key === "d" || ev.key === "D")) {
+    ev.preventDefault();
+    if (state) sendTab({ action: "duplicate", tab: state.active });
+  }
   else if (ev.altKey && !mod && ev.key === "ArrowLeft") { ev.preventDefault(); send({ t: "back" }); }
   else if (ev.altKey && !mod && ev.key === "ArrowRight") { ev.preventDefault(); send({ t: "forward" }); }
   else if (ev.altKey && !mod && ev.key === "Home") { ev.preventDefault(); send({ t: "home" }); }

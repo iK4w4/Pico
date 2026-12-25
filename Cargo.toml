@@ -1,6 +1,6 @@
 [package]
 name = "pico"
-version = "0.44.0"
+version = "0.45.0"
 edition = "2021"
 description = "A tiny single-file Windows browser for local development: finds running dev servers, blocks ads and trackers, and manages downloads."
 license = "MIT"
@@ -50,8 +50,9 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
-# No build script and no embedded manifest: the only resource linked
-# into the exe is the icon-only assets/pico.res (see .cargo/config.toml).
+# No embedded manifest: the only resource linked into the exe is
+# the icon-only assets/pico.res (see .cargo/config.toml). The
+# build script only exports the hybrid-graphics driver hints.
 # `cargo run --example pe_gate` verifies this on the release binary.
 
 [profile.release]

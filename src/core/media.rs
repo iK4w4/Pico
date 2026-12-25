@@ -79,7 +79,48 @@ pub fn compose_user_agent(runtime_version: Option<&str>) -> String {
 /// Pico's WebViews share one user-data folder, and WebView2
 /// environments created over one folder must agree on options
 /// (wry's `with_additional_browser_args` warning).
-pub const PICO_BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required";
+///
+/// The force-high-performance pair asks the runtime's GPU
+/// process for the discrete GPU on hybrid-graphics laptops.
+/// Rendering happens in that child process, so host-side
+/// mechanisms (exe exports, the Windows per-app graphics
+/// preference) cannot reach it — this switch is the one
+/// lever that does. It is a Chromium switch, not a
+/// documented WebView2 option; a runtime that does not
+/// know it ignores it, and the software-rendering fallback
+/// (`--disable-gpu` after a failed first start) still
+/// wins over it. Both spellings ride along because the
+/// hyphenated form is the switch name in Chromium source
+/// while the underscored form is what WebView2 embedders
+/// report working; an unknown switch is ignored.
+pub const PICO_BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required --force-high-performance-gpu --force_high_performance_gpu";
+
+/// The pinned arguments without the force-high-performance
+/// pair, for when the user explicitly chose power saving
+/// for Pico in Windows graphics settings. That choice is
+/// theirs: the registry value is kept (see
+/// `core::gpupref`) and the switch that would override it
+/// in the GPU child process is not passed.
+pub const PICO_BROWSER_ARGS_POWER_SAVING: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required";
+
+/// Compose the additional browser arguments for one
+/// launch. `force_high_performance` is false only when
+/// the user's explicit power-saving choice was kept;
+/// `software_rendering` appends the logged fallback flag
+/// after a failed first start. Every WebView in the
+/// launch must use the same composed string.
+pub fn browser_args(force_high_performance: bool, software_rendering: bool) -> String {
+    let base = if force_high_performance {
+        PICO_BROWSER_ARGS
+    } else {
+        PICO_BROWSER_ARGS_POWER_SAVING
+    };
+    if software_rendering {
+        format!("{base} --disable-gpu")
+    } else {
+        base.to_string()
+    }
+}
 
 /// Features that may be named in a `--disable-features=` list:
 /// Edge UI extras only (mini menu, PDF UI, SmartScreen). No
@@ -89,14 +130,20 @@ const ALLOWED_DISABLED_FEATURES: &[&str] = &["msWebOOUI", "msPdfOOUI", "msSmartS
 
 /// Is an additional-browser-arguments string media-safe? Every
 /// whitespace-separated flag must be on the allowlist:
-/// `--disable-features=<only Edge UI extras>` and the
-/// gesture-free autoplay policy. Anything else — any other flag,
-/// any other disable-features entry, an `--enable-features`, a
-/// proxy, a media/GPU/QUIC/WebRTC switch of any spelling — is
-/// refused. An empty string is safe (it sets nothing).
+/// `--disable-features=<only Edge UI extras>`, the
+/// gesture-free autoplay policy, and the two
+/// force-high-performance-GPU spellings (adapter choice
+/// only; no codec, EME, or transport behavior). Anything
+/// else — any other flag, any other disable-features
+/// entry, an `--enable-features`, a proxy, any other
+/// media/GPU/QUIC/WebRTC switch — is refused. An empty
+/// string is safe (it sets nothing).
 pub fn args_are_media_safe(args: &str) -> bool {
     args.split_whitespace().all(|flag| {
-        if flag == "--autoplay-policy=no-user-gesture-required" {
+        if flag == "--autoplay-policy=no-user-gesture-required"
+            || flag == "--force-high-performance-gpu"
+            || flag == "--force_high_performance_gpu"
+        {
             return true;
         }
         if let Some(list) = flag.strip_prefix("--disable-features=") {

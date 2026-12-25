@@ -532,6 +532,28 @@ pub fn route_new_window(raw_url: &str) -> NewWindowRoute {
     NewWindowRoute::Deny("scheme-not-allowed")
 }
 
+/// External protocols Pico hands to the OS: mail and phone
+/// links are dead clicks otherwise. The allowlist is exact
+/// — no other scheme ever reaches the OS opener. Matching is
+/// ASCII case-insensitive on the scheme only; leading space
+/// or control characters never match, so an obfuscated
+/// spelling cannot slip through as a different scheme.
+pub fn is_external_protocol(url: &str) -> bool {
+    let lower = url.get(..7).map(str::to_ascii_lowercase);
+    matches!(lower.as_deref(), Some("mailto:"))
+        || url.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("tel:"))
+}
+
+/// Whether an external-protocol request may hand off to the
+/// OS now. Only a user gesture may launch another app: a
+/// page script opening `mailto:`/`tel:` on its own is a
+/// popup like any other, blocked with a one-click way to
+/// open it instead of launching the mail or phone app
+/// unprompted.
+pub fn external_protocol_allowed(url: &str, user_initiated: bool) -> bool {
+    user_initiated && is_external_protocol(url)
+}
+
 /// Where an address-bar submission goes.
 ///
 /// Start-page *cards* (services, recents, socials) are launcher
@@ -973,6 +995,21 @@ mod tests {
             route_new_window("pico://start"),
             NewWindowRoute::OpenTab(START_URL.to_string())
         );
+    }
+
+    #[test]
+    fn external_protocols_need_a_user_gesture() {
+        assert!(external_protocol_allowed("mailto:a@example.com", true));
+        assert!(external_protocol_allowed("MAILTO:a@example.com", true));
+        assert!(external_protocol_allowed("tel:+123", true));
+        // No gesture: a page must not launch another app.
+        assert!(!external_protocol_allowed("mailto:a@example.com", false));
+        assert!(!external_protocol_allowed("tel:+123", false));
+        // Exact allowlist only, however it is spelled.
+        assert!(!external_protocol_allowed("sms:+123", true));
+        assert!(!external_protocol_allowed(" mailto:a@example.com", true));
+        assert!(!external_protocol_allowed("mailto", true));
+        assert!(!is_external_protocol("https://example.com"));
     }
 
     #[test]

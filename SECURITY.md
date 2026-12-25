@@ -10,9 +10,10 @@ sensitive, use a mainstream browser.
 
 ## Verifying the release download
 
-Each release lists the size and SHA-256 of its `Pico.exe` in its
-release notes. If your copy's hash differs, it is not the file
-published from this tree. On Windows:
+Each release carries `Pico.exe`, a `.7z` of the same exe, and
+the size and SHA-256 of its `Pico.exe` in its release notes. If
+your copy's hash differs, it is not the file published from this
+tree. On Windows:
 
 ```
 certutil -hashfile Pico.exe SHA256
@@ -26,14 +27,103 @@ certutil -hashfile Pico.exe SHA256
   downloads** (below — fetched in the background and kept
   fresh on each list's own schedule); **downloads you start**
   (below — fetched by Pico's own HTTP client, with the
-  cookies the page's site set, scoped as described); and a
-  **Google search** when you type non-URL text into the
-  address bar. Everything else is the page traffic you
-  asked for, carried by WebView2.
+  cookies the page's site set, scoped as described); the
+  **update check** (below — one request for the latest
+  release, and the release asset itself only when you
+  click to install); and a **Google search** when you type
+  non-URL text into the address bar. Everything else is
+  the page traffic you asked for, carried by WebView2.
 - The WebView2 rendering engine is Microsoft's: its
   security patches arrive through Edge / Windows Update,
-  not from this project. Pico itself has no auto-update
-  mechanism.
+  not from this project. Pico's own updates are described
+  under Auto-update below.
+
+## Auto-update
+
+Pico checks for a newer release at startup when a check
+is due — at most once every six hours — and installs one
+only when you click to install it. You can check manually
+any time from the F1 help panel, and the automatic check
+can be turned off. Dismissing a version silences its
+notice pill only: a manual check, or the F1 panel, can
+still show that version and offer to install it.
+Precisely:
+
+- **The only requests are two.** The check is a single
+  `GET https://api.github.com/repos/iK4w4/Pico/releases/latest`.
+  When — and only when — you click to install, Pico
+  downloads the approved release asset named in that
+  response. Nothing else is requested: no telemetry, no
+  account, no token, no identifier for you or your PC.
+  The requests carry no cookies and no credentials, and
+  every hop of both fetches, redirects included, must
+  stay on HTTPS port 443 on an allowlisted host or the
+  fetch is refused before that hop is requested.
+- **The SHA-256 is mandatory.** The downloaded exe is
+  installed only if its SHA-256 matches the hash
+  published with the release. A missing hash, a
+  mismatched hash, or an asset that is not the approved
+  one stops the update; there is no override.
+- **What the hash proves, and what it does not.** It
+  proves integrity: the bytes Pico installs are the
+  bytes the release published, so a corrupted download
+  or a tampered mirror cannot slip a different exe in.
+  It does not prove authenticity against a compromised
+  release account — whoever controls the account
+  controls both the asset and its published hash, and
+  Pico has no separate signature to check against.
+  Treat the release account as part of the trust
+  boundary, the same as for a manual download.
+- **Check-only by default.** The automatic check runs
+  at startup when the last check (automatic or manual)
+  was six or more hours ago, so at most once every six
+  hours; a manual check from F1 runs any time. The check
+  downloads no exe and changes nothing on disk beyond
+  recording when it last ran and which version, if any,
+  you dismissed. Installing is always your click.
+- **Staging and backup beside the exe.** This is the one
+  exception to "nothing is written beside the exe":
+  while an update installs, the staged new exe and the
+  backup of the previous exe sit in the same folder as
+  `Pico.exe`, so the swap and any rollback never cross
+  folders or volumes. Your data folder
+  (`%LOCALAPPDATA%\Pico`) is not touched by an update.
+- **Rollback blocks the version.** If the new version
+  fails and Pico rolls back to the previous exe, that
+  version is blocked from automatic offers: the startup
+  check does not offer it again. A manual check can
+  still show it, and installing it again is then an
+  explicit choice, never an automatic one. A later
+  release is unaffected.
+- **No Mark-of-the-Web on the swapped exe.** A browser
+  download is stamped as coming from the internet; the
+  exe Pico swaps in during an update carries no such
+  stamp, because Pico — not a browser download —
+  placed it. Windows therefore shows no
+  downloaded-file warning for it. The SHA-256 check
+  above is the gate that replaces that warning, which
+  is why it has no override.
+
+## Graphics preference
+
+At startup, before any window opens, Pico registers a
+high-performance graphics preference for its own exe path:
+one string value, named by the full path to `Pico.exe`,
+under `HKCU\Software\Microsoft\DirectX\UserGpuPreferences`
+(`GpuPreference=2;`). This is the same per-app setting
+Windows Settings (System → Display → Graphics) writes. On
+a laptop with an integrated and a discrete GPU it puts
+rendering on the discrete GPU, which can use more battery
+than the integrated one. Pico also passes WebView2 a
+force-high-performance switch — unless you have explicitly
+chosen power saving for Pico in Windows graphics settings:
+that choice is kept, never overwritten, and the force
+switch is dropped for that launch so the choice holds.
+Moving `Pico.exe` registers the preference for its new
+path on the next start; the value for the old path stays
+until you remove it. This registry value, and an update's
+staging files beside the exe, are the only things Pico
+writes outside its data folder (below).
 
 ## Downloads
 
@@ -150,8 +240,10 @@ machine:
 
 ## Navigation and the shell
 
-- The address bar accepts **http, https and Pico's
-  internal pages** — nothing else.
+- The address bar accepts **http, https, Pico's
+  internal pages, local file paths** (served through
+  the loopback server above) **and `view-source:`**
+  for the page you are on — nothing else.
 - Privileged start-page actions (opening files,
   revealing paths) are accepted only from the start
   tab while it is actually showing the internal start
@@ -168,8 +260,10 @@ machine:
   can click to open it anyway — it never opens itself.
   The known cost: popup-based sign-in flows on some
   sites break. `mailto:` and `tel:` links hand off to
-  the apps Windows has registered for them; no other
-  scheme leaves Pico.
+  the apps Windows has registered for them only when
+  you click them; a page opening one on its own is
+  blocked like any other popup. No other scheme
+  leaves Pico.
 - Right-click **Inspect** (DevTools) is available,
   aimed at the local-development use case.
 
@@ -213,15 +307,19 @@ machine:
 
 ## Permissions
 
-- Camera, microphone, location and notifications
-  **ask first**. Your answer is remembered per origin
-  (in the state file) and applied without asking
-  again; clearing a site's data from the site panel
-  forgets its answers too.
-- Clipboard **read** is allowed without asking — a
-  deliberate trade for a local-development browser,
-  stated here so it is not a surprise. Every other
-  permission kind is denied by default.
+- Camera, microphone, location, notifications,
+  clipboard reading and multiple automatic downloads
+  **ask first**. Your answer is
+  remembered per origin (in the state file) and
+  applied without asking again; clearing a site's
+  data from the site panel forgets its answers too.
+  Clipboard reading means a page reading what you
+  copied without you pasting — pasting into a page
+  yourself never asks. A local file page has no
+  origin to remember a clipboard answer under, so it
+  asks once per launch; other origin-less requests
+  are denied. Every other permission kind is denied
+  by default.
 - A second request while a prompt is open denies the
   first rather than stranding it, and an answer only
   ever completes the exact prompt it was given to.
@@ -241,12 +339,19 @@ anything the Shield blocked.
 
 ## Your data
 
-- Everything Pico keeps lives in **`%LOCALAPPDATA%\Pico`**:
-  settings/state, `pico.log`, the filter lists, the
-  bookmarks/history store (`nav.json`), download task
-  records and the WebView2 browser profile (in the
-  `WebView2` subfolder). Nothing is written beside
-  the exe.
+- Everything Pico keeps lives in **`%LOCALAPPDATA%\Pico`**,
+  with two exceptions named below: settings/state,
+  `pico.log`, the filter lists, the bookmarks/history
+  store (`nav.json`), the open-tab session
+  (`session.json`), download task records, the site-icon
+  cache (`icons/`) and the WebView2 browser profile (in
+  the `WebView2` subfolder). The exceptions: an update's
+  staging files and previous-exe backup sit beside the
+  exe while an install or rollback runs (see
+  Auto-update), and the graphics preference is one
+  registry value under
+  `HKCU\Software\Microsoft\DirectX\UserGpuPreferences`,
+  named by the exe's path (see Graphics preference).
 - **An older layout is migrated on first run.** A
   legacy `data\` folder beside the exe (and the older
   `%APPDATA%\Pico` fallback home, if one exists) is
@@ -277,7 +382,8 @@ anything the Shield blocked.
   Pico**: whoever can copy the `%LOCALAPPDATA%\Pico`
   folder can copy
   the logins inside it — treat the folder as private.
-  Deleting the folder is a factory reset.
+  Deleting the folder is a factory reset, except that
+  the graphics-preference registry value (above) stays.
 - Download task records store the file's name, URL,
   size and state — and, for unfinished tasks only,
   the site's cookies (see Downloads). The URL of a
@@ -304,8 +410,9 @@ Web pages see the Chromium user-agent string of the
 product token removed. Several sign-in flows — notably
 Google's — reject or degrade the Edge token; this is
 a compatibility choice, disclosed here rather than
-hidden. Pico's own requests (the filter-list download
-and the download engine) identify as `Pico/<version>`.
+hidden. Pico's own requests (the filter-list download,
+the download engine and the update check) identify as
+`Pico/<version>`.
 
 ## Phone Teleport
 

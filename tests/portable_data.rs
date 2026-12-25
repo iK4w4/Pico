@@ -1226,7 +1226,7 @@ fn legacy_state_only_copy_verifies_its_own_scope() {
 }
 
 #[test]
-fn deep_tree_beyond_the_copy_cap_still_verifies() {
+fn deep_tree_beyond_the_copy_cap_verifies_but_keeps_the_source() {
     let root = tmp("legacy-deep");
     let legacy = seed_appdata(&root);
     let mut deep = legacy.join("WebView2");
@@ -1239,7 +1239,15 @@ fn deep_tree_beyond_the_copy_cap_still_verifies() {
     let outcome = migrate_legacy_home(&legacy, &home, true);
     assert!(outcome.attempted, "{outcome:?}");
     assert!(outcome.verified, "{outcome:?}");
-    assert!(outcome.source_removed, "{outcome:?}");
+    // The leaf past the depth cap was never copied, so it
+    // exists only at the source: removal is withheld and
+    // the leaf survives there.
+    assert!(!outcome.source_removed, "{outcome:?}");
+    assert!(outcome.removal_withheld_for_uncopied, "{outcome:?}");
+    assert_eq!(
+        fs::read(deep.join("leaf.txt")).expect("deep leaf kept at source"),
+        b"deep"
+    );
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -1506,7 +1514,7 @@ fn save_task_breaks_a_stale_lock() {
 }
 
 #[test]
-fn save_task_breaks_a_fresh_but_unmoved_lock_after_the_wait() {
+fn save_task_never_breaks_a_fresh_unmoved_lock() {
     use pico_core::core::download::{save_task, TaskState, TaskStatus};
     let root = tmp("lock-unmoved");
     let dir = root.join("downloads");
@@ -1536,9 +1544,10 @@ fn save_task_breaks_a_fresh_but_unmoved_lock_after_the_wait() {
     };
     save_task(&dir, &task).expect("the save proceeds");
     assert!(dir.join("11.json").is_file());
-    assert!(
-        !lock.exists(),
-        "the unmoved leftover was broken and our own lock released"
+    assert_eq!(
+        fs::read(&lock).expect("fresh lock survives"),
+        b"99999",
+        "a fresh lock is never broken, even unmoved: its holder may still be saving"
     );
     let _ = fs::remove_dir_all(&root);
 }
