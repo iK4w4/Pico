@@ -1,6 +1,6 @@
 [package]
 name = "pico"
-version = "0.45.0"
+version = "0.45.1"
 edition = "2021"
 description = "A tiny single-file Windows browser for local development: finds running dev servers, blocks ads and trackers, and manages downloads."
 license = "MIT"

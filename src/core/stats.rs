@@ -917,6 +917,69 @@ impl StatsBook {
         self.lock().lifetime
     }
 
+    /// Adopt a peer process's increments from a landed
+    /// state-save merge: `merged` is what the merge wrote,
+    /// `before` is this process's pre-merge snapshot, and
+    /// the difference is the peer's contribution (signed —
+    /// a peer reset merges below the snapshot). Applying
+    /// the DELTA under the lock, rather than loading
+    /// `merged` whole, preserves increments this process
+    /// recorded while the save was in flight; without it
+    /// the next save overwrote `persist.stats` from this
+    /// book and silently dropped the peer's counts. Call
+    /// only when the merged write landed — on a failed
+    /// save the retry recomputes the same delta, and
+    /// applying it early would count the peer twice.
+    pub fn apply_merge_delta(&self, before: &Savings, merged: &Savings) {
+        fn adj(current: u64, before: u64, merged: u64) -> u64 {
+            (i128::from(current) + i128::from(merged) - i128::from(before))
+                .clamp(0, i128::from(u64::MAX)) as u64
+        }
+        fn adj_engine(current: &mut EngineStats, before: &EngineStats, merged: &EngineStats) {
+            current.blocked = adj(current.blocked, before.blocked, merged.blocked);
+            current.est_bytes = adj(current.est_bytes, before.est_bytes, merged.est_bytes);
+            current.est_duration_ms = adj(
+                current.est_duration_ms,
+                before.est_duration_ms,
+                merged.est_duration_ms,
+            );
+            current.pruned_events = adj(
+                current.pruned_events,
+                before.pruned_events,
+                merged.pruned_events,
+            );
+            current.pruned_bytes = adj(
+                current.pruned_bytes,
+                before.pruned_bytes,
+                merged.pruned_bytes,
+            );
+        }
+        let mut inner = self.lock();
+        adj_engine(&mut inner.lifetime.shield, &before.shield, &merged.shield);
+        adj_engine(&mut inner.lifetime.lite, &before.lite, &merged.lite);
+        for ((slot, b), m) in inner
+            .lifetime
+            .ledger
+            .iter_mut()
+            .zip(before.ledger.iter())
+            .zip(merged.ledger.iter())
+        {
+            slot.total_bytes = adj(slot.total_bytes, b.total_bytes, m.total_bytes);
+            slot.byte_samples = adj(slot.byte_samples, b.byte_samples, m.byte_samples);
+            slot.total_duration_ms = adj(
+                slot.total_duration_ms,
+                b.total_duration_ms,
+                m.total_duration_ms,
+            );
+            slot.duration_samples = adj(
+                slot.duration_samples,
+                b.duration_samples,
+                m.duration_samples,
+            );
+        }
+        inner.lifetime = inner.lifetime.sanitized();
+    }
+
     /// The render view for the start page.
     pub fn view(&self) -> StatsView {
         let inner = self.lock();
@@ -1073,6 +1136,35 @@ mod tests {
         assert_eq!(credit_bytes(&empty, Media), 400_000);
         assert_eq!(credit_duration_ms(&empty, Image), 800);
         assert_eq!(credit_duration_ms(&empty, Media), 2500);
+    }
+
+    #[test]
+    fn merge_delta_adopts_peer_increments_and_keeps_ours() {
+        let book = StatsBook::new();
+        let mut before = Savings::default();
+        before.shield.blocked = 100;
+        before.ledger[3].byte_samples = 10;
+        before.ledger[3].total_bytes = 1_000;
+        book.load(before);
+        // Ours increments while the save is in flight.
+        book.record_block(Engine::Shield, Image, None);
+        // The landed merge folded in a peer's +30 blocked
+        // and ledger samples on top of the snapshot.
+        let mut merged = before;
+        merged.shield.blocked = 130;
+        merged.ledger[3].byte_samples = 15;
+        merged.ledger[3].total_bytes = 1_500;
+        book.apply_merge_delta(&before, &merged);
+        let lt = book.lifetime();
+        assert_eq!(lt.shield.blocked, 131, "peer delta + our in-flight block");
+        assert_eq!(lt.ledger[3].byte_samples, 15);
+        assert_eq!(lt.ledger[3].total_bytes, 1_500);
+        // A peer reset merges below the snapshot: the
+        // signed delta applies, clamped at zero.
+        let mut reset = before;
+        reset.shield.blocked = 0;
+        book.apply_merge_delta(&before, &reset);
+        assert_eq!(book.lifetime().shield.blocked, 31);
     }
 
     #[test]

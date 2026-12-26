@@ -308,7 +308,31 @@ impl TaskState {
     /// rebuilds to it, zeroed.)
     pub fn sanitized(mut self) -> Option<Self> {
         if !is_downloadable_url(&self.url) {
-            return None;
+            // One salvage: a REJECTED download's record —
+            // born Failed, carrying only the redacted
+            // scheme+host form of its URI (see
+            // `redacted_rejected_uri`). It is a record this
+            // writer produced on purpose, so reloading it
+            // must not quarantine it as corrupt. Everything
+            // that could make it fetchable or resumable is
+            // stripped: no cookies, no validators, no
+            // progress map, no pending retry. Any other
+            // non-downloadable URL (a full `blob:`/`data:`/
+            // `ftp:` URI, or a redacted shape on a live
+            // status) is not salvageable.
+            if !matches!(self.status, TaskStatus::Failed) || !is_redacted_rejected_uri(&self.url) {
+                return None;
+            }
+            self.total = None;
+            self.etag = None;
+            self.last_modified = None;
+            self.segments = Vec::new();
+            self.cookies = Vec::new();
+            self.referer = None;
+            self.sha256 = None;
+            self.retry_not_before = 0;
+            self.retry_restart = false;
+            self.auto_retries = 0;
         }
         // Embedded credentials never
         // persist — the transport strips userinfo for the
@@ -373,6 +397,12 @@ impl TaskState {
             self.added_ms = 0;
         }
         self.cookies = sanitize_cookies(self.cookies);
+        // A completed task never fetches again, so its
+        // cookies are pure credential residue on disk:
+        // drop them (a re-download starts a fresh task).
+        if matches!(self.status, TaskStatus::Complete) {
+            self.cookies = Vec::new();
+        }
         if let Some(error) = &self.error {
             self.error = Some(error.chars().take(MAX_ERROR_CHARS).collect());
         }
@@ -748,47 +778,74 @@ impl Planner {
                 return Some(Claim::Fresh(s.start));
             }
         }
-        // Victim choice: when any candidate carries a measured
-        // rate, the victim is the one whose estimated
-        // TIME-TO-FINISH is longest, and the steal happens
-        // only when that time clears STEAL_MIN_TIME_MS —
-        // splitting a segment its owner would finish in two
-        // seconds buys a handshake, not time. Both rules keep
-        // the STEAL_MIN_REMAINING byte floor.
-        let mut best: Option<usize> = None;
-        let mut best_remaining = 0u64;
-        let mut best_ttf_secs: Option<f64> = None;
-        let mut any_measured = false;
+        // Victim choice: a candidate with a measured rate is
+        // judged by estimated TIME-TO-FINISH — the longest
+        // wins, and the steal happens only when that time
+        // clears STEAL_MIN_TIME_MS (splitting a segment its
+        // owner would finish in two seconds buys a handshake,
+        // not time). An UNMEASURED candidate has no rate to
+        // judge, so it is judged by remaining bytes alone.
+        // The two pools are tracked separately: a measured
+        // candidate that fails either gate must not veto the
+        // steal of a DOMINANT unmeasured one (the old
+        // single-best scan let a small measured segment claim
+        // the victim slot, fail the time gate, and return
+        // None while an unmeasured segment held orders of
+        // magnitude more). A measured candidate that clears
+        // BOTH gates is the proven straggler and wins. When
+        // none clears them, the largest unmeasured remainder
+        // is stolen only when it dwarfs every measured
+        // remainder (8x): an unmeasured segment merely a
+        // few times a fast measured one is left alone — its
+        // owner just started, and the measured segment's
+        // worker will be free in seconds to take it whole.
+        // Both rules keep the STEAL_MIN_REMAINING byte floor.
+        let mut best_measured: Option<usize> = None;
+        let mut best_ttf_secs = 0.0f64;
+        let mut largest_measured_remaining = 0u64;
+        let mut best_unmeasured: Option<usize> = None;
+        let mut best_unmeasured_remaining = 0u64;
         for (i, s) in self.segments.iter().enumerate() {
             if self.assigned.get(i).copied().unwrap_or(false) && !s.is_finished() {
                 let remaining = s.remaining();
                 if let Some(rate) = self.segment_rate(i) {
-                    any_measured = true;
+                    largest_measured_remaining = largest_measured_remaining.max(remaining);
                     let ttf = if rate > 0.0 {
                         remaining as f64 / rate
                     } else {
                         f64::INFINITY
                     };
-                    if best_ttf_secs.is_none_or(|b| ttf > b) {
-                        best = Some(i);
-                        best_remaining = remaining;
-                        best_ttf_secs = Some(ttf);
+                    // Only a candidate clearing both gates can
+                    // be the measured victim: a zero-rate
+                    // sliver has infinite time-to-finish and
+                    // must not shadow a measured segment that
+                    // is genuinely worth splitting.
+                    if remaining > STEAL_MIN_REMAINING
+                        && ttf * 1000.0 > STEAL_MIN_TIME_MS as f64
+                        && (best_measured.is_none() || ttf > best_ttf_secs)
+                    {
+                        best_measured = Some(i);
+                        best_ttf_secs = ttf;
                     }
-                } else if !any_measured && remaining > best_remaining {
-                    best = Some(i);
-                    best_remaining = remaining;
+                } else if remaining > best_unmeasured_remaining {
+                    best_unmeasured = Some(i);
+                    best_unmeasured_remaining = remaining;
                 }
             }
         }
-        let from = best?;
-        if best_remaining <= STEAL_MIN_REMAINING {
-            return None;
-        }
-        if let Some(ttf) = best_ttf_secs {
-            if ttf * 1000.0 <= STEAL_MIN_TIME_MS as f64 {
-                return None;
-            }
-        }
+        let from = match best_measured {
+            Some(i) => i,
+            None => match best_unmeasured {
+                Some(i)
+                    if best_unmeasured_remaining > STEAL_MIN_REMAINING
+                        && best_unmeasured_remaining
+                            > largest_measured_remaining.saturating_mul(8) =>
+                {
+                    i
+                }
+                _ => return None,
+            },
+        };
         let original = self.segments.get(from).copied()?;
         let split = original.position().saturating_add(original.remaining() / 2);
         if let Some(slot) = self.segments.get_mut(from) {
@@ -1532,6 +1589,68 @@ pub fn triage_download_uri(uri: &str) -> DownloadTriage {
         Some(_) => DownloadTriage::Reject("Pico can only download http/https links"),
         None => DownloadTriage::Reject("not a web link"),
     }
+}
+
+/// The only form in which a REJECTED download's URI may be
+/// persisted: scheme, plus the host when one can be named,
+/// and nothing else — `data:`, `blob://example.com`,
+/// `ftp://example.com`, `unknown:` for text with no scheme.
+/// A rejected URI is never fetched, so its path, query and
+/// payload have no use in the record; a `data:` URI's payload
+/// or a signed link's token must not sit in the plaintext
+/// task file (unbounded, it could also grow the record past
+/// the loader's size cap and get the record quarantined).
+/// The host is kept so the downloads page can still say
+/// where the refused link pointed. Idempotent: redacting a
+/// redacted URI returns it unchanged, which is how the
+/// loader recognizes its own rejected records.
+pub fn redacted_rejected_uri(uri: &str) -> String {
+    let scheme = match uri.find(':') {
+        Some(colon) if !uri[..colon].contains(['/', '?', '#']) => {
+            let raw = &uri[..colon];
+            let valid = !raw.is_empty()
+                && raw.len() <= 32
+                && raw.as_bytes()[0].is_ascii_alphabetic()
+                && raw
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
+            if valid {
+                raw.to_ascii_lowercase()
+            } else {
+                "unknown".to_string()
+            }
+        }
+        _ => "unknown".to_string(),
+    };
+    // The host, when the URI (or, for `blob:https://…`, the
+    // URI it wraps) carries an authority. `url_host` already
+    // drops userinfo and port and lowercases; the charset
+    // check keeps a crafted authority from smuggling path or
+    // payload text into the stored form.
+    let host = url_host(uri).or_else(|| uri.split_once(':').and_then(|(_, rest)| url_host(rest)));
+    match host {
+        Some(host)
+            if host.len() <= 253
+                && host
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':')) =>
+        {
+            if host.contains(':') {
+                format!("{scheme}://[{host}]")
+            } else {
+                format!("{scheme}://{host}")
+            }
+        }
+        _ => format!("{scheme}:"),
+    }
+}
+
+/// Is `uri` already in the persisted rejected-record form
+/// (see [`redacted_rejected_uri`])? The loader salvages a
+/// Failed record carrying exactly this shape; anything else
+/// non-downloadable is not a record this writer produced.
+pub fn is_redacted_rejected_uri(uri: &str) -> bool {
+    !is_downloadable_url(uri) && redacted_rejected_uri(uri) == uri
 }
 
 /// How the tab came to exist: a tab the SITE
@@ -2659,6 +2778,25 @@ pub fn load_tasks(dir: &Path) -> Vec<TaskState> {
             quarantine_task_file(path);
             continue;
         };
+        // The record must carry the id its file name claims
+        // — the same rule temp recovery and
+        // `reload_task_record` already enforce, in its exact
+        // spelling: the stem must be `task.id`'s decimal form
+        // and nothing else. Any other stem (`foo`, `007`,
+        // `+7` for id 7) would load a task whose record
+        // `delete_task_file` can never remove, so it
+        // resurrects after every delete: quarantine it as
+        // corrupt evidence instead. The temp recovery below
+        // may still restore the file's own id from a
+        // complete save temp.
+        let stem_matches = path
+            .file_stem()
+            .and_then(|n| n.to_str())
+            .is_some_and(|stem| stem == task.id.to_string());
+        if !stem_matches {
+            quarantine_task_file(path);
+            continue;
+        }
         if let Some(task) = task.sanitized() {
             accept(task, &mut seen_ids, &mut claimed_names, &mut out);
         } else {
@@ -3355,6 +3493,80 @@ mod remaster_load_tests {
     }
 
     #[test]
+    fn main_file_id_mismatch_is_quarantined_not_loaded() {
+        let dir = scratch("idmismatch");
+        // Embedded id 9 in 8.json may not load: delete and
+        // claims key on the file name's id, so it would be
+        // unremovable and alias task 9's identity.
+        std::fs::write(
+            dir.join("8.json"),
+            task_json(9, "https://example.com/f.bin"),
+        )
+        .unwrap();
+        // A complete save temp for 8 still recovers id 8:
+        // the quarantined main file does not block it.
+        std::fs::write(
+            dir.join("8.json.tmp-4242-1"),
+            task_json(8, "https://example.com/f.bin"),
+        )
+        .unwrap();
+        let loaded = load_tasks(&dir);
+        let ids: Vec<u64> = loaded.iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![8], "only the matching temp recovers");
+        assert!(dir.join("8.json.corrupt").exists(), "mismatch quarantined");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejected_record_redacts_and_reloads_without_quarantine() {
+        // Redaction: scheme + host only, never payload/token.
+        assert_eq!(
+            redacted_rejected_uri("data:text/plain;base64,SECRETTOKEN"),
+            "data:"
+        );
+        assert_eq!(
+            redacted_rejected_uri("blob:https://example.com/9f2c-secret"),
+            "blob://example.com"
+        );
+        assert_eq!(
+            redacted_rejected_uri("ftp://user:pass@example.com:21/f?token=x"),
+            "ftp://example.com"
+        );
+        assert_eq!(
+            redacted_rejected_uri("file:///C:/Users/x/secret.txt"),
+            "file:"
+        );
+        assert_eq!(redacted_rejected_uri("not a link ?token=x"), "unknown:");
+        assert!(is_redacted_rejected_uri("data:"));
+        assert!(is_redacted_rejected_uri("blob://example.com"));
+        assert!(!is_redacted_rejected_uri("data:text/plain,hi"));
+        assert!(!is_redacted_rejected_uri("https://example.com"));
+
+        // The record the writer persists for a rejection
+        // reloads as itself — never quarantined as corrupt.
+        let dir = scratch("rejected");
+        let mut task: TaskState = serde_json::from_str(&task_json(4, "data:")).unwrap();
+        task.status = TaskStatus::Failed;
+        task.error = Some("Pico can only download http/https links".to_string());
+        save_task(&dir, &task).unwrap();
+        let loaded = load_tasks(&dir);
+        assert_eq!(loaded.len(), 1, "own rejected record reloads");
+        assert_eq!(loaded[0].url, "data:");
+        assert_eq!(loaded[0].status, TaskStatus::Failed);
+        assert!(dir.join("4.json").exists(), "not quarantined");
+        assert!(!dir.join("4.json.corrupt").exists());
+        // The same shape on a live status is not salvageable,
+        // and neither is an unredacted payload URI.
+        let mut live = task.clone();
+        live.status = TaskStatus::Paused;
+        assert!(live.sanitized().is_none());
+        let mut payload = task;
+        payload.url = "data:text/plain;base64,SECRET".to_string();
+        assert!(payload.sanitized().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn atomic_replace_text_repairs_a_torn_file() {
         let dir = scratch("repair");
         let claim = dir.join("3.claim");
@@ -3584,5 +3796,63 @@ mod integrity_tests {
             !refresh_validators_unverified(&saved, &probe_weak),
             "a weak etag is no validator and waives nothing either way"
         );
+    }
+
+    #[test]
+    fn steal_measured_small_does_not_veto_unmeasured_huge() {
+        // Segment 0: measured, fast, little left (fails the
+        // time gate). Segment 1: unmeasured, huge. Either
+        // order, the steal must take segment 1 — a small
+        // measured candidate never vetoes the huge one.
+        for measured_first in [true, false] {
+            let small = seg(0, 400_000, 100_000);
+            let huge = seg(400_000, 40_400_000, 0);
+            let segments = if measured_first {
+                vec![small, huge]
+            } else {
+                vec![seg(0, 40_000_000, 0), seg(40_000_000, 40_400_000, 100_000)]
+            };
+            let measured_start = if measured_first { 0 } else { 40_000_000 };
+            let huge_start = if measured_first { 400_000 } else { 0 };
+            let mut p = Planner::new(segments);
+            assert_eq!(p.claim(), Some(Claim::Fresh(0)));
+            let second = if measured_first { 400_000 } else { 40_000_000 };
+            assert_eq!(p.claim(), Some(Claim::Fresh(second)));
+            // Measured rate on the small segment only:
+            // 100_000 bytes in 1 s with 200_000 left — under
+            // both the byte floor and the time gate.
+            p.progress_at(measured_start, 100_000, 1_000);
+            p.progress_at(measured_start, 200_000, 2_000);
+            match p.claim() {
+                Some(Claim::Steal { from, .. }) => {
+                    assert_eq!(from, huge_start, "steal takes the unmeasured huge segment")
+                }
+                other => panic!("expected steal from huge segment, got {other:?}"),
+            }
+        }
+        // But an unmeasured segment only a few times a
+        // fast measured one is NOT stolen: its owner just
+        // started and the measured worker frees in seconds.
+        let mib = 1024 * 1024u64;
+        let mut p = Planner::new(vec![seg(0, mib, 0), seg(mib, 2 * mib, 0)]);
+        assert_eq!(p.claim(), Some(Claim::Fresh(0)));
+        assert_eq!(p.claim(), Some(Claim::Fresh(mib)));
+        p.progress_at(0, 524_288, 0);
+        p.progress_at(0, mib - 300_000, 1_000);
+        assert_eq!(p.claim(), None, "non-dominant unmeasured: no steal");
+        // A measured candidate clearing both gates still
+        // wins over an unmeasured one: it is the proven
+        // straggler.
+        let mut p = Planner::new(vec![seg(0, 40_000_000, 0), seg(40_000_000, 80_000_000, 0)]);
+        assert_eq!(p.claim(), Some(Claim::Fresh(0)));
+        assert_eq!(p.claim(), Some(Claim::Fresh(40_000_000)));
+        p.progress_at(40_000_000, 0, 1_000);
+        p.progress_at(40_000_000, 1_000, 2_000);
+        match p.claim() {
+            Some(Claim::Steal { from, .. }) => {
+                assert_eq!(from, 40_000_000, "proven straggler wins")
+            }
+            other => panic!("expected steal from measured segment, got {other:?}"),
+        }
     }
 }

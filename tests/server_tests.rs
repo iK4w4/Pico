@@ -1048,6 +1048,29 @@ fn sensitive_files_inside_a_root_are_404() {
     assert!(is_sensitive_path(&segs("a/.env")));
     assert!(!is_sensitive_path(&segs("a/env.js")));
     assert!(!is_sensitive_path(&segs("index.html")));
+    assert!(is_sensitive_path(&segs(
+        "application_default_credentials.json"
+    )));
+    assert!(is_sensitive_path(&segs("downloads/7.json")));
+}
+
+#[test]
+fn downloads_root_cannot_serve_task_records_by_bare_name() {
+    // A root that IS a `downloads` folder: the request
+    // path is a bare `7.json`, so the parent must be
+    // judged from the root context (like `Cookies`), or
+    // Pico's task records (cookies, signed URLs) serve.
+    let fx = fixture("downloads-root");
+    let dl = fx.dir.join("downloads");
+    std::fs::create_dir_all(&dl).expect("mkdir downloads");
+    std::fs::write(dl.join("7.json"), "SECRET").expect("task record");
+    std::fs::write(dl.join("notes.txt"), "fine").expect("notes");
+    let root = fx.server.register_root(&dl).expect("register downloads");
+    let resp = get(&fx, &format!("/r/{root}/7.json"));
+    assert_eq!(status_of(&resp), 404, "task record must 404");
+    assert!(!body_of(&resp).contains("SECRET"), "no leak");
+    let resp = get(&fx, &format!("/r/{root}/notes.txt"));
+    assert_eq!(status_of(&resp), 200, "ordinary files still serve");
 }
 
 #[test]

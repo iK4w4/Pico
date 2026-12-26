@@ -1920,6 +1920,57 @@ fn include_expansion_inlines_with_guards() {
 }
 
 #[test]
+fn subdomain_exception_reaches_ge_channel_for_specific_selector() {
+    // `example.com##.ad` survives in the specific set;
+    // `sub.example.com#@#.ad` cannot subtract it there
+    // (subtraction judges concrete host keys), so the
+    // exception must ride the ge channel or the runtime
+    // applies .ad on the subdomain anyway.
+    let e = engine("example.com##.ad\nsub.example.com#@#.ad");
+    let (script, _, _) = e.build_cosmetic_script(150_000);
+    assert!(
+        script.contains("\"ge\":{\"sub.example.com\":[\".ad\"]}"),
+        "ge channel must carry the subdomain exception: {script}"
+    );
+}
+
+#[test]
+fn include_in_inactive_if_branch_is_not_fetched() {
+    use pico_core::core::shield::expand_includes;
+    // The resolver fails everything: an include inside a
+    // branch the profile turns off must be dropped
+    // unread, never fetched (a fetch failure there used
+    // to fail the parent list whole).
+    let resolve = |_: &str| -> Option<String> { None };
+    let out = expand_includes(
+        "!#if env_mobile\n!#include missing.txt\n!#else\n||alive.example^\n!#endif\n",
+        &resolve,
+    )
+    .expect("inactive include must not fail the parent");
+    assert_eq!(out.resolved, 0);
+    assert_eq!(out.dropped, 1);
+    assert!(out.text.contains("||alive.example^"));
+    // Nested inactive, and the active-branch include
+    // still fetches (and fails) as before.
+    let out = expand_includes(
+        "!#if env_chromium\n!#if env_mobile\n!#include missing.txt\n!#endif\n!#endif\n",
+        &resolve,
+    )
+    .expect("nested inactive include dropped");
+    assert_eq!(out.dropped, 1);
+    assert!(expand_includes(
+        "!#if env_chromium\n!#include missing.txt\n!#endif\n",
+        &resolve
+    )
+    .is_none());
+    assert!(expand_includes(
+        "!#if env_mobile\n||x.example^\n!#else\n!#include missing.txt\n!#endif\n",
+        &resolve
+    )
+    .is_none());
+}
+
+#[test]
 fn removeparam_strips_named_params_only() {
     let e = engine(
         "||tracker.example^$removeparam=utm_source\n\

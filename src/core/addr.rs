@@ -638,6 +638,46 @@ pub fn typed_internal_page(raw: &str) -> Option<TypedInternalPage> {
     }
 }
 
+/// A bare host typed with its trailing root dot
+/// (`example.com.`, `example.com./path`,
+/// `app.localhost.:5173`): the same host without the
+/// dot, tail and port preserved. `None` when the input
+/// is not that shape — the stripped host must itself be
+/// a plausible bare host, a local-only host, an IPv4
+/// address, or `localhost`, so a sentence ending in a
+/// period or a search term keeps its dot and its
+/// meaning. (A full `https://example.com./` URL already
+/// navigates verbatim; only the bare form fell through
+/// to search, because the bare-host check refuses a
+/// final empty label.)
+fn strip_bare_host_trailing_dot(s: &str) -> Option<String> {
+    let authority_end = s.find(['/', '?', '#']).unwrap_or(s.len());
+    let (authority, tail) = s.split_at(authority_end);
+    if authority.starts_with('[') || authority.contains('@') {
+        return None;
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    let stripped = host.trim_end_matches('.');
+    if stripped.len() == host.len() || stripped.is_empty() {
+        return None;
+    }
+    let lower = stripped.to_ascii_lowercase();
+    if !(is_plausible_bare_host(stripped)
+        || is_local_only_host(&lower)
+        || lower == "localhost"
+        || stripped.parse::<std::net::Ipv4Addr>().is_ok())
+    {
+        return None;
+    }
+    Some(match port {
+        Some(port) => format!("{stripped}:{port}{tail}"),
+        None => format!("{stripped}{tail}"),
+    })
+}
+
 /// Parse raw address-bar text. `None` for empty or unsafe input.
 pub fn parse_input(raw: &str) -> Option<Target> {
     let s = clean_input(raw)?;
@@ -683,6 +723,11 @@ pub fn parse_input(raw: &str) -> Option<Target> {
     if is_drive_path(&s) {
         return Some(Target::File(PathBuf::from(&s)));
     }
+    // Bare trailing-dot host: navigate to the same host
+    // without the root dot (see the helper). Everything
+    // below then reads the normalized spelling.
+    let s = strip_bare_host_trailing_dot(&s).unwrap_or(s);
+    let lower = s.to_ascii_lowercase();
     // `localhost` with no port. The tail
     // guard from `parse_host_port` applies here too — the
     // whole input rides into the minted URL verbatim.
@@ -823,6 +868,17 @@ fn percent_encode_query(q: &str) -> String {
 /// host a user would navigate to? A bare IPv4, or ≥2 well-formed
 /// DNS labels whose final label is an alphabetic TLD of ≥2
 /// characters.
+///
+/// Labels are ASCII-only by design: Pico has no IDNA /
+/// punycode helper (no such dependency), so a bare
+/// unicode host (`münchen.de`) is not claimed here and
+/// falls through to search rather than minting a URL
+/// whose host spelling Pico cannot canonicalize or
+/// vet. The full form still navigates —
+/// `https://münchen.de/` passes `web_origin` verbatim
+/// and WebView2 applies its own IDNA handling — so the
+/// gap is only the schemeless spelling, documented
+/// here until a real IDNA conversion exists.
 fn is_plausible_bare_host(s: &str) -> bool {
     let host = s.split(['/', '?', '#']).next().unwrap_or_default();
     if host.is_empty() || host.starts_with('.') || host.ends_with('.') {
@@ -1128,5 +1184,49 @@ mod tests {
             Some("https://example.com".to_string())
         );
         assert_eq!(origin_key("https://exa\u{E0041}mple.com/"), None);
+    }
+
+    #[test]
+    fn bare_host_trailing_dot_navigates_without_the_dot() {
+        for (input, want) in [
+            ("example.com.", "https://example.com"),
+            ("example.com./path?q=1", "https://example.com/path?q=1"),
+            ("www.example.com.", "https://www.example.com"),
+            ("example.com.:8080", "https://example.com:8080"),
+            ("localhost.", "http://localhost"),
+            ("localhost.:5173/app", "http://localhost:5173/app"),
+            ("app.localhost.", "http://app.localhost"),
+            ("127.0.0.1.", "http://127.0.0.1"),
+        ] {
+            assert_eq!(
+                parse_input(input),
+                Some(Target::Url(want.to_string())),
+                "{input}"
+            );
+        }
+        // Not hosts: the dot and the search meaning stay.
+        for input in ["hello.", "just a sentence."] {
+            match parse_input(input) {
+                Some(Target::Url(url)) => assert!(
+                    url.starts_with("https://www.google.com/search?q="),
+                    "{input} stays a search: {url}"
+                ),
+                other => panic!("{input} stays a search, got {other:?}"),
+            }
+        }
+        // Documented gap: no IDNA helper, so a bare
+        // unicode host stays a search while the full
+        // URL form navigates verbatim for WebView2.
+        match parse_input("münchen.de") {
+            Some(Target::Url(url)) => assert!(
+                url.starts_with("https://www.google.com/search?q="),
+                "bare unicode host stays a search: {url}"
+            ),
+            other => panic!("bare unicode host stays a search, got {other:?}"),
+        }
+        assert_eq!(
+            parse_input("https://münchen.de/"),
+            Some(Target::Url("https://münchen.de/".to_string()))
+        );
     }
 }

@@ -12,10 +12,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use pico_core::core::update::{
-    checksum_preflight, confirm_may_delete_old, install_guard, journal_install_block,
-    launch_action, parse_release_json, pending_journal_blocks_download, verify_download, Journal,
-    JournalInstallBlock, LaunchAction, Release, ReleaseAsset, MAX_EXE_BYTES, RELEASES_API,
-    UPDATED_ARG, UPDATE_HOSTS,
+    carried_blocked_version, checksum_preflight, clean_exit_resets_attempts,
+    confirm_may_delete_old, corrupt_journal_refusal, install_guard, journal_install_block,
+    launch_action, next_quarantine_name, parse_release_json, pending_journal_blocks_download,
+    staged_install_guard, verify_download, versions_equal, Journal, JournalInstallBlock,
+    JournalReadKind, LaunchAction, Release, ReleaseAsset, MAX_EXE_BYTES, RELEASES_API, UPDATED_ARG,
+    UPDATE_HOSTS,
 };
 use pico_core::core::{persist, state};
 
@@ -61,6 +63,22 @@ enum JournalRead {
     Present(Journal),
 }
 
+impl JournalRead {
+    fn kind(&self) -> JournalReadKind {
+        match self {
+            JournalRead::Missing => JournalReadKind::Missing,
+            JournalRead::Corrupt => JournalReadKind::Corrupt,
+            JournalRead::Present(_) => JournalReadKind::Present,
+        }
+    }
+}
+
+/// Read the journal with NO side effects. Quarantining a
+/// corrupt journal is the launch gate's job alone: a read
+/// on the download/install path must see Corrupt and refuse
+/// (see `corrupt_journal_refusal`), never silently clear
+/// the record and proceed over the rollback copy it may
+/// protect. Diagnostics reads must not mutate either.
 fn read_journal_state() -> JournalRead {
     let path = journal_path();
     let file = match std::fs::File::open(&path) {
@@ -73,17 +91,11 @@ fn read_journal_state() -> JournalRead {
         return JournalRead::Corrupt;
     }
     if bytes.len() > 64 * 1024 {
-        quarantine_journal(&path);
         return JournalRead::Corrupt;
     }
     match serde_json::from_slice::<Journal>(&bytes) {
         Ok(journal) => JournalRead::Present(journal),
-        Err(_) => {
-            // Corrupt journal: quarantine and run the current
-            // exe. Never blind-rollback on unreadable state.
-            quarantine_journal(&path);
-            JournalRead::Corrupt
-        }
+        Err(_) => JournalRead::Corrupt,
     }
 }
 
@@ -94,10 +106,31 @@ fn read_journal() -> Option<Journal> {
     }
 }
 
-fn quarantine_journal(path: &Path) {
-    let mut dest = path.as_os_str().to_os_string();
-    dest.push(".corrupt");
-    let _ = std::fs::rename(path, PathBuf::from(dest));
+/// Move a corrupt journal aside under the first free
+/// quarantine name, never overwriting an earlier one.
+/// Returns whether the journal path is now clear; on
+/// failure the corrupt record stays and download/install
+/// keep refusing until it can be moved.
+fn quarantine_journal(path: &Path) -> bool {
+    let existing: Vec<String> = path
+        .parent()
+        .and_then(|dir| std::fs::read_dir(dir).ok())
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    let dest = path.with_file_name(next_quarantine_name(&existing));
+    std::fs::rename(path, dest).is_ok()
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 fn write_journal(journal: &Journal) -> Result<(), String> {
@@ -130,8 +163,16 @@ fn write_journal(journal: &Journal) -> Result<(), String> {
         .map_err(|e| format!("could not write the update record: {e}"))
 }
 
-fn clear_journal() {
-    let _ = std::fs::remove_file(journal_path());
+/// Remove the journal; true when it is gone afterwards
+/// (removed now, or already absent). Callers that would
+/// delete the rollback `.old` on the journal's say-so
+/// must check this: a journal that could not be cleared
+/// still describes a pending swap.
+fn clear_journal() -> bool {
+    match std::fs::remove_file(journal_path()) {
+        Ok(()) => true,
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
 }
 
 /// Version rolled back from, if the journal remembers one for
@@ -454,17 +495,36 @@ pub fn download_and_stage(
         .ok_or("this release has no Pico.exe to install")?;
     let exe = std::env::current_exe()
         .map_err(|e| format!("could not find this program's own file: {e}"))?;
+    // A corrupt journal is never treated as no journal: it
+    // may be the pending record of a swap that already
+    // landed, and staging over it would endanger the
+    // rollback copy. Refuse; one relaunch quarantines it.
+    let journal_state = read_journal_state();
+    if let Some(why) = corrupt_journal_refusal(journal_state.kind()) {
+        return Err(why.into());
+    }
+    let journal = match journal_state {
+        JournalRead::Present(journal) => Some(journal),
+        JournalRead::Missing | JournalRead::Corrupt => None,
+    };
     // A pending journal for this exe (any version) means a
     // swap already landed and awaits its healthy-start proof:
     // staging another install would endanger the rollback
     // copy, whatever version it names.
-    let journal = read_journal();
     if pending_journal_blocks_download(journal.as_ref(), &exe.to_string_lossy()) {
         return Err(
             "an update is already installed and awaiting its first healthy start; close and open Pico to use it. Nothing was downloaded"
                 .into(),
         );
     }
+    // A rolled-back version is refused before the bandwidth
+    // is spent, not only at install time.
+    let blocked = journal
+        .as_ref()
+        .filter(|j| j.applies_to(&exe.to_string_lossy()))
+        .map(|j| j.blocked_version.as_str())
+        .unwrap_or("");
+    staged_install_guard(&release.version, current_version(), blocked)?;
     probe_before_download(&exe)?;
     let dir = staging_dir(&exe)?;
     prepare_staging_dir(&dir)?;
@@ -650,8 +710,18 @@ pub fn install_staged(staged: &Staged) -> Result<PathBuf, String> {
     // install would destroy the rollback copy. Refuse
     // regardless of whether the staged file still exists. A
     // pending journal for a different exe copy is never
-    // overwritten either.
-    let existing = read_journal();
+    // overwritten either. A corrupt journal refuses too:
+    // it may be that pending record, unreadable, and
+    // installing over it would destroy the `.old` copy it
+    // protects. One relaunch quarantines it.
+    let existing_state = read_journal_state();
+    if let Some(why) = corrupt_journal_refusal(existing_state.kind()) {
+        return Err(why.into());
+    }
+    let existing = match existing_state {
+        JournalRead::Present(journal) => Some(journal),
+        JournalRead::Missing | JournalRead::Corrupt => None,
+    };
     match journal_install_block(existing.as_ref(), &exe.to_string_lossy()) {
         JournalInstallBlock::ThisExePending => {
             return Err(
@@ -667,6 +737,17 @@ pub fn install_staged(staged: &Staged) -> Result<PathBuf, String> {
         }
         JournalInstallBlock::None => {}
     }
+    // Re-check the staged version itself: strictly newer
+    // than this copy and not the blocked rolled-back
+    // version. The offer-time guard is stale by now — this
+    // copy may have been upgraded by hand since staging, or
+    // the staged version rolled back from.
+    let blocked = existing
+        .as_ref()
+        .filter(|j| j.applies_to(&exe.to_string_lossy()))
+        .map(|j| j.blocked_version.as_str())
+        .unwrap_or("");
+    staged_install_guard(&staged.version, current_version(), blocked)?;
     // Re-verify the staged file against the release checksum
     // and size before any rename: what was verified at
     // download must still be what gets swapped in.
@@ -684,7 +765,7 @@ pub fn install_staged(staged: &Staged) -> Result<PathBuf, String> {
     // Journal before the swap, so a crash mid-swap still
     // leaves a record bound to this exe and version pair. The
     // blocked-version memory is preserved across the install.
-    let blocked = existing.map(|j| j.blocked_version).unwrap_or_default();
+    let blocked = carried_blocked_version(existing.as_ref(), &exe.to_string_lossy());
     let mut journal = Journal::new(
         exe.to_string_lossy().into_owned(),
         current_version().to_string(),
@@ -714,10 +795,26 @@ pub fn launch_gate() -> LaunchGate {
     let Ok(exe) = std::env::current_exe() else {
         return LaunchGate::Run;
     };
-    let Some(journal) = read_journal() else {
-        return LaunchGate::Run;
+    // Corrupt journal: quarantine it and run the current
+    // exe. Never blind-rollback on unreadable state, and
+    // never delete the `.old` copy it may protect. This is
+    // the one place quarantine happens, so download/install
+    // can refuse on Corrupt until a relaunch clears it.
+    let journal = match read_journal_state() {
+        JournalRead::Missing => return LaunchGate::Run,
+        JournalRead::Corrupt => {
+            let _ = quarantine_journal(&journal_path());
+            return LaunchGate::Run;
+        }
+        JournalRead::Present(journal) => journal,
     };
-    if launch_action(Some(&journal), &exe.to_string_lossy()) == LaunchAction::Run {
+    if launch_action(
+        Some(&journal),
+        &exe.to_string_lossy(),
+        current_version(),
+        now_ms(),
+    ) == LaunchAction::Run
+    {
         return LaunchGate::Run;
     }
     // Serialize across copies; a launch that cannot take the
@@ -735,17 +832,43 @@ pub fn launch_gate() -> LaunchGate {
     let Some(mut journal) = read_journal() else {
         return LaunchGate::Run;
     };
-    match launch_action(Some(&journal), &exe.to_string_lossy()) {
+    match launch_action(
+        Some(&journal),
+        &exe.to_string_lossy(),
+        current_version(),
+        now_ms(),
+    ) {
         LaunchAction::Run => LaunchGate::Run,
+        LaunchAction::SettleAndRun => {
+            // Not running the to-version: the swap never
+            // landed (or another copy was restored by hand).
+            // Settle the record and run; the `.old` copy is
+            // left exactly as it is.
+            let settled = journal.settled(current_version());
+            if settled.blocked_version.is_empty() {
+                clear_journal();
+            } else {
+                let _ = write_journal(&settled);
+            }
+            LaunchGate::Run
+        }
         LaunchAction::ClearAndRun => {
             journal.pending = false;
             journal.confirmed = true;
-            if journal.blocked_version.is_empty() {
-                clear_journal();
+            journal.attempts = 0;
+            journal.last_attempt_ms = 0;
+            // The `.old` copy goes only once the journal
+            // transition landed: if the clear/write failed,
+            // the on-disk journal still says pending and
+            // the rollback copy must survive for it.
+            let journal_done = if journal.blocked_version.is_empty() {
+                clear_journal()
             } else {
-                let _ = write_journal(&journal);
+                write_journal(&journal).is_ok()
+            };
+            if journal_done {
+                cleanup_old(&exe);
             }
-            cleanup_old(&exe);
             LaunchGate::Run
         }
         LaunchAction::CountAndRun => {
@@ -753,6 +876,7 @@ pub fn launch_gate() -> LaunchGate {
             // over bookkeeping, and the next launch counts
             // again.
             journal.attempts = journal.attempts.saturating_add(1);
+            journal.last_attempt_ms = now_ms();
             let _ = write_journal(&journal);
             LaunchGate::Run
         }
@@ -761,6 +885,7 @@ pub fn launch_gate() -> LaunchGate {
                 journal.pending = false;
                 journal.confirmed = false;
                 journal.attempts = 0;
+                journal.last_attempt_ms = 0;
                 journal.blocked_version = journal.to_version.clone();
                 let _ = write_journal(&journal);
                 LaunchGate::RolledBack(exe)
@@ -769,6 +894,8 @@ pub fn launch_gate() -> LaunchGate {
                 // forever, keep the current exe, block the
                 // version from auto-offer.
                 journal.pending = false;
+                journal.attempts = 0;
+                journal.last_attempt_ms = 0;
                 journal.blocked_version = journal.to_version.clone();
                 let _ = write_journal(&journal);
                 LaunchGate::Run
@@ -829,34 +956,85 @@ pub fn confirm_healthy() {
         return;
     };
     // The marked .old is deleted only when a journal existed,
-    // bound to this exe, still pending confirmation. A
+    // bound to this exe, still pending confirmation, and
+    // this copy is running the journal's to-version. A
     // missing, corrupt or other-copy journal proves nothing
-    // about this exe, so the .old is never touched.
+    // about this exe, and neither does a healthy start of
+    // the old version after a swap that never landed, so
+    // the .old is never touched.
+    // Serialize with the launch gate / clean-exit writer
+    // and re-read under the lock (mirroring
+    // `note_clean_exit`): acting on a stale read could
+    // clear a journal another copy just rewrote, or
+    // delete the `.old` a fresh pending record protects.
+    // No lock, no confirmation — the next healthy start
+    // retries.
+    let Some(_lock) = acquire_lock() else {
+        return;
+    };
     let JournalRead::Present(mut journal) = read_journal_state() else {
         return;
     };
-    if !confirm_may_delete_old(Some(&journal), &exe.to_string_lossy()) {
+    if !confirm_may_delete_old(Some(&journal), &exe.to_string_lossy(), current_version()) {
         return;
     }
     journal.pending = false;
     journal.confirmed = true;
     journal.attempts = 0;
-    if journal.blocked_version.is_empty() {
-        clear_journal();
+    journal.last_attempt_ms = 0;
+    // Cleanup only after the journal transition landed
+    // (see ClearAndRun): a failed clear/write leaves the
+    // pending record on disk, and its rollback copy must
+    // stay with it.
+    let journal_done = if journal.blocked_version.is_empty() {
+        clear_journal()
     } else {
-        let _ = write_journal(&journal);
+        write_journal(&journal).is_ok()
+    };
+    if journal_done {
+        cleanup_old(&exe);
     }
-    cleanup_old(&exe);
+}
+
+/// This copy is exiting cleanly on request. A clean exit
+/// before Ready (quick open/close) is not a failed start,
+/// so counted attempts reset; the journal stays pending
+/// and the `.old` copy stays — only Ready confirms.
+/// No-op when nothing is pending for this exe/version, or
+/// when another copy holds the update lock (it is already
+/// handling the journal; the next clean exit retries).
+/// Call from the app's one clean-exit flush.
+pub fn note_clean_exit() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Some(_lock) = acquire_lock() else {
+        return;
+    };
+    let Some(mut journal) = read_journal() else {
+        return;
+    };
+    if !clean_exit_resets_attempts(Some(&journal), &exe.to_string_lossy(), current_version()) {
+        return;
+    }
+    journal.attempts = 0;
+    journal.last_attempt_ms = 0;
+    let _ = write_journal(&journal);
 }
 
 /// Unproven-start attempts recorded for this exe, for
-/// diagnostics. Zero when nothing is pending.
+/// diagnostics. Zero when nothing is pending for the
+/// running version.
 pub fn pending_attempts() -> u32 {
     let Ok(exe) = std::env::current_exe() else {
         return 0;
     };
     read_journal()
-        .filter(|j| j.pending && j.applies_to(&exe.to_string_lossy()))
+        .filter(|j| {
+            j.pending
+                && j.applies_to(&exe.to_string_lossy())
+                && versions_equal(current_version(), &j.to_version)
+        })
         .map(|j| j.attempts)
         .unwrap_or(0)
 }

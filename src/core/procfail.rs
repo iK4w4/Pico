@@ -73,6 +73,12 @@ pub enum ProcRecovery {
     /// Rebuild the chrome view (a browser-process exit
     /// closes the chrome's controller too).
     RecreateChrome,
+    /// The chrome's controller is Closed and the recovery
+    /// budget is spent: recreating again would spin a
+    /// crash loop, but LogOnly would leave a dead shell
+    /// with no signal at all. Escalate to the user (the
+    /// native-dialog path) instead.
+    EscalateChrome,
 }
 
 /// The attempt window the shell counts recovery attempts
@@ -99,7 +105,12 @@ pub fn consumes_budget(kind: ProcKind) -> bool {
 /// reload depends on that count).
 ///
 /// - Browser exit: recreate, while budget remains —
-///   nothing less can recover a Closed controller.
+///   nothing less can recover a Closed controller. A tab
+///   whose budget is spent stays Closed and is marked for
+///   a manual reload (which recreates, see
+///   [`reload_must_recreate`]); the CHROME has no manual
+///   reload, so a budget-spent chrome exit escalates to
+///   the user instead of leaving a dead shell silently.
 /// - Renderer / frame-renderer exit: reload, while budget
 ///   remains (WebView2 already spawned a replacement
 ///   renderer on an error page).
@@ -113,7 +124,9 @@ pub fn consumes_budget(kind: ProcKind) -> bool {
 pub fn recovery(kind: ProcKind, is_chrome: bool, attempts: u32) -> ProcRecovery {
     match kind {
         ProcKind::BrowserExited => {
-            if attempts >= RECOVERY_BUDGET {
+            if attempts >= RECOVERY_BUDGET && is_chrome {
+                ProcRecovery::EscalateChrome
+            } else if attempts >= RECOVERY_BUDGET {
                 ProcRecovery::LogOnly
             } else if is_chrome {
                 ProcRecovery::RecreateChrome
@@ -137,6 +150,19 @@ pub fn recovery(kind: ProcKind, is_chrome: bool, attempts: u32) -> ProcRecovery 
         }
         ProcKind::Other => ProcRecovery::LogOnly,
     }
+}
+
+/// What a MANUAL reload (toolbar / F5 / tab menu — the
+/// user's own act, outside the automatic-recovery budget)
+/// must do for one tab. A view whose controller is Closed
+/// (browser-process exit with the budget spent) cannot be
+/// reloaded — `Reload` on a Closed controller is a no-op
+/// and the tab would stay dead forever — so the view is
+/// recreated. A missing view retries creation, as before.
+/// Anything else reloads in place (a renderer-exit error
+/// page reloads fine; the controller is alive).
+pub fn reload_must_recreate(view_present: bool, controller_closed: bool) -> bool {
+    !view_present || controller_closed
 }
 
 #[cfg(test)]
@@ -173,8 +199,38 @@ mod tests {
         );
         assert_eq!(
             recovery(ProcKind::BrowserExited, true, RECOVERY_BUDGET + 1),
+            ProcRecovery::EscalateChrome
+        );
+    }
+
+    #[test]
+    fn budget_spent_chrome_exit_escalates_never_silent() {
+        // The chrome has no manual reload: a Closed chrome
+        // controller answered LogOnly is a dead shell with
+        // no signal. It escalates; a tab in the same state
+        // stays LogOnly (marked, manual reload recreates).
+        assert_eq!(
+            recovery(ProcKind::BrowserExited, true, RECOVERY_BUDGET),
+            ProcRecovery::EscalateChrome
+        );
+        assert_eq!(
+            recovery(ProcKind::BrowserExited, false, RECOVERY_BUDGET),
             ProcRecovery::LogOnly
         );
+        // Renderer kinds never escalate, chrome included:
+        // their controller is alive.
+        assert_eq!(
+            recovery(ProcKind::RenderExited, true, RECOVERY_BUDGET),
+            ProcRecovery::LogOnly
+        );
+    }
+
+    #[test]
+    fn manual_reload_recreates_a_closed_controller() {
+        assert!(reload_must_recreate(false, false));
+        assert!(reload_must_recreate(true, true));
+        assert!(reload_must_recreate(false, true));
+        assert!(!reload_must_recreate(true, false));
     }
 
     #[test]

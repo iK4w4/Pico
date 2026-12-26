@@ -105,7 +105,7 @@ button, a, input, select, textarea, label { touch-action: manipulation; }
 }
 
 /* Page scrollbars: part of the design system — a slim bar
-   whose thumb is the theme's inset line, on no track. Width
+   whose thumb is the theme's faint tone, on no track. Width
    sizes the vertical bar and height the horizontal one, so
    both are set or a sideways bar keeps the chunky default.
    The thumb answers the pointer like every other control:
@@ -113,7 +113,7 @@ button, a, input, select, textarea, label { touch-action: manipulation; }
    the two bars meet stays transparent instead of showing a
    default light square in dark themes. */
 ::-webkit-scrollbar { width: 10px; height: 10px; }
-::-webkit-scrollbar-thumb { background: var(--inset-line); border-radius: var(--r-pill); }
+::-webkit-scrollbar-thumb { background: var(--faint); border-radius: var(--r-pill); }
 ::-webkit-scrollbar-thumb:hover { background: var(--muted); }
 ::-webkit-scrollbar-thumb:active { background: var(--accent); }
 ::-webkit-scrollbar-track { background: transparent; }
@@ -123,10 +123,16 @@ button, a, input, select, textarea, label { touch-action: manipulation; }
    soft accent ring drawn by the shadow system, the only shadow
    besides --neu-focus that may carry the accent tint. It
    replaces the element's resting shadow while focused; that
-   trade is the affordance. */
+   trade is the affordance. !important is load-bearing: this
+   bare pseudo-class loses on specificity to every page rule
+   that paints a resting shadow (`.raised`, `#find-input`, …),
+   so without it the ring silently never painted on exactly
+   the controls that carry a resting shadow. Page rules that
+   layer their own ring (or suppress it where a wrap paints
+   it) carry !important too and win on specificity. */
 :focus-visible {
   outline: none;
-  box-shadow: var(--neu-focus-ring);
+  box-shadow: var(--neu-focus-ring) !important;
 }
 
 /* The neumorphic raised element: extruded from the one

@@ -1785,7 +1785,18 @@ pub fn normalize_relative_path(decoded: &str) -> Result<Vec<String>, u16> {
 /// `.htpasswd`, `.dockercfg`, `credentials.json` and the
 /// extensionless private keys `id_rsa`/`id_ed25519`/
 /// `id_ecdsa`/`id_dsa`; extensions
-/// `crt/pem/key/p12/pfx/cer/der/ppk/kdbx`. Name-based,
+/// `crt/pem/key/p12/pfx/cer/der/ppk/kdbx`. Other browsers'
+/// credential stores too, for a broad root (a home folder
+/// serving `AppData/…/Chrome/User Data/Default/Login Data`):
+/// any `User Data`/`EBWebView`/`.password-store` component,
+/// basenames `Login Data` (+ `For Account` and `-journal`
+/// variants), `Local State`, `logins.json`, `key4.db`,
+/// `cert9.db`, `cookies.sqlite` wherever they appear, and
+/// the generic names `Cookies` and `hosts.yml` only in
+/// credential-store context (a browser-profile ancestor or
+/// a `Network` parent; a `gh` parent for the GitHub CLI
+/// token file) so a project's own `Cookies` file or
+/// `hosts.yml` still serves. Name-based,
 /// checked on the normalized request segments before any
 /// filesystem access and again on the canonical target's
 /// segments relative to the root (see `resolve_file`), so an
@@ -1799,14 +1810,40 @@ pub fn normalize_relative_path(decoded: &str) -> Result<Vec<String>, u16> {
 /// names — generic folders like Downloads or Documents
 /// are normal places to open a page from.
 const STRONG_SENSITIVE_DIRS: &[&str] = &[
-    ".git", ".ssh", ".aws", ".gnupg", ".kube", ".docker", ".azure",
+    ".git",
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".kube",
+    ".docker",
+    ".azure",
     // Pico's WebView2 profile (cookies, login data)
     // and an `.env` directory: neither is ever a web
     // asset a served page may read.
-    "WebView2", ".env",
+    "WebView2",
+    ".env",
+    // Chromium-family profile roots (`User Data` for
+    // Chrome/Edge/Brave, `EBWebView` for Edge WebView2
+    // apps) and the `pass` password store: whole
+    // credential stores, wherever they appear. A project
+    // folder literally named `User Data` is the accepted
+    // cost, same as `WebView2` above.
+    "User Data",
+    "EBWebView",
+    ".password-store",
 ];
 
 pub fn is_sensitive_path(segments: &[String]) -> bool {
+    is_sensitive_path_ctx(segments, &[])
+}
+
+/// [`is_sensitive_path`] with the serving root's own
+/// components as ancestor context, for the context-bound
+/// names (`Cookies`, `hosts.yml`): a root that IS the
+/// profile `Network` folder or the `gh` config folder
+/// serves those files under a bare basename the request
+/// path alone cannot judge.
+fn is_sensitive_path_ctx(segments: &[String], root_context: &[String]) -> bool {
     const DENIED_COMPONENTS: &[&str] = STRONG_SENSITIVE_DIRS;
     const DENIED_BASENAMES: &[&str] = &[
         ".npmrc",
@@ -1818,6 +1855,7 @@ pub fn is_sensitive_path(segments: &[String]) -> bool {
         ".envrc",
         ".dockercfg",
         "credentials.json",
+        "application_default_credentials.json",
         "credentials",
         "credentials.toml",
         "kubeconfig",
@@ -1839,6 +1877,22 @@ pub fn is_sensitive_path(segments: &[String]) -> bool {
         "update.json",
         "pico.log",
         "orphan-registry.txt",
+        // Other browsers' credential stores: Chromium
+        // `Login Data`/`Local State` (the latter holds
+        // the DPAPI-wrapped cookie/login key), Firefox
+        // `logins.json` + `key4.db`/`cert9.db` (and the
+        // legacy `key3.db`, the `logins-backup.json`
+        // copy, and the `cookies.sqlite` cookie store).
+        // Strong names: no web project serves these.
+        "login data",
+        "login data for account",
+        "local state",
+        "logins.json",
+        "logins-backup.json",
+        "key4.db",
+        "key3.db",
+        "cert9.db",
+        "cookies.sqlite",
         "id_rsa",
         "id_ed25519",
         "id_ecdsa",
@@ -1861,6 +1915,50 @@ pub fn is_sensitive_path(segments: &[String]) -> bool {
     };
     let lower = name.to_ascii_lowercase();
     if lower == ".env" || lower.starts_with(".env.") || DENIED_BASENAMES.contains(&lower.as_str()) {
+        return true;
+    }
+    // Chromium journal siblings of the login store carry
+    // the same rows mid-transaction.
+    if matches!(
+        lower.as_str(),
+        "login data-journal" | "login data for account-journal"
+    ) {
+        return true;
+    }
+    // Context-bound generic names. Ancestors are the
+    // request's own parent segments plus the serving
+    // root's components (canonical check), so a root
+    // inside a profile judges the same as a broad root
+    // serving down into one.
+    let ancestors: Vec<&String> = root_context
+        .iter()
+        .chain(segments[..segments.len() - 1].iter())
+        .collect();
+    let parent = ancestors.last().map(|s| s.as_str());
+    // Chromium cookie store (`<Profile>/Network/Cookies`):
+    // denied in profile context, allowed as a project's
+    // own extensionless `Cookies` file elsewhere.
+    if matches!(lower.as_str(), "cookies" | "cookies-journal")
+        && (parent.is_some_and(|p| p.eq_ignore_ascii_case("Network"))
+            || ancestors.iter().any(|seg| {
+                [
+                    "AppData",
+                    "User Data",
+                    "EBWebView",
+                    "WebView2",
+                    "Mozilla",
+                    "Firefox",
+                ]
+                .iter()
+                .any(|ctx| seg.eq_ignore_ascii_case(ctx))
+            }))
+    {
+        return true;
+    }
+    // GitHub CLI token file (`~/.config/gh/hosts.yml`
+    // holds the OAuth token): denied under a `gh`
+    // parent, allowed elsewhere.
+    if lower == "hosts.yml" && parent.is_some_and(|p| p.eq_ignore_ascii_case("gh")) {
         return true;
     }
     // Pico's own data files under their working names:
@@ -1888,9 +1986,12 @@ pub fn is_sensitive_path(segments: &[String]) -> bool {
     }
     // Pico's download task records
     // (`downloads/<id>.json`, sequential ids) carry the
-    // task's cookies, referer and signed URL.
-    if segments.len() >= 2
-        && segments[segments.len() - 2].eq_ignore_ascii_case("downloads")
+    // task's cookies, referer and signed URL. The parent
+    // is judged from the ancestors (request parents plus
+    // root context, like `Cookies` above), so a root that
+    // IS a `downloads` folder cannot serve `<id>.json`
+    // under a bare basename either.
+    if parent.is_some_and(|p| p.eq_ignore_ascii_case("downloads"))
         && lower.split_once(".json").is_some_and(|(stem, rest)| {
             !stem.is_empty()
                 && stem.bytes().all(|b| b.is_ascii_digit())
@@ -1954,7 +2055,16 @@ fn canonical_is_sensitive(root: &Path, canon: &Path) -> bool {
                 .components()
                 .map(|c| c.as_os_str().to_string_lossy().into_owned())
                 .collect();
-            is_sensitive_path(&segments)
+            // The root's own components are ancestor
+            // context for the context-bound names: a root
+            // that is a profile `Network` folder or a `gh`
+            // config folder must not serve `Cookies` /
+            // `hosts.yml` under a bare basename.
+            let root_context: Vec<String> = root
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect();
+            is_sensitive_path_ctx(&segments, &root_context)
         }
         Err(_) => true,
     }
@@ -2636,7 +2746,15 @@ mod tests {
         // under root-relative names (`config`) the deny
         // list alone judges innocent.
         let base = temp_root("sensitive-root");
-        for sensitive in [".ssh", ".git", ".kube", "WebView2"] {
+        for sensitive in [
+            ".ssh",
+            ".git",
+            ".kube",
+            "WebView2",
+            "EBWebView",
+            ".password-store",
+            "User Data",
+        ] {
             let dir = base.join(sensitive);
             std::fs::create_dir_all(&dir).expect("mkdir sensitive");
             std::fs::write(dir.join("index.html"), "<p>x</p>").expect("write index");
@@ -2692,6 +2810,133 @@ mod tests {
         assert!(resolve_file("/r/7/index.html", &roots).is_ok());
         assert!(resolve_file("/r/7/", &roots).is_ok());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn other_browsers_credential_stores_denied_legit_kept() {
+        for denied in [
+            // Chromium profile under a broad (home) root.
+            "AppData/Local/Google/Chrome/User Data/Default/Login Data",
+            "AppData/Local/Google/Chrome/User Data/Default/Login Data For Account",
+            "AppData/Local/Google/Chrome/User Data/Default/Login Data-journal",
+            "AppData/Local/Google/Chrome/User Data/Local State",
+            "AppData/Local/Microsoft/Edge/User Data/Default/Network/Cookies",
+            "AppData/Local/BraveSoftware/Brave-Browser/User Data/Profile 1/Network/Cookies-journal",
+            // Copied profile, no AppData/User Data ancestors:
+            // strong basenames and the Network parent judge.
+            "backup/Default/Login Data",
+            "backup/Local State",
+            "backup/Default/Network/Cookies",
+            // Edge WebView2 app profile.
+            "AppData/Local/SomeApp/EBWebView/Default/Login Data",
+            "EBWebView/Default/Network/Cookies",
+            // Firefox profile.
+            "AppData/Roaming/Mozilla/Firefox/Profiles/abc.default/logins.json",
+            "AppData/Roaming/Mozilla/Firefox/Profiles/abc.default/key4.db",
+            "profiles/abc.default/cert9.db",
+            "profiles/abc.default/cookies.sqlite",
+            "profiles/abc.default/logins-backup.json",
+            // pass store and GitHub CLI token file.
+            ".password-store/email/example.com.gpg",
+            "home/.config/gh/hosts.yml",
+            "gh/hosts.yml",
+            // Case-insensitive, as Windows is.
+            "appdata/local/google/chrome/user data/default/login data",
+            "GH/HOSTS.YML",
+        ] {
+            assert!(is_sensitive_path(&segs(denied)), "denied: {denied}");
+        }
+        for allowed in [
+            // A project's own generic-named files still serve.
+            "site/Cookies",
+            "site/cookies.txt",
+            "site/cookies.json",
+            "docs/hosts.yml",
+            "site/hosts.yml",
+            "login-data.html",
+            "local-state.js",
+            "key4-notes.md",
+            "my-logins.json",
+            "user-data-guide.html",
+            "password-store.html",
+        ] {
+            assert!(!is_sensitive_path(&segs(allowed)), "allowed: {allowed}");
+        }
+    }
+
+    #[test]
+    fn broad_root_profile_denied_legit_file_served() {
+        // Broad root (home-like): the browser profile inside
+        // it must not serve, a normal page must.
+        let root = temp_root("broad-root");
+        let profile = root
+            .join("AppData")
+            .join("Local")
+            .join("Google")
+            .join("Chrome")
+            .join("User Data")
+            .join("Default");
+        std::fs::create_dir_all(profile.join("Network")).expect("mkdir profile");
+        std::fs::write(profile.join("Login Data"), "SECRET").expect("write login data");
+        std::fs::write(profile.join("Network").join("Cookies"), "SECRET").expect("write cookies");
+        let site = root.join("site");
+        std::fs::create_dir_all(&site).expect("mkdir site");
+        std::fs::write(site.join("index.html"), "<p>hi</p>").expect("write index");
+        std::fs::write(site.join("Cookies"), "project file").expect("write legit cookies");
+        let roots = roots_with(&root);
+        assert_eq!(
+            resolve_file(
+                "/r/7/AppData/Local/Google/Chrome/User%20Data/Default/Login%20Data",
+                &roots
+            ),
+            Err(404)
+        );
+        assert_eq!(
+            resolve_file(
+                "/r/7/AppData/Local/Google/Chrome/User%20Data/Default/Network/Cookies",
+                &roots
+            ),
+            Err(404)
+        );
+        assert!(resolve_file("/r/7/site/index.html", &roots).is_ok());
+        assert!(
+            resolve_file("/r/7/site/Cookies", &roots).is_ok(),
+            "a project's own Cookies file still serves"
+        );
+        // Root IS the profile Network folder / gh folder:
+        // bare basenames judged by root context.
+        let network = profile
+            .join("Network")
+            .canonicalize()
+            .expect("canon network");
+        assert_eq!(
+            resolve_file("/r/7/Cookies", &roots_with(&network)),
+            Err(404)
+        );
+        // Copied profile: no User Data ancestor, so only the
+        // root-context (parent = Network) rule can refuse.
+        let copied = root.join("backup").join("Network");
+        std::fs::create_dir_all(&copied).expect("mkdir copied network");
+        std::fs::write(copied.join("Cookies"), "SECRET").expect("write copied cookies");
+        std::fs::write(copied.join("notes.txt"), "fine").expect("write notes");
+        let copied_canon = copied.canonicalize().expect("canon copied");
+        assert!(!root_is_sensitive_dir(&copied_canon));
+        assert_eq!(
+            resolve_file("/r/7/Cookies", &roots_with(&copied_canon)),
+            Err(404)
+        );
+        assert!(resolve_file("/r/7/notes.txt", &roots_with(&copied_canon)).is_ok());
+        let gh = root.join(".config").join("gh");
+        std::fs::create_dir_all(&gh).expect("mkdir gh");
+        std::fs::write(gh.join("hosts.yml"), "oauth_token: SECRET").expect("write hosts");
+        std::fs::write(gh.join("config.yml"), "git_protocol: https").expect("write config");
+        let gh_canon = gh.canonicalize().expect("canon gh");
+        assert_eq!(
+            resolve_file("/r/7/hosts.yml", &roots_with(&gh_canon)),
+            Err(404)
+        );
+        assert!(resolve_file("/r/7/config.yml", &roots_with(&gh_canon)).is_ok());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

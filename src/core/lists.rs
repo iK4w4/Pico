@@ -258,11 +258,13 @@ fn compile_sane(texts: &[String]) -> Option<ShieldEngine> {
 /// ~943 network rules, and genuine lists do not lose
 /// three quarters of their bytes between refreshes):
 /// the candidate compiles sane ON ITS OWN, and it is not
-/// a drastic shrink against the standing copy. Only
-/// replacement is gated this way: a first-ever fetch with
-/// no standing cache keeps the shape check's acceptance,
-/// because partial coverage beats none and there is no
-/// good copy to protect.
+/// a drastic shrink against the standing copy. The
+/// compiles-sane half gates a first-ever fetch too (see
+/// the acquisition loop): with no standing cache a stub
+/// must not be stored or counted Ready, or its fresh
+/// mtime suppresses the retry that would replace it for
+/// a whole TTL — partial coverage beats none only when
+/// the partial list is a real list.
 fn replacement_sane(standing: &str, candidate: &str) -> bool {
     candidate.len().saturating_mul(4) >= standing.len()
         && compile_sane(&[candidate.to_string()]).is_some()
@@ -516,19 +518,28 @@ fn fetch_from_url(
 
 /// Fetch one list, trying its canonical URL then each
 /// mirror in order. `on_try` fires before each attempt
-/// with the host, for progress display. On total failure
+/// with the host, for progress display. `gate` is the
+/// per-list sanity check a downloaded candidate must
+/// pass to be accepted from THIS host: a shape-valid
+/// stub from the canonical host is a failure of that
+/// host, not of the list, so the mirror gets its turn
+/// before the list is given up on. On total failure
 /// the error joins every host's reason, so the log and
 /// the tooltip say exactly what failed where.
 fn fetch_valid_expanded(
     src: &ListSource,
     fetch: &ListFetch<'_>,
     on_try: &dyn Fn(&str),
+    gate: &dyn Fn(&str) -> Result<(), String>,
 ) -> Result<ExpandedList, String> {
     let mut reasons: Vec<String> = Vec::new();
     for url in src.urls {
         on_try(url_host(url));
         match fetch_from_url(src, url, fetch) {
-            Ok(expanded) => return Ok(expanded),
+            Ok(expanded) => match gate(&expanded.text) {
+                Ok(()) => return Ok(expanded),
+                Err(why) => reasons.push(format!("{}: {why}", url_host(url))),
+            },
             Err(why) => reasons.push(why),
         }
     }
@@ -735,23 +746,34 @@ fn acquire_lists_at(
                 total: fetch_total,
             });
         };
-        match fetch_valid_expanded(src, fetch, &on_try) {
-            Ok(expanded) => {
-                // A refresh that would replace a standing
-                // cache must be sane on its own first (see
-                // `replacement_sane`): a shape-valid stub
-                // keeps the good copy serving, is never
-                // stored, and reports as a failed refresh
-                // so acquisition keeps retrying it.
-                if let Some(standing) = &present[i] {
-                    if !replacement_sane(standing, &expanded.text) {
-                        statuses[i].state = ListState::Stale(format!(
-                            "downloaded {} was far smaller than the cached copy; keeping the cached copy",
-                            src.label
-                        ));
-                        continue;
-                    }
+        // The per-list sanity gate, applied to every
+        // host's candidate before it may be stored (see
+        // `replacement_sane`): with a standing cache a
+        // shape-valid stub keeps the good copy serving;
+        // with none, the same compiles-sane floor keeps
+        // the stub from being cached or counted Ready
+        // (a fresh stub mtime would suppress the retry
+        // for a whole TTL). Either way the rejection is
+        // per-host, so the mirror is tried next, and a
+        // list every host stubs reports Stale/Missing —
+        // acquisition keeps retrying it.
+        let gate = |candidate: &str| -> Result<(), String> {
+            match &present[i] {
+                Some(standing) if !replacement_sane(standing, candidate) => Err(format!(
+                    "downloaded {} was far smaller than the cached copy; keeping the cached copy",
+                    src.label
+                )),
+                None if compile_sane(std::slice::from_ref(&candidate.to_string())).is_none() => {
+                    Err(format!(
+                        "downloaded {} was far smaller than a real filter list; not cached",
+                        src.label
+                    ))
                 }
+                _ => Ok(()),
+            }
+        };
+        match fetch_valid_expanded(src, fetch, &on_try, &gate) {
+            Ok(expanded) => {
                 if let Some(w) = expanded.warning {
                     warnings.push(w);
                 }
@@ -1118,7 +1140,12 @@ mod tests {
             |_: &str, _: usize| -> Result<Vec<u8>, String> { Ok(small.clone().into_bytes()) };
         match acquire_lists(&dir, &fetch) {
             AcquireOutcome::Ready(_) => panic!("degenerate set must not install"),
-            AcquireOutcome::Unavailable(why) => assert!(why.contains("degenerate")),
+            // The per-list gate now rejects each stub at
+            // download time, before the combined compile
+            // gate ever sees a set.
+            AcquireOutcome::Unavailable(why) => {
+                assert!(why.contains("far smaller than a real filter list"), "{why}")
+            }
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1576,34 +1603,69 @@ mod tests {
     }
 
     #[test]
-    fn first_fetch_stub_keeps_current_acceptance() {
-        // With no standing cache there is no good copy to
-        // protect, so a first-ever fetch keeps the shape
-        // check's acceptance: the stub is cached and counts
-        // as present, and only the combined compile gate
-        // refuses to install it. The next refresh is then
-        // gated against it as a standing cache.
+    fn first_fetch_stub_is_not_cached_or_ready_and_retries() {
+        // With no standing cache the per-list sanity floor
+        // still applies: a shape-valid stub is not stored,
+        // does not count as present or Ready, and reports
+        // Missing so the next attempt retries it — a cached
+        // stub's fresh mtime would otherwise suppress the
+        // retry for a whole TTL.
         let dir = temp_dir("first-stub");
         let stub = synthetic_list(150);
+        assert!(validate_list_text(&stub), "the stub passes the shape check");
         let fetch =
             |_: &str, _: usize| -> Result<Vec<u8>, String> { Ok(stub.clone().into_bytes()) };
         let report = acquire_lists_reported(&dir, &fetch);
-        assert_eq!(report.have, 4, "presence counts the cached stubs");
-        assert!(report.complete());
+        assert_eq!(report.have, 0, "stubs do not count as present");
+        assert!(!report.complete());
+        assert_eq!(report.newly_cached, 0);
         match report.outcome {
             AcquireOutcome::Ready(_) => panic!("a stub set must not install"),
-            AcquireOutcome::Unavailable(why) => assert!(why.contains("degenerate"), "{why}"),
+            AcquireOutcome::Unavailable(why) => {
+                assert!(why.contains("far smaller than a real filter list"), "{why}")
+            }
+        }
+        for status in &report.statuses {
+            assert!(
+                matches!(status.state, ListState::Missing(_)),
+                "{} must report Missing, not Ready",
+                status.label
+            );
         }
         for src in LIST_SOURCES {
             assert!(
-                dir.join(src.file_name).exists(),
-                "first-fetch acceptance caches the stub: {}",
+                !dir.join(src.file_name).exists(),
+                "a first-fetch stub is never cached: {}",
                 src.file_name
             );
         }
+        // The retry, with the mirror doing the rescue:
+        // every canonical host still serves the stub, each
+        // mirror serves the real list. The stub rejection
+        // is per-host, so the same attempt acquires them
+        // all — nothing about the stub round (no cache,
+        // no fresh mtime) stands in its way.
+        let real = sane_set();
+        let by_name = |url: &str, _: usize| -> Result<Vec<u8>, String> {
+            let idx = LIST_SOURCES
+                .iter()
+                .position(|src| src.urls.contains(&url))
+                .expect("known list url");
+            if url == LIST_SOURCES[idx].urls[0] {
+                Ok(stub.clone().into_bytes())
+            } else {
+                Ok(real[idx].clone().into_bytes())
+            }
+        };
+        let report = acquire_lists_reported(&dir, &by_name);
+        assert!(report.complete(), "{}", report.detail());
+        assert!(
+            matches!(report.outcome, AcquireOutcome::Ready(_)),
+            "the retry installs: {}",
+            report.detail()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
-
     #[test]
     fn expansion_past_the_parent_cap_fails_the_parent() {
         // Each sublist validates under the parent cap alone,

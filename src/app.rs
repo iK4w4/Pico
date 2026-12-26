@@ -1059,7 +1059,7 @@ fn gpu_preference_state() -> pico_core::core::gpupref::GpuPrefState {
 /// exe path).
 #[cfg(windows)]
 fn register_graphics_preference() -> &'static str {
-    use pico_core::core::gpupref::{decide, GpuPrefAction};
+    use pico_core::core::gpupref::{decide_read, existing_from_read, GpuPrefAction};
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegCreateKeyW, RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
         REG_SZ,
@@ -1103,8 +1103,14 @@ fn register_graphics_preference() -> &'static str {
             buf.as_mut_ptr(),
             &mut len,
         );
-        let existing = if read == 0 && kind == REG_SZ {
-            let units: Vec<u16> = buf[..len as usize]
+        // Only a positive not-found is absence. A read
+        // error, a non-REG_SZ value, or an oversize value
+        // (ERROR_MORE_DATA — `len` then exceeds the buffer
+        // and must not be sliced) is UNKNOWN: it may hold
+        // a power-saving choice, and overwriting it blind
+        // would silently override the user.
+        let value = if read == 0 && kind == REG_SZ {
+            let units: Vec<u16> = buf[..(len as usize).min(buf.len())]
                 .as_chunks::<2>()
                 .0
                 .iter()
@@ -1115,7 +1121,8 @@ fn register_graphics_preference() -> &'static str {
         } else {
             None
         };
-        let outcome = match decide(existing.as_deref()) {
+        let existing = existing_from_read(read as i32, kind == REG_SZ, value);
+        let outcome = match decide_read(&existing) {
             GpuPrefAction::AlreadyHighPerformance => {
                 GPU_PREFERENCE.store(1, std::sync::atomic::Ordering::Relaxed);
                 "graphics preference: high-performance GPU already set for this exe"
@@ -1123,6 +1130,9 @@ fn register_graphics_preference() -> &'static str {
             GpuPrefAction::RespectPowerSaving => {
                 GPU_PREFERENCE.store(2, std::sync::atomic::Ordering::Relaxed);
                 "graphics preference: power-saving choice kept (set in Windows graphics settings)"
+            }
+            GpuPrefAction::LeaveUnknown => {
+                fail("graphics preference: existing value could not be read; left unchanged, OS default GPU")
             }
             GpuPrefAction::Write(value) => {
                 let bytes: Vec<u8> = value
@@ -1156,16 +1166,88 @@ fn register_graphics_preference() -> &'static str {
     "graphics preference: not applicable (non-Windows)"
 }
 
+/// The live zoom map from its persisted permille form
+/// (startup seeding and merge resync share this).
+fn zoom_map_from_persist(zoom: &[(String, u32)]) -> std::collections::HashMap<String, f64> {
+    zoom.iter()
+        .map(|(o, permille)| (o.clone(), f64::from(*permille) / 1000.0))
+        .collect()
+}
+
+/// Why serving `folder` as a root deserves a heads-up,
+/// when it does: the whole folder tree becomes reachable
+/// under the root-token URL, so opening one file from a
+/// sensitive folder silently serves its neighbours too.
+/// Pure over the paths; the shell supplies home / data /
+/// Windows dirs. `None` for an ordinary project folder.
+fn sensitive_root_reason(
+    folder: &Path,
+    home: Option<&Path>,
+    pico_dir: &Path,
+    windows_dir: Option<&Path>,
+) -> Option<&'static str> {
+    fn norm(p: &Path) -> Vec<String> {
+        p.components()
+            .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+            .collect()
+    }
+    fn is_prefix(prefix: &[String], path: &[String]) -> bool {
+        prefix.len() <= path.len() && prefix.iter().zip(path).all(|(a, b)| a == b)
+    }
+    let f = norm(folder);
+    if folder.parent().is_none() {
+        return Some("a whole drive");
+    }
+    if let Some(home) = home {
+        if is_prefix(&f, &norm(home)) {
+            return Some("your home folder");
+        }
+    }
+    let pico = norm(pico_dir);
+    if is_prefix(&f, &pico) || is_prefix(&pico, &f) {
+        return Some("Pico's own data folder");
+    }
+    if let Some(win) = windows_dir {
+        if is_prefix(&f, &norm(win)) {
+            return Some("the Windows folder");
+        }
+    }
+    // Credential stores anywhere in the path, and the
+    // AppData roots themselves (a project folder deeper
+    // inside AppData is ordinary and stays silent).
+    if f.iter()
+        .any(|c| matches!(c.as_str(), ".ssh" | ".gnupg" | ".aws" | ".azure" | ".kube"))
+    {
+        return Some("a folder holding credentials");
+    }
+    let last = f.last().map(String::as_str).unwrap_or("");
+    let parent_last = f.iter().rev().nth(1).map(String::as_str).unwrap_or("");
+    if last == "appdata" || parent_last == "appdata" {
+        return Some("your AppData folder");
+    }
+    None
+}
+
+/// May the parked spare be adopted as a real tab?
+/// Adoption increments the real-tab count, so it is
+/// allowed only below the cap — the same bound
+/// `add_tab` enforces on creation.
+fn spare_adoption_allowed(real_tabs: usize, max_tabs: usize) -> bool {
+    real_tabs < max_tabs
+}
+
 /// The pinned browser arguments, plus `--disable-gpu` after a
 /// software-rendering fallback. The pinned set itself never
 /// changes (media law); the fallback flag is the one deliberate,
 /// logged degradation.
 fn browser_args() -> String {
-    use pico_core::core::gpupref::GpuPrefState as G;
     // An explicit power-saving choice kept at startup
     // also drops the force-high-performance switch, so
-    // the choice holds in the GPU child process too.
-    let force = gpu_preference_state() != G::RespectedPowerSaving;
+    // the choice holds in the GPU child process too —
+    // and so does an UNREADABLE existing value: the
+    // switch must never override a choice we could not
+    // see (core::gpupref::force_high_performance).
+    let force = pico_core::core::gpupref::force_high_performance(gpu_preference_state());
     pico_core::core::media::browser_args(
         force,
         SOFTWARE_RENDERING.load(std::sync::atomic::Ordering::Relaxed),
@@ -1189,7 +1271,16 @@ fn webview2_runtime_present() -> Option<bool> {
         format!("SOFTWARE\\WOW6432Node\\Microsoft\\EdgeUpdate\\Clients\\{CLIENT}"),
         format!("SOFTWARE\\Microsoft\\EdgeUpdate\\Clients\\{CLIENT}"),
     ];
-    let mut any_key_opened = false;
+    // Fail-open contract: `Some(false)` only on POSITIVE
+    // absence (every witness location positively missing
+    // or carrying an empty/zero version). Any check that
+    // itself fails — access denied, an unreadable or
+    // oversize `pv`, a non-string type — is unknown and
+    // returns `None`: startup proceeds and WebView
+    // creation gives the real verdict. (The old code
+    // returned Some(false) on both branches, so None was
+    // unreachable and a failed check blocked startup.)
+    let mut saw_unknown = false;
     for root in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
         for sub in &subkeys {
             let wide: Vec<u16> = sub.encode_utf16().chain(std::iter::once(0)).collect();
@@ -1199,9 +1290,14 @@ fn webview2_runtime_present() -> Option<bool> {
             // is closed before every continue.
             let opened = unsafe { RegOpenKeyExW(root, wide.as_ptr(), 0, KEY_READ, &mut key) };
             if opened != 0 {
+                // ERROR_FILE_NOT_FOUND (2) is positive
+                // absence; anything else means this witness
+                // could not be checked at all.
+                if opened != 2 {
+                    saw_unknown = true;
+                }
                 continue;
             }
-            any_key_opened = true;
             let value_name: Vec<u16> = "pv".encode_utf16().chain(std::iter::once(0)).collect();
             let mut buf = [0u8; 128];
             let mut len = buf.len() as u32;
@@ -1220,7 +1316,14 @@ fn webview2_runtime_present() -> Option<bool> {
             };
             // SAFETY: key came from a successful open above.
             unsafe { RegCloseKey(key) };
-            if queried == 0 && kind == REG_SZ && len >= 4 {
+            // `pv` type/length tolerant: REG_SZ or
+            // REG_EXPAND_SZ (2), with or without the NUL,
+            // any length that fits — a version string is a
+            // version string. An empty/all-zero value is
+            // positive absence for this location; a query
+            // failure (other than not-found) or a
+            // non-string type is unknown.
+            if queried == 0 && (kind == REG_SZ || kind == 2) {
                 let units: Vec<u16> = buf[..(len as usize).min(buf.len())]
                     .as_chunks::<2>()
                     .0
@@ -1229,20 +1332,30 @@ fn webview2_runtime_present() -> Option<bool> {
                     .take_while(|u| *u != 0)
                     .collect();
                 let version = String::from_utf16_lossy(&units);
-                if !version.is_empty() && version != "0.0.0.0" {
+                if pv_means_present(&version) {
                     return Some(true);
                 }
+            } else if queried != 2 {
+                saw_unknown = true;
             }
         }
     }
-    if any_key_opened {
-        // Keys exist but carry no usable version: treat as
-        // missing rather than guessing.
-        Some(false)
+    if saw_unknown {
+        None
     } else {
-        // No client key anywhere: the runtime is not installed.
+        // Every witness positively absent/empty: the
+        // runtime is not installed.
         Some(false)
     }
+}
+
+/// Does a `pv` version string witness an installed
+/// runtime? Any non-empty version that is not all
+/// zeros/dots (`0.0.0.0` is EdgeUpdate's not-installed
+/// placeholder).
+fn pv_means_present(version: &str) -> bool {
+    let v = version.trim().trim_matches('\0').trim();
+    !v.is_empty() && !v.chars().all(|c| c == '0' || c == '.')
 }
 
 #[cfg(not(windows))]
@@ -1736,6 +1849,11 @@ fn permission_memory_snapshot() -> Vec<(String, String, bool)> {
 fn permission_memory_load(answers: &[(String, String, bool)]) {
     PERMISSION_MEMORY.with(|m| {
         let mut map = m.borrow_mut();
+        // Replace, never merge into: after a two-process
+        // state merge this reloads the merged answers, and
+        // an answer the peer REMOVED must not survive in
+        // the live map to be written back next save.
+        map.clear();
         for (origin, kind, allow) in answers {
             if let Some(label) = pico_core::core::state::PERMISSION_LABELS
                 .into_iter()
@@ -2419,6 +2537,39 @@ fn set_tab_muted(app: &App, tab_id: u64, muted: bool) {
 
 #[cfg(not(windows))]
 fn set_tab_muted(_app: &App, _tab_id: u64, _muted: bool) {}
+
+/// Mute one view directly (the graveyard's closed view
+/// is no longer in the tab vec `set_tab_muted` searches).
+#[cfg(windows)]
+fn mute_view(view: &WebView, muted: bool) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_8;
+    use windows_core::Interface;
+    use wry::WebViewExtWindows;
+    // SAFETY: cast + call on the live core.
+    unsafe {
+        if let Ok(core8) = view.webview().cast::<ICoreWebView2_8>() {
+            let _ = core8.SetIsMuted(muted);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn mute_view(_view: &WebView, _muted: bool) {}
+
+/// Silence a closing tab's view the moment it enters
+/// the graveyard: mute, stop the load, and pause every
+/// media element. The parked view may stay alive (and
+/// even shown, as the presentation cover) until the
+/// gate releases — a closed tab must not keep playing
+/// audio from beyond the grave in the meantime. None
+/// of this blanks the cover frame.
+fn silence_view(view: &WebView) {
+    mute_view(view, true);
+    stop_view_load(view);
+    let _ = view.evaluate_script(
+        "document.querySelectorAll('video,audio').forEach(function(m){try{m.pause()}catch(_){}})",
+    );
+}
 
 fn toggle_site_exemption(app: &mut App, shield: bool) {
     let Some(tab) = app.active_tab() else { return };
@@ -3703,6 +3854,18 @@ enum UserEvent {
     StateSaveDue {
         seq: u64,
     },
+    /// The nav store's coalesced-save idle flush, the
+    /// `StateSaveDue` shape: without it a dirty nav store
+    /// waited for the next shell beat (or clean exit) to
+    /// land, so an idle-then-crash lost the window.
+    NavSaveDue {
+        seq: u64,
+    },
+    /// The session snapshot's coalesced-save idle flush,
+    /// same shape and reason as `NavSaveDue`.
+    SessionSaveDue {
+        seq: u64,
+    },
     DroppedPaths(Vec<PathBuf>),
     ServicesUpdated(ScanOutcome),
     /// A view's presentation proof arrived: the
@@ -3999,6 +4162,13 @@ struct Tab {
     /// background tab is not invisible. Cleared on the next
     /// successful load of the tab.
     proc_failed: bool,
+    /// The view's controller is Closed (browser-process
+    /// exit with the recovery budget spent): the view
+    /// object exists but every call on it is a no-op, so
+    /// a manual reload must RECREATE the view instead of
+    /// reloading the dead controller. Cleared when a
+    /// fresh view is built or a load succeeds.
+    view_closed: bool,
     is_start: bool,
     /// True when this tab is the Downloads page:
     /// `pico://downloads`, classified live through
@@ -4274,6 +4444,11 @@ struct App {
     chrome_ready: bool,
     chrome_snapshot_logged: bool,
     chrome_recreated: bool,
+    /// The dead-chrome dialog has been shown for the
+    /// current chrome generation (see
+    /// `ProcRecovery::EscalateChrome`); reset by a
+    /// successful chrome recreation.
+    chrome_failure_escalated: bool,
     /// The explicit user agent set on every content WebView:
     /// composed once at startup
     /// from the installed WebView2 runtime's version
@@ -4485,6 +4660,9 @@ struct App {
     /// reference browsers also pay.
     nav_dirty: bool,
     nav_last_save_ms: u64,
+    /// The armed `NavSaveDue` one-shot's sequence
+    /// (0 = none armed), mirroring `state_save_arm_seq`.
+    nav_save_arm_seq: u64,
     /// The shared start-page mirror (`shared.nav_bookmarks`
     /// / `nav_recent`) is stale — set when
     /// `push_nav_to_start_tabs` early-outs because no live
@@ -4597,6 +4775,9 @@ struct App {
     /// write time (the nav store's pattern).
     session_dirty: bool,
     session_last_save_ms: u64,
+    /// The armed `SessionSaveDue` one-shot's sequence
+    /// (0 = none armed), mirroring `state_save_arm_seq`.
+    session_save_arm_seq: u64,
     /// Coalesced state.json saves: `save_state` marks the
     /// store dirty and writes at most once per
     /// [`STATE_SAVE_COALESCE_MS`]; `state_dirty` is the
@@ -5117,13 +5298,6 @@ impl App {
         phys_to_rect(content)
     }
 
-    /// Any centered panel (Teleport's, the theme picker's, or
-    /// Downloads') extends the chrome rect; they are mutually
-    /// exclusive, so one bool covers all three.
-    fn any_panel_open(&self) -> bool {
-        self.teleport_panel_open || self.palette_panel_open || self.downloads_panel_open
-    }
-
     /// Whether the coordinator's current download notice is
     /// open: the toast's open state lives in the
     /// coordinator's snapshot now — this is its one reader
@@ -5422,6 +5596,24 @@ impl App {
     /// cannot drift apart again.
     fn exit_flush(&mut self) {
         self.dl.backend().0.pause_all_and_persist();
+        self.exit_flush_rest();
+        // A clean exit proves this copy runs: an unconfirmed
+        // update's attempt count resets, so quick open/close
+        // cycles before first Ready never roll back a healthy
+        // update. Pending state and the rollback copy stay.
+        crate::updater::note_clean_exit();
+    }
+
+    /// `exit_flush` minus the download shutdown: session,
+    /// state, nav, geometry, pending visits. The update
+    /// restart runs this BEFORE the install swap, so a
+    /// failed install leaves downloads running untouched
+    /// (there is no revive API — `pause_all_and_persist`
+    /// sets `shutting_down`, releases every claim, and
+    /// parks every task; only a process restart undoes
+    /// it). The download pause itself runs after a
+    /// successful swap, immediately before relaunch.
+    fn exit_flush_rest(&mut self) {
         self.capture_geometry();
         for idx in 0..self.tabs.len() {
             for rec in self.tabs[idx].pending_visit.flush_all() {
@@ -5774,8 +5966,9 @@ impl App {
                     // This version was rolled back from
                     // before: never offer it automatically
                     // again. A manual check may still show
-                    // it — installing again is then an
-                    // explicit choice.
+                    // it, but installing it is refused
+                    // everywhere (the staged-install guard),
+                    // manual or not.
                     log::info(&format!(
                         "update: {} was rolled back before; not offering it automatically",
                         release.version
@@ -6038,12 +6231,18 @@ impl App {
         }
     }
 
-    /// Restart to update: flush the session, swap the
-    /// staged exe in, relaunch, exit. An "installed:"
-    /// error means the swap landed but its marker did
-    /// not — reopen only, never swap twice. Any other
-    /// failure keeps this copy running with the staged
-    /// update still offered.
+    /// Restart to update: flush the session/state/nav,
+    /// swap the staged exe in, THEN pause downloads,
+    /// relaunch, exit. The order is the fix for a failed
+    /// install leaving downloads shut down for the rest
+    /// of the session: the download manager has no revive
+    /// path, so its shutdown is the last step before
+    /// relaunch, after every fallible install step has
+    /// succeeded. An "installed:" error means the swap
+    /// landed but its marker did not — reopen only, never
+    /// swap twice. Any other failure keeps this copy
+    /// running, downloads untouched, staged update still
+    /// offered.
     fn restart_for_update(&mut self, control_flow: &mut ControlFlow) {
         if self.update_installing {
             return;
@@ -6053,7 +6252,7 @@ impl App {
         };
         let staged = staged.clone();
         self.update_installing = true;
-        self.exit_flush();
+        self.exit_flush_rest();
         let exe = match crate::updater::install_staged(&staged) {
             Ok(exe) => Some(exe),
             Err(why) if why.starts_with("installed:") => {
@@ -6072,7 +6271,10 @@ impl App {
                 return;
             }
         };
-        let Some(exe) = exe else {
+        let Some(exe) = exe.filter(|e| e.is_file()) else {
+            // Swap landed but no relaunch target: downloads
+            // were never paused, so this copy keeps running
+            // whole until the user restarts it by hand.
             self.update_installing = false;
             self.set_shell_notice(
                 "update",
@@ -6081,6 +6283,9 @@ impl App {
             self.push_state(true);
             return;
         };
+        // Point of no return: pause + persist downloads
+        // (claims released for the new copy), then relaunch.
+        self.dl.backend().0.pause_all_and_persist();
         match crate::updater::relaunch(&exe) {
             Ok(()) => {
                 log::info(&format!("update: reopening Pico {}", staged.version));
@@ -6191,22 +6396,62 @@ impl App {
             pico_core::core::session::screened_snapshot(&tabs, active_pos, wall_now_ms());
         let path = pico_core::core::session::session_path();
         match pico_core::core::session::save_session(&path, &snapshot) {
-            Ok(()) => self.session_dirty = false,
+            Ok(()) => {
+                self.session_dirty = false;
+                self.session_save_arm_seq = 0;
+            }
             Err(e) => {
                 // Stay dirty so the coalesced cadence
                 // retries: a transient failure (disk full,
                 // scanner lock) must not silently lose tab
-                // restore until the next tab mutation.
+                // restore until the next tab mutation. The
+                // idle timer is the retry even if the user
+                // goes idle.
                 log::error(&format!("session save failed: {e}"));
+                self.session_save_arm_seq = 0;
+                self.arm_session_save_timer();
             }
         }
         self.session_last_save_ms = wall_now_ms();
     }
 
     /// Mark the session dirty; push_state's cadence writes
-    /// it (the nav store's coalescing pattern).
+    /// it, and the armed one-shot idle timer lands it
+    /// even if no further shell beat arrives (the state
+    /// store's pattern).
     fn mark_session_dirty(&mut self) {
         self.session_dirty = true;
+        self.arm_session_save_timer();
+    }
+
+    /// Arm the one-shot `SessionSaveDue` timer if none
+    /// is armed (the `arm_state_save_timer` shape).
+    fn arm_session_save_timer(&mut self) {
+        if self.session_save_arm_seq != 0 {
+            return;
+        }
+        self.session_save_arm_seq += 1;
+        let seq = self.session_save_arm_seq;
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(1000));
+            let _ = proxy.send_event(UserEvent::SessionSaveDue { seq });
+        });
+    }
+
+    /// Arm the one-shot `NavSaveDue` timer if none is
+    /// armed (the `arm_state_save_timer` shape).
+    fn arm_nav_save_timer(&mut self) {
+        if self.nav_save_arm_seq != 0 {
+            return;
+        }
+        self.nav_save_arm_seq += 1;
+        let seq = self.nav_save_arm_seq;
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(NAV_SAVE_COALESCE_MS));
+            let _ = proxy.send_event(UserEvent::NavSaveDue { seq });
+        });
     }
 
     /// A content page's context-menu request arrived:
@@ -6476,90 +6721,117 @@ impl App {
         self.push_state(false);
     }
 
-    /// The chrome rect in device pixels: the downloads popover
-    /// sizes its extension from the live task count —
-    /// a compact dropdown needs far less than the centered
-    /// panels' fixed extension — while Teleport/palette keep
-    /// the fixed panel extension and the closed state is the
-    /// plain tiling.
+    /// The chrome rect in device pixels: the max extension
+    /// over every active overlay claim (see inside).
     fn chrome_phys(&self) -> layout::PhysRect {
         let size = self.window.inner_size();
         let scale = self.window.scale_factor();
-        if let Some(state) = &self.context_menu {
-            // Pico's own context menu is the FIRST
-            // claim on the chrome rect: the menu supersedes
-            // every panel (opening it closed them all), and
-            // its card hangs from its stored position — the
-            // extension is exactly what the card's bottom
-            // needs past the chrome's own height.
-            let menu_h = ctx_menu_h_for(&state.items);
-            layout::chrome_rect_with_extra(
-                size.width,
-                size.height,
-                scale,
-                layout::ctx_menu_extra(state.y, menu_h),
-            )
-        } else if let Some(state) = &self.tab_menu {
-            // The tab strip's context menu: the
-            // second claim, priced exactly like the content
-            // menu's — the two menus are mutually exclusive
-            // through the panel funnel, so their claims can
-            // never stack.
-            let menu_h = ctx_menu_h_for(&state.items);
-            layout::chrome_rect_with_extra(
-                size.width,
-                size.height,
-                scale,
-                layout::ctx_menu_extra(state.y, menu_h),
-            )
-        } else if self.update_open {
-            // The update dialog is the tallest centered
-            // claim; it also covers a permission prompt
-            // arriving over it.
-            layout::chrome_rect_with_extra(
-                size.width,
-                size.height,
-                scale,
-                layout::update_dialog_h(),
-            )
-        } else if self.permission_prompt.is_some() {
-            layout::chrome_rect_with_extra(size.width, size.height, scale, layout::permission_h())
-        } else if self.help_open {
-            layout::chrome_rect_with_extra(size.width, size.height, scale, layout::help_h())
-        } else if self.tab_search_open {
-            layout::chrome_rect_with_extra(size.width, size.height, scale, layout::tab_search_h())
-        } else if self.site_panel_open {
-            layout::chrome_rect_with_extra(size.width, size.height, scale, layout::site_panel_h())
-        } else if self.find_open {
-            layout::chrome_rect_with_extra(size.width, size.height, scale, layout::find_bar_h())
-        } else if self.downloads_panel_open {
-            layout::chrome_rect_with_extra(size.width, size.height, scale, self.dl_popover_h())
-        } else if self.suggest_open {
-            // The suggestions dropdown: a fixed
-            // claim under the address bar, priced in
-            // core::layout like the popover's.
-            layout::chrome_rect_with_extra(size.width, size.height, scale, layout::suggestions_h())
-        } else if self.any_panel_open() {
-            layout::chrome_rect_with_panel(size.width, size.height, scale, self.any_panel_open())
-        } else if self.dl_notice_open() || self.update_banner_visible_now() {
-            // The download toast (and the update pill, the
-            // same element): a pill under the
-            // toolbar needs the same kind of extension as a
-            // panel — without it the pill would paint below
-            // the chrome HWND and be clipped away entirely.
-            // Panels are checked first: their extension is
-            // the larger claim and wins while one is open
-            // (a notice is also never born open over a panel,
-            // and opening a panel retires it).
-            layout::chrome_rect_with_extra(
-                size.width,
-                size.height,
-                scale,
-                layout::downloads_toast_h(),
-            )
-        } else {
-            layout::tile(size.width, size.height, scale).0
-        }
+        // Every active overlay claims its extension and the
+        // MAX wins (layout::max_extra_claim). The old
+        // else-if chain priced only the first active claim,
+        // so simultaneous overlays clipped the taller one:
+        // permission+help, find+notice, menu+permission.
+        // Menus price from their stored position (the card
+        // hangs from it; the extension is what its bottom
+        // needs past the chrome's own height). The update
+        // pill rides the toast element in its shell-notice
+        // shape (two wrapped lines), so it prices at
+        // shell_notice_h, not the one-line toast height.
+        // Teleport/palette keep the fixed panel extension;
+        // the downloads popover sizes from the live task
+        // count instead of the fixed panel extension. No claims = the
+        // plain tiling (extra 0).
+        let menu_claim = |menu: Option<(f64, &[pico_core::core::ctxmenu::CtxItem])>| {
+            menu.map_or(0.0, |(y, items)| {
+                layout::ctx_menu_extra(y, ctx_menu_h_for(items))
+            })
+        };
+        let claims = [
+            menu_claim(
+                self.context_menu
+                    .as_ref()
+                    .map(|state| (state.y, state.items.as_slice())),
+            ),
+            menu_claim(
+                self.tab_menu
+                    .as_ref()
+                    .map(|state| (state.y, state.items.as_slice())),
+            ),
+            if self.update_open {
+                layout::update_dialog_h()
+            } else {
+                0.0
+            },
+            if self.permission_prompt.is_some() {
+                layout::permission_h()
+            } else {
+                0.0
+            },
+            if self.help_open {
+                layout::help_h()
+            } else {
+                0.0
+            },
+            if self.tab_search_open {
+                layout::tab_search_h()
+            } else {
+                0.0
+            },
+            if self.site_panel_open {
+                layout::site_panel_h()
+            } else {
+                0.0
+            },
+            if self.find_open {
+                layout::find_bar_h()
+            } else {
+                0.0
+            },
+            if self.downloads_panel_open {
+                self.dl_popover_h()
+            } else {
+                0.0
+            },
+            if self.suggest_open {
+                layout::suggestions_h()
+            } else {
+                0.0
+            },
+            if self.teleport_panel_open || self.palette_panel_open {
+                layout::TELEPORT_PANEL_H
+            } else {
+                0.0
+            },
+            if self.shell_notice.is_some() {
+                layout::shell_notice_h()
+            } else {
+                0.0
+            },
+            // The error bar hangs at top 92, below the
+            // 86-DIP chrome rect: without this claim it
+            // painted entirely under the chrome HWND.
+            if self.active_tab().is_some_and(|t| t.failed.is_some()) {
+                layout::errbar_h()
+            } else {
+                0.0
+            },
+            if self.dl_notice_open() {
+                layout::downloads_toast_h()
+            } else {
+                0.0
+            },
+            if self.update_banner_visible_now() {
+                layout::shell_notice_h()
+            } else {
+                0.0
+            },
+        ];
+        layout::chrome_rect_with_extra(
+            size.width,
+            size.height,
+            scale,
+            layout::max_extra_claim(&claims),
+        )
     }
 
     fn chrome_rect(&self) -> Rect {
@@ -7252,6 +7524,7 @@ impl App {
             pending_chain: Vec::new(),
             pending_adopted: false,
             proc_failed: false,
+            view_closed: false,
             reveal_pending: !failed_flag,
             parked: false,
             hwnd_shown: false,
@@ -7280,6 +7553,12 @@ impl App {
             }
             // (The spare is exempted by the verdict itself.)
             self.arm_real_hide(id);
+        }
+        if !self.spare_warming {
+            // A new real tab — background opens included:
+            // the session snapshot must hold it even if
+            // the user never activates it before a crash.
+            self.mark_session_dirty();
         }
         self.clear_shell_notice_kind("tab-cap");
         self.push_state(false);
@@ -7310,6 +7589,7 @@ impl App {
                 let tab = &mut self.tabs[idx];
                 tab.view = Some(v);
                 tab.failed = None;
+                tab.view_closed = false;
                 // A rebuilt view is FRESH — its native history
                 // has exactly one entry (the URL it was built
                 // with). Reset the tab's TabHistory model to a
@@ -7393,9 +7673,9 @@ impl App {
     /// file watcher (if any) goes with it.
     fn note_root_maybe_gone(&mut self, root_id: u64) {
         if self.server.root_refs(root_id).is_none() && self.watchers.remove(&root_id).is_some() {
-            log::info(&format!(
-                "root #{root_id} released by last tab; watcher dropped"
-            ));
+            // Never the root id itself: it IS the root
+            // token, and pico.log is shareable.
+            log::info("a served root was released by its last tab; watcher dropped");
         }
     }
 
@@ -7642,6 +7922,7 @@ impl App {
             return;
         };
         let removed = self.tabs.remove(idx);
+        self.mark_session_dirty();
         if let Some(entry) = closed_entry {
             self.closed_tabs.push(entry);
             self.closed_tab_ids.push(self.next_closed_tab_id);
@@ -7678,15 +7959,24 @@ impl App {
             .find(|t| t.id == self.active)
             .is_some_and(|t| t.view.is_none());
         let settled = settled || (was_active && successor_has_no_view);
+        // Silence first: the parked view outlives the
+        // close (presentation cover / gate), and its
+        // media must not keep playing while it does.
+        if let Some(v) = removed.view() {
+            silence_view(v);
+        }
         self.graveyard.push(DyingTab {
             successor: self.active,
             handover_settled: settled,
             parked_at: Instant::now(),
             tab: removed,
         });
-        if settled {
-            let _ = self.proxy.send_event(UserEvent::DestroyDying { id });
-        }
+        // Always post the drain, settled or not: the
+        // over-cap enforcement in `drain_graveyard` must
+        // run on a later turn even when this entry's own
+        // handover is still pending, or rapid closes pile
+        // shown covers up without bound.
+        let _ = self.proxy.send_event(UserEvent::DestroyDying { id });
         if !self.tabs.iter().any(|t| !t.parked) {
             // Defensive only: the active paths above both
             // guarantee a successor or a replacement exists,
@@ -7736,9 +8026,22 @@ impl App {
         if !adoptable {
             return None;
         }
+        // The cap counts real tabs, and adoption turns
+        // the spare into one: at the cap (reachable when
+        // a direct open took the last slot beside a
+        // warmed spare) adoption would make MAX_TABS+1
+        // real tabs. Leave it parked; the caller's
+        // create path refuses with the visible notice.
+        if !spare_adoption_allowed(self.tab_count_for_cap(), MAX_TABS) {
+            log::error(&format!(
+                "spare: adoption refused at the tab cap ({MAX_TABS}); spare stays parked"
+            ));
+            return None;
+        }
         if let Some(t) = self.tab_mut(id) {
             t.parked = false;
         }
+        self.mark_session_dirty();
         log::info(&format!("spare: adopted tab={id} (painted start tab)"));
         let _ = self.proxy.send_event(UserEvent::WarmSpare);
         Some(id)
@@ -7877,10 +8180,8 @@ impl App {
     /// so the active tab stays active whichever way the
     /// vec turns, and no view's visibility changes (only
     /// the active view is visible, and it still is). Tab
-    /// order lives ONLY in this vec: nothing persists it
-    /// (sessions do not restore tabs — startup opens argv
-    /// or a start tab), so there is no second store to
-    /// keep in sync.
+    /// order lives in this vec and in the session
+    /// snapshot, so a real move marks the session dirty.
     fn apply_tab_move(&mut self, id: u64, from: usize, fin: usize) {
         if fin == from {
             log::info(&format!("tab move: tab={id} at {from} (no-op)"));
@@ -7888,6 +8189,7 @@ impl App {
         }
         let tab = self.tabs.remove(from);
         self.tabs.insert(fin, tab);
+        self.mark_session_dirty();
         log::info(&format!("tab move: tab={id} from={from} to={fin}"));
         self.push_state(true);
     }
@@ -8923,6 +9225,10 @@ impl App {
         self.nav_dirty = true;
         if wall_now_ms().saturating_sub(self.nav_last_save_ms) >= NAV_SAVE_COALESCE_MS {
             self.flush_nav_save();
+        } else {
+            // Idle flush: land the coalesced write even
+            // if no further shell beat arrives.
+            self.arm_nav_save_timer();
         }
     }
 
@@ -8950,8 +9256,17 @@ impl App {
         // never in a hot loop.
         self.nav_last_save_ms = wall_now_ms();
         match navstore::save_merged_adopt(&navstore::nav_path(), &mut self.nav, wall_now_ms()) {
-            Ok(()) => self.nav_dirty = false,
-            Err(e) => log_nav_save_failure(&e),
+            Ok(()) => {
+                self.nav_dirty = false;
+                self.nav_save_arm_seq = 0;
+            }
+            Err(e) => {
+                log_nav_save_failure(&e);
+                // Stay dirty AND re-arm: the retry must
+                // not wait for an unrelated shell beat.
+                self.nav_save_arm_seq = 0;
+                self.arm_nav_save_timer();
+            }
         }
     }
 
@@ -9994,12 +10309,25 @@ impl App {
         self.persist.permission_answers = permission_memory_snapshot();
         self.persist.stats = self.stats.lifetime();
         self.persist.blocked_total = self.persist.stats.shield.blocked;
+        // Pre-merge snapshot: the merge may fold in a peer
+        // process's stats increments, and the live book
+        // (which the next save reads back) must adopt that
+        // delta or the peer's counts vanish on the next
+        // save. Applied below, only on a landed write.
+        let stats_snapshot = self.persist.stats;
         let (merged, landed) = save_state_snapshot_merged(
             &pstore::state_path(),
             &self.persist_baseline,
             &self.persist,
         );
         self.persist = merged.clone();
+        // Resync the LIVE owners from the merged persist:
+        // the merge may have adopted a peer process's
+        // shield/lite toggle, zoom, exemptions, or
+        // permission answers, and the next save overwrites
+        // those persist fields FROM the live owners — a
+        // stale owner would silently revert the peer.
+        self.resync_live_owners_from_persist();
         // The baseline advances only on a landed write: a
         // failed save must not mark unsaved values as the
         // merge baseline (the next save would then treat
@@ -10008,6 +10336,7 @@ impl App {
         // save is retried at the coalesce cadence instead of
         // being silently dropped.
         if landed {
+            self.stats.apply_merge_delta(&stats_snapshot, &merged.stats);
             self.persist_baseline = merged;
             self.state_dirty = false;
             self.state_save_arm_seq = 0;
@@ -10019,6 +10348,32 @@ impl App {
             self.arm_state_save_timer();
         }
         self.sync_shared();
+    }
+
+    /// Reload every live owner that `flush_state_save`
+    /// writes back into `persist` (zoom map, Shield/Lite
+    /// exemption sets, permission memory, Shield/Lite
+    /// on-flags) from the current `persist` — startup
+    /// seeding's shape, run after a merge adoption.
+    /// Identity when the merge changed nothing.
+    fn resync_live_owners_from_persist(&mut self) {
+        self.zoom_by_origin = zoom_map_from_persist(&self.persist.zoom_by_origin);
+        self.shield
+            .set_exempt_origins(self.persist.shield_exempt_origins.clone());
+        self.lite
+            .set_exempt_origins(self.persist.lite_exempt_origins.clone());
+        permission_memory_load(&self.persist.permission_answers.clone());
+        if self.persist.shield_on != self.shield.on.load(std::sync::atomic::Ordering::Relaxed) {
+            let on = self.persist.shield_on;
+            self.apply_shield_on(on);
+        }
+        if self.persist.lite_on != self.lite.on.load(std::sync::atomic::Ordering::Relaxed) {
+            let on = self.persist.lite_on;
+            self.apply_lite_on(on);
+        }
+        // A peer's zoom change for the active origin
+        // applies now, not on the next activation.
+        self.apply_zoom_for_tab(self.active);
     }
 
     /// The Shield's lists finished compiling: pages
@@ -10293,6 +10648,7 @@ impl App {
                 None
             };
         }
+        self.mark_session_dirty();
         self.shield.set_page_url(tab_id, START_URL);
         self.shield.set_pending_main(tab_id, START_URL);
         self.lite.clear_chosen(tab_id);
@@ -10369,6 +10725,15 @@ impl App {
 
     fn toggle_shield(&mut self) {
         let now = !self.shield.on.load(std::sync::atomic::Ordering::Relaxed);
+        self.apply_shield_on(now);
+        self.save_state();
+    }
+
+    /// Apply a Shield on/off value to every live surface
+    /// WITHOUT persisting — the toggle's body, shared with
+    /// the state-merge resync (which adopts a peer's
+    /// toggle and must not re-enter the save path).
+    fn apply_shield_on(&mut self, now: bool) {
         self.shield
             .on
             .store(now, std::sync::atomic::Ordering::Relaxed);
@@ -10409,7 +10774,6 @@ impl App {
             // future documents are covered from the start.
             self.register_shield_doc_start(&script);
         }
-        self.save_state();
     }
 
     /// Flip Lite Mode. The flag is read per request by
@@ -10424,6 +10788,13 @@ impl App {
     /// disarms the collapse layer.
     fn toggle_lite(&mut self) {
         let now = !self.lite.on.load(std::sync::atomic::Ordering::Relaxed);
+        self.apply_lite_on(now);
+        self.save_state();
+    }
+
+    /// Apply a Lite on/off value to every live surface
+    /// WITHOUT persisting (see `apply_shield_on`).
+    fn apply_lite_on(&mut self, now: bool) {
         self.lite
             .on
             .store(now, std::sync::atomic::Ordering::Relaxed);
@@ -10480,7 +10851,6 @@ impl App {
             "lite: {} (document layers synced to {synced} live views)",
             if now { "on" } else { "off" }
         ));
-        self.save_state();
     }
 
     /// Phone Teleport: resolve the active tab's URL for the
@@ -10597,6 +10967,36 @@ impl App {
     /// resolve to index.html; HTML files are always served through the
     /// static server (never file://), so relative assets and live
     /// reload work. The opening tab holds the root reference.
+    /// The sensitive-root heads-up: opening a file from
+    /// a sensitive folder serves the whole folder under
+    /// the root-token URL — say so once per open, never
+    /// silently. Non-blocking; the open proceeds.
+    fn note_sensitive_root(&mut self, folder: &Path) {
+        let home = std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(PathBuf::from);
+        let windows_dir = std::env::var_os("WINDIR").map(PathBuf::from);
+        if let Some(reason) = sensitive_root_reason(
+            folder,
+            home.as_deref(),
+            &pstore::pico_dir(),
+            windows_dir.as_deref(),
+        ) {
+            log::info(&format!(
+                "open_path: serving {} ({}) — sensitive root, user notified",
+                leaf_name(folder),
+                reason
+            ));
+            self.set_shell_notice(
+                "sensitive-root",
+                &format!(
+                    "Serving {reason} locally: other files in {} are reachable from this tab while it is open.",
+                    leaf_name(folder)
+                ),
+            );
+        }
+    }
+
     fn open_path(&mut self, path: &Path) {
         let resolved = match resolve_open_target(path) {
             Ok(r) => r,
@@ -10655,6 +11055,7 @@ impl App {
         let url = self.server.url_for(root_id, &rel);
         let id = self.add_tab(&url, false, true);
         if id > 0 {
+            self.note_sensitive_root(&folder);
             if let Some(t) = self.tab_mut(id) {
                 // The opening tab owns the reference register_root took.
                 t.root_held = t.root_id == Some(root_id);
@@ -10709,6 +11110,7 @@ impl App {
         let url = self.server.url_for(root_id, &rel);
         let id = self.add_tab(&url, false, false);
         if id > 0 {
+            self.note_sensitive_root(&folder);
             if let Some(t) = self.tab_mut(id) {
                 t.root_held = t.root_id == Some(root_id);
             }
@@ -10793,6 +11195,7 @@ impl App {
                 None
             };
         }
+        self.mark_session_dirty();
         self.shield.set_page_url(id, url);
         self.shield.set_pending_main(id, url);
         if let Some(v) = self.tabs[idx].view() {
@@ -10855,6 +11258,7 @@ impl App {
                 t.root_held = t.root_id == Some(root_id);
             }
         }
+        self.note_sensitive_root(&folder);
         pstore::push_recent(&mut self.persist, &canonical.to_string_lossy());
         self.save_state();
         self.push_recents_to_start_tabs();
@@ -10968,6 +11372,7 @@ impl App {
                                     self.teleport_panel_open = false;
                                     self.layout();
                                 }
+                                self.mark_session_dirty();
                                 self.shield.set_page_url(tab_id, &url);
                                 self.shield.set_pending_main(tab_id, &url);
                                 log::info(&format!(
@@ -11109,7 +11514,19 @@ impl App {
         let Some(tab) = self.tabs.iter().find(|t| t.id == id && !t.parked) else {
             return;
         };
-        if tab.view.is_none() {
+        if pico_core::core::procfail::reload_must_recreate(tab.view.is_some(), tab.view_closed) {
+            // A Closed controller reloads as a no-op; drop
+            // the dead view and take the creation-retry
+            // path, exactly like a viewless failed tab.
+            if tab.view.is_some() {
+                if let Some(t) = self.tab_mut(id) {
+                    t.view = None;
+                    t.view_closed = false;
+                    t.failed = Some(
+                        "the WebView2 browser process exited; the view was recreated".to_string(),
+                    );
+                }
+            }
             self.retry_tab_view(id);
             return;
         }
@@ -11693,6 +12110,14 @@ impl App {
                     if attempts >= procfail::RECOVERY_BUDGET {
                         if let Some(t) = self.tab_mut(id) {
                             t.proc_failed = true;
+                            // A browser-process exit closes
+                            // the controller: mark it so a
+                            // manual reload recreates the
+                            // view instead of reloading the
+                            // dead controller.
+                            if kind == procfail::ProcKind::BrowserExited {
+                                t.view_closed = true;
+                            }
                         }
                         self.push_state(false);
                     }
@@ -11733,6 +12158,17 @@ impl App {
                 }
             }
             ProcRecovery::RecreateChrome => self.recreate_chrome_view(),
+            ProcRecovery::EscalateChrome => {
+                // Budget spent and the chrome controller is
+                // Closed: never a silent dead shell. One
+                // dialog per dead generation — a repeat
+                // event for the same corpse does not stack
+                // dialogs; a successful recreation re-arms.
+                if !self.chrome_failure_escalated {
+                    self.chrome_failure_escalated = true;
+                    self.escalate_chrome_failure();
+                }
+            }
             ProcRecovery::LogOnly => {}
         }
     }
@@ -11759,6 +12195,7 @@ impl App {
         ) {
             Ok(view) => {
                 self.chrome = view;
+                self.chrome_failure_escalated = false;
                 harden_webview_profile(&self.chrome, "chrome");
                 attach_process_failed(&self.chrome, None, self.proxy.clone());
                 self.adopt_chrome_environment();
@@ -12225,6 +12662,11 @@ impl App {
         }
         if let Some(new_url) = outcome.adopted {
             let id = self.tabs[idx].id;
+            if new_url != old_url {
+                // The session snapshot carries tab URLs:
+                // a background tab's navigation counts too.
+                self.mark_session_dirty();
+            }
             self.tabs[idx].url = new_url.clone();
             // Retire the tab's chosen-video flag when the
             // designation does not survive this URL change. A
@@ -12342,6 +12784,7 @@ impl App {
         }
         if !note.title.is_empty() && self.tabs[idx].title != note.title {
             self.tabs[idx].title = note.title.clone();
+            self.mark_session_dirty();
             // The observer's title is a title
             // channel too — the history entry follows it.
             let url = self.tabs[idx].url.clone();
@@ -12481,6 +12924,7 @@ impl App {
                 // process-failure signal.
                 if real {
                     tab.proc_failed = false;
+                    tab.view_closed = false;
                 }
                 if real {
                     if tab.is_start {
@@ -12491,6 +12935,7 @@ impl App {
                 }
             }
             if real {
+                self.mark_session_dirty();
                 // The reducer records the history commit
                 // — one writer for URL + history. (A
                 // swallowed download finish never reaches here;
@@ -12633,15 +13078,18 @@ fn ensure_watch(
     if watchers.contains_key(&root_id) {
         return;
     }
-    if watchers.len() >= MAX_WATCHED_ROOTS {
-        log::error(&format!(
-            "watcher cap ({MAX_WATCHED_ROOTS}) reached; root #{root_id} will not live-reload"
-        ));
-        return;
-    }
     let Some(root) = server.root_path(root_id) else {
         return;
     };
+    if watchers.len() >= MAX_WATCHED_ROOTS {
+        // Leaf name only — the root id is the root token
+        // and never belongs in the log.
+        log::error(&format!(
+            "watcher cap ({MAX_WATCHED_ROOTS}) reached; {} will not live-reload",
+            leaf_name(&root)
+        ));
+        return;
+    }
     let tx = tx.clone();
     match notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
         if let Ok(event) = res {
@@ -12907,7 +13355,12 @@ fn fatal_webview(context: &str, err: &str) -> ! {
 /// (missing runtime, unwritable data folder): the real cause
 /// named, never a generic WebView2 blame.
 fn fatal_startup(msg: &str) -> ! {
-    log::error(&format!("fatal: {msg}"));
+    // First line only: the full message can carry the
+    // data-folder path, which never belongs in the log.
+    log::error(&format!(
+        "fatal: {}",
+        msg.lines().next().unwrap_or("startup failed")
+    ));
     #[cfg(windows)]
     {
         show_native_dialog("Pico — cannot start", msg);
@@ -13079,11 +13532,19 @@ pub fn run() {
     // download state without a word).
     let home_dir = pstore::pico_dir();
     if webview2_runtime_present() == Some(false) {
+        // The log comes up BEFORE the fatal, or the one
+        // line explaining a dead startup is written to a
+        // log that was never opened. (Normal startup keeps
+        // its order — init after the preflight, before
+        // migration — so the legacy-log carry is unchanged;
+        // only the fatal paths init early.)
+        log::init();
         fatal_startup(
             "Pico needs the Microsoft Edge WebView2 Runtime, which is not installed on this PC.\n\nIt ships with Windows 11 and recent Windows 10. The free installer is at microsoft.com/edge/webview2 — install it, then start Pico again.",
         );
     }
     if let Err(why) = probe_data_dir_writable(&home_dir) {
+        log::init();
         fatal_startup(&format!(
             "Pico cannot write to its data folder:\n{}\n\n{why}\n\nHistory, bookmarks, settings and downloads would not be saved, so Pico will not start until the folder is writable. Check the folder's permissions and any security software blocking it.",
             home_dir.display()
@@ -14083,6 +14544,7 @@ fn run_with_server(server: FileServer) {
         chrome_ready: false,
         chrome_snapshot_logged: false,
         chrome_recreated: false,
+        chrome_failure_escalated: false,
         user_agent,
         probe_budget: Arc::new(Mutex::new(MediaProbeBudget::new())),
         shield,
@@ -14125,6 +14587,7 @@ fn run_with_server(server: FileServer) {
         nav_rev: 0,
         nav_dirty: false,
         nav_last_save_ms: 0,
+        nav_save_arm_seq: 0,
         nav_mirror_dirty: false,
         dl_status_sig: 0,
         dl_last_progress_push_ms: 0,
@@ -14157,7 +14620,13 @@ fn run_with_server(server: FileServer) {
         permission_prompt: None,
         fullscreen: false,
         session_dirty: false,
-        session_last_save_ms: 0,
+        // Stamped at construction, not 0: the first
+        // push_state beats (session restore adding tabs
+        // one by one) must not flush a PARTIAL restored
+        // session over the snapshot being restored. The
+        // armed idle timer lands the full set ~1 s later.
+        session_last_save_ms: wall_now_ms(),
+        session_save_arm_seq: 0,
         state_dirty: false,
         state_last_save_ms: 0,
         state_save_arm_seq: 0,
@@ -14168,12 +14637,7 @@ fn run_with_server(server: FileServer) {
     // Per-site settings from state.json into their live
     // owners: zoom map, Shield/Lite exemptions, remembered
     // permission answers.
-    app.zoom_by_origin = app
-        .persist
-        .zoom_by_origin
-        .iter()
-        .map(|(o, permille)| (o.clone(), f64::from(*permille) / 1000.0))
-        .collect();
+    app.zoom_by_origin = zoom_map_from_persist(&app.persist.zoom_by_origin);
     app.shield
         .set_exempt_origins(app.persist.shield_exempt_origins.clone());
     app.lite
@@ -14395,8 +14859,10 @@ fn run_with_server(server: FileServer) {
                             }
                         }
                         // The page's reported title
-                        // settles into its history entry.
+                        // settles into its history entry —
+                        // and into the session snapshot.
                         if let Some((url, title)) = follow {
+                            app.mark_session_dirty();
                             app.nav_follow_title(&url, &title);
                         }
                     }
@@ -14762,6 +15228,20 @@ fn run_with_server(server: FileServer) {
                     if seq == app.state_save_arm_seq {
                         app.state_save_arm_seq = 0;
                         app.flush_state_save();
+                    }
+                }
+                UserEvent::NavSaveDue { seq } => {
+                    if seq == app.nav_save_arm_seq {
+                        app.nav_save_arm_seq = 0;
+                        app.flush_nav_save();
+                    }
+                }
+                UserEvent::SessionSaveDue { seq } => {
+                    if seq == app.session_save_arm_seq {
+                        app.session_save_arm_seq = 0;
+                        if app.session_dirty {
+                            app.save_session_now();
+                        }
                     }
                 }
                 UserEvent::DroppedPaths(paths) => {
@@ -15145,6 +15625,82 @@ mod shield_fetch_tests {
             0
         );
         assert_eq!(forget_permissions_for_origin("https://keep-me.example"), 1);
+    }
+
+    #[test]
+    fn spare_adoption_respects_the_tab_cap() {
+        use super::spare_adoption_allowed;
+        assert!(spare_adoption_allowed(0, 30));
+        assert!(spare_adoption_allowed(29, 30));
+        // 30 real tabs beside a warmed spare: adoption
+        // would make 31.
+        assert!(!spare_adoption_allowed(30, 30));
+        assert!(!spare_adoption_allowed(31, 30));
+    }
+
+    #[test]
+    fn pv_version_witnesses_presence() {
+        use super::pv_means_present;
+        assert!(pv_means_present("151.0.4129.78"));
+        assert!(pv_means_present(" 1 "));
+        assert!(!pv_means_present(""));
+        assert!(!pv_means_present("0.0.0.0"));
+        assert!(!pv_means_present("0"));
+    }
+
+    #[test]
+    fn sensitive_roots_are_named_ordinary_folders_are_not() {
+        use super::sensitive_root_reason;
+        use std::path::Path;
+        let home = Path::new("/home/user");
+        let pico = Path::new("/home/user/AppData/Local/Pico");
+        let win = Path::new("/Windows");
+        let reason = |f: &str| sensitive_root_reason(Path::new(f), Some(home), pico, Some(win));
+        assert_eq!(reason("/"), Some("a whole drive"));
+        assert_eq!(reason("/home/user"), Some("your home folder"));
+        assert_eq!(reason("/home"), Some("your home folder"));
+        assert_eq!(
+            reason("/home/user/.ssh"),
+            Some("a folder holding credentials")
+        );
+        assert_eq!(
+            reason("/home/user/AppData/Local/Pico"),
+            Some("Pico's own data folder")
+        );
+        assert_eq!(reason("/Windows"), Some("the Windows folder"));
+        assert_eq!(reason("/home/user/AppData"), Some("your AppData folder"));
+        // Ordinary project folders stay silent, including
+        // one nested under home or deep inside AppData.
+        assert_eq!(reason("/home/user/projects/site"), None);
+        assert_eq!(reason("/home/user/AppData/Local/Temp/site"), None);
+        assert_eq!(reason("/srv/site"), None);
+    }
+
+    #[test]
+    fn zoom_map_round_trips_permille() {
+        use super::zoom_map_from_persist;
+        let map = zoom_map_from_persist(&[
+            ("https://a.example".to_string(), 1250),
+            ("https://b.example".to_string(), 800),
+        ]);
+        assert_eq!(map["https://a.example"], 1.25);
+        assert_eq!(map["https://b.example"], 0.8);
+        assert!(zoom_map_from_persist(&[]).is_empty());
+    }
+
+    #[test]
+    fn permission_memory_load_replaces_never_merges() {
+        use super::{permission_memory_load, permission_memory_snapshot};
+        permission_memory_load(&[(
+            "https://gone.example".to_string(),
+            "camera".to_string(),
+            true,
+        )]);
+        assert_eq!(permission_memory_snapshot().len(), 1);
+        // A peer removed the answer: the reload must drop
+        // it, not keep it alive for the next save.
+        permission_memory_load(&[]);
+        assert!(permission_memory_snapshot().is_empty());
     }
 
     #[test]

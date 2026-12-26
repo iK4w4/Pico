@@ -266,18 +266,36 @@ fn verify_download_gates() {
 #[test]
 fn journal_launch_state_machine() {
     let exe = r"C:\Users\x\Downloads\Pico.exe";
-    assert_eq!(launch_action(None, exe), LaunchAction::Run);
+    assert_eq!(
+        launch_action(None, exe, "0.45.0", 1_000_000),
+        LaunchAction::Run
+    );
     let mut j = Journal::new(exe.into(), "0.44.0".into(), "0.45.0".into());
-    assert_eq!(launch_action(Some(&j), exe), LaunchAction::CountAndRun);
+    assert_eq!(
+        launch_action(Some(&j), exe, "0.45.0", 1_000_000),
+        LaunchAction::CountAndRun
+    );
     j.attempts = 2;
-    assert_eq!(launch_action(Some(&j), exe), LaunchAction::CountAndRun);
+    assert_eq!(
+        launch_action(Some(&j), exe, "0.45.0", 1_000_000),
+        LaunchAction::CountAndRun
+    );
     j.attempts = MAX_UPDATE_ATTEMPTS;
-    assert_eq!(launch_action(Some(&j), exe), LaunchAction::Rollback);
+    assert_eq!(
+        launch_action(Some(&j), exe, "0.45.0", 1_000_000),
+        LaunchAction::Rollback
+    );
     j.confirmed = true;
-    assert_eq!(launch_action(Some(&j), exe), LaunchAction::ClearAndRun);
+    assert_eq!(
+        launch_action(Some(&j), exe, "0.45.0", 1_000_000),
+        LaunchAction::ClearAndRun
+    );
     // Journal for another copy is ignored.
     let other = Journal::new(r"D:\Pico.exe".into(), "0.44.0".into(), "0.45.0".into());
-    assert_eq!(launch_action(Some(&other), exe), LaunchAction::Run);
+    assert_eq!(
+        launch_action(Some(&other), exe, "0.45.0", 1_000_000),
+        LaunchAction::Run
+    );
     // Path binding is case/separator-insensitive.
     assert!(paths_equal(r"c:/users/x/downloads/pico.exe", exe));
     assert!(paths_equal(r"\\?\C:\Users\x\Downloads\Pico.exe", exe));
@@ -416,7 +434,7 @@ fn journal_pending_refusal_logic() {
     let exe = r"C:\Users\x\Downloads\Pico.exe";
     assert_eq!(journal_install_block(None, exe), JournalInstallBlock::None);
     assert!(!pending_journal_blocks_download(None, exe));
-    assert!(!confirm_may_delete_old(None, exe));
+    assert!(!confirm_may_delete_old(None, exe, "0.45.0"));
     // Pending for this exe: install and download both refuse,
     // whatever version it names; confirm may delete .old.
     let mut j = Journal::new(exe.into(), "0.44.0".into(), "0.45.0".into());
@@ -425,7 +443,7 @@ fn journal_pending_refusal_logic() {
         JournalInstallBlock::ThisExePending
     );
     assert!(pending_journal_blocks_download(Some(&j), exe));
-    assert!(confirm_may_delete_old(Some(&j), exe));
+    assert!(confirm_may_delete_old(Some(&j), exe, "0.45.0"));
     // Pending for another copy: install refuses (never
     // overwrite), download for this exe is not blocked, and
     // confirm must not delete this exe's .old.
@@ -435,7 +453,7 @@ fn journal_pending_refusal_logic() {
         JournalInstallBlock::OtherExePending
     );
     assert!(!pending_journal_blocks_download(Some(&other), exe));
-    assert!(!confirm_may_delete_old(Some(&other), exe));
+    assert!(!confirm_may_delete_old(Some(&other), exe, "0.45.0"));
     // Settled journal blocks nothing and confirm deletes
     // nothing.
     j.pending = false;
@@ -444,5 +462,244 @@ fn journal_pending_refusal_logic() {
         JournalInstallBlock::None
     );
     assert!(!pending_journal_blocks_download(Some(&j), exe));
-    assert!(!confirm_may_delete_old(Some(&j), exe));
+    assert!(!confirm_may_delete_old(Some(&j), exe, "0.45.0"));
+}
+
+#[test]
+fn carried_blocked_version_is_this_exes_own_only() {
+    let exe = r"C:\Users\x\Downloads\Pico.exe";
+    let mut mine = Journal::new(exe.into(), "0.44.0".into(), "0.45.0".into());
+    mine.blocked_version = "0.43.0".into();
+    mine.pending = false;
+    assert_eq!(carried_blocked_version(Some(&mine), exe), "0.43.0");
+    // Another copy's journal: its blocked version must
+    // not carry into this exe's install.
+    let mut other = Journal::new(r"D:\Pico.exe".into(), "0.44.0".into(), "0.45.0".into());
+    other.blocked_version = "0.43.0".into();
+    other.pending = false;
+    assert_eq!(carried_blocked_version(Some(&other), exe), "");
+    assert_eq!(carried_blocked_version(None, exe), "");
+}
+
+#[test]
+fn journal_bound_to_running_version() {
+    let exe = r"C:\Users\x\Downloads\Pico.exe";
+    // Pending 0.44.0 -> 0.45.0, but the old exe is running:
+    // the swap never landed. Never count, confirm, or roll
+    // back the old copy; settle instead.
+    let mut j = Journal::new(exe.into(), "0.44.0".into(), "0.45.0".into());
+    assert_eq!(
+        launch_action(Some(&j), exe, "0.44.0", 1_000_000),
+        LaunchAction::SettleAndRun
+    );
+    j.attempts = MAX_UPDATE_ATTEMPTS;
+    assert_eq!(
+        launch_action(Some(&j), exe, "0.44.0", 1_000_000),
+        LaunchAction::SettleAndRun,
+        "attempts past the limit must not roll back the old exe"
+    );
+    j.confirmed = true;
+    assert_eq!(
+        launch_action(Some(&j), exe, "0.44.0", 1_000_000),
+        LaunchAction::SettleAndRun,
+        "confirmed must not clear/delete .old from the old exe"
+    );
+    // A third version (manual install/restore) settles too.
+    assert_eq!(
+        launch_action(Some(&j), exe, "0.46.0", 1_000_000),
+        LaunchAction::SettleAndRun
+    );
+    assert_eq!(
+        launch_action(Some(&j), exe, "0.43.0", 1_000_000),
+        LaunchAction::SettleAndRun
+    );
+    // Running the to-version (normalized) acts as before.
+    j.confirmed = false;
+    j.attempts = 0;
+    assert_eq!(
+        launch_action(Some(&j), exe, "v0.45.0+build", 1_000_000),
+        LaunchAction::CountAndRun
+    );
+    // Confirm may delete .old only from the to-version.
+    assert!(confirm_may_delete_old(Some(&j), exe, "0.45.0"));
+    assert!(!confirm_may_delete_old(Some(&j), exe, "0.44.0"));
+    assert!(!confirm_may_delete_old(Some(&j), exe, "0.46.0"));
+}
+
+#[test]
+fn settled_journal_blocks_only_proven_bad_revert() {
+    let exe = r"C:\Users\x\Downloads\Pico.exe";
+    // Swap never landed (no attempts): settle, block
+    // nothing, the update may be retried.
+    let j = Journal::new(exe.into(), "0.44.0".into(), "0.45.0".into());
+    let s = j.settled("0.44.0");
+    assert!(!s.pending && s.attempts == 0 && s.blocked_version.is_empty());
+    // To-version launched unconfirmed, from-version back:
+    // manual revert of a bad copy; block re-offer.
+    let mut j = j.clone();
+    j.attempts = 2;
+    j.last_attempt_ms = 123;
+    let s = j.settled("0.44.0");
+    assert!(!s.pending && s.attempts == 0 && s.last_attempt_ms == 0);
+    assert_eq!(s.blocked_version, "0.45.0");
+    // Confirmed healthy once, then restored by hand: the
+    // version was proven, never blocked for that.
+    j.confirmed = true;
+    assert!(j.settled("0.44.0").blocked_version.is_empty());
+    // Another version running: prior blocked memory kept,
+    // to-version not newly blocked.
+    j.confirmed = false;
+    j.blocked_version = "0.44.5".into();
+    assert_eq!(j.settled("0.46.0").blocked_version, "0.44.5");
+}
+
+#[test]
+fn attempts_count_once_per_start_episode() {
+    let exe = r"C:\Users\x\Downloads\Pico.exe";
+    let mut j = Journal::new(exe.into(), "0.44.0".into(), "0.45.0".into());
+    j.attempts = 1;
+    j.last_attempt_ms = 1_000_000;
+    // Concurrent Ctrl+N / quick reopen inside the interval:
+    // same episode, no new count.
+    assert_eq!(
+        launch_action(Some(&j), exe, "0.45.0", 1_000_000 + 5_000),
+        LaunchAction::Run
+    );
+    // A later unproven start counts again.
+    assert_eq!(
+        launch_action(
+            Some(&j),
+            exe,
+            "0.45.0",
+            1_000_000 + ATTEMPT_COUNT_INTERVAL_MS
+        ),
+        LaunchAction::CountAndRun
+    );
+    // Clock skew: a stamp far in the future cannot suppress
+    // counting indefinitely.
+    assert!(attempt_due(
+        1_000_000,
+        1_000_000 + ATTEMPT_COUNT_INTERVAL_MS + 1
+    ));
+    assert!(!attempt_due(1_000_000, 1_000_000 + 1_000));
+    assert!(attempt_due(1_000_000, 0));
+    // Rollback-due still rolls back inside the interval:
+    // three spaced unproven starts already happened.
+    j.attempts = MAX_UPDATE_ATTEMPTS;
+    assert_eq!(
+        launch_action(Some(&j), exe, "0.45.0", 1_000_001),
+        LaunchAction::Rollback
+    );
+}
+
+#[test]
+fn clean_exit_resets_only_pending_to_version() {
+    let exe = r"C:\Users\x\Downloads\Pico.exe";
+    let mut j = Journal::new(exe.into(), "0.44.0".into(), "0.45.0".into());
+    j.attempts = 2;
+    assert!(clean_exit_resets_attempts(Some(&j), exe, "0.45.0"));
+    // Old exe / other version / other copy: no reset.
+    assert!(!clean_exit_resets_attempts(Some(&j), exe, "0.44.0"));
+    assert!(!clean_exit_resets_attempts(
+        Some(&j),
+        r"D:\Pico.exe",
+        "0.45.0"
+    ));
+    assert!(!clean_exit_resets_attempts(None, exe, "0.45.0"));
+    // Nothing counted, confirmed, or settled: nothing to do.
+    j.attempts = 0;
+    assert!(!clean_exit_resets_attempts(Some(&j), exe, "0.45.0"));
+    j.attempts = 2;
+    j.confirmed = true;
+    assert!(!clean_exit_resets_attempts(Some(&j), exe, "0.45.0"));
+    j.confirmed = false;
+    j.pending = false;
+    assert!(!clean_exit_resets_attempts(Some(&j), exe, "0.45.0"));
+}
+
+#[test]
+fn staged_guard_refuses_downgrade_blocked_prerelease() {
+    assert!(staged_install_guard("0.45.0", "0.44.0", "").is_ok());
+    // Same version and downgrade refuse (staged before a
+    // manual upgrade, installed after).
+    assert!(staged_install_guard("0.45.0", "0.45.0", "").is_err());
+    assert!(staged_install_guard("0.44.0", "0.45.0", "").is_err());
+    // Blocked rolled-back version refuses, normalized.
+    assert!(staged_install_guard("0.45.0", "0.44.0", "0.45.0").is_err());
+    assert!(staged_install_guard("v0.45.0+build", "0.44.0", "0.45.0").is_err());
+    assert!(staged_install_guard("0.45.1", "0.44.0", "0.45.0").is_ok());
+    // Prerelease staged over a release copy refuses; over a
+    // prerelease copy it may install.
+    assert!(staged_install_guard("0.46.0-beta", "0.45.0", "").is_err());
+    assert!(staged_install_guard("0.46.0-beta", "0.46.0-alpha", "").is_ok());
+}
+
+#[test]
+fn corrupt_journal_refuses_and_quarantine_names_unique() {
+    assert!(corrupt_journal_refusal(JournalReadKind::Corrupt).is_some());
+    assert!(corrupt_journal_refusal(JournalReadKind::Missing).is_none());
+    assert!(corrupt_journal_refusal(JournalReadKind::Present).is_none());
+    assert_eq!(next_quarantine_name(&[]), "update.json.corrupt");
+    assert_eq!(
+        next_quarantine_name(&["update.json.corrupt".into()]),
+        "update.json.corrupt-1"
+    );
+    assert_eq!(
+        next_quarantine_name(&[
+            "update.json.corrupt".into(),
+            "update.json.corrupt-1".into(),
+            "UPDATE.JSON.CORRUPT-2".into(),
+        ]),
+        "update.json.corrupt-3"
+    );
+    // A gap is reused; unrelated files do not matter.
+    assert_eq!(
+        next_quarantine_name(&["update.json".into(), "update.json.corrupt-1".into()]),
+        "update.json.corrupt"
+    );
+}
+
+#[test]
+fn duplicate_asset_past_scan_window_refused() {
+    let asset = |name: &str, host: &str| {
+        format!(
+            r#"{{"name":"{name}","browser_download_url":"https://{host}/x/{name}","size":2700000}}"#
+        )
+    };
+    let filler = |n: usize| {
+        (0..n)
+            .map(|i| asset(&format!("file{i}.txt"), "github.com"))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    // Exactly one Pico.exe, past the old 64-asset window:
+    // picked.
+    let text = format!(
+        r#"{{"tag_name":"0.45.0","assets":[{filler},{pico}]}}"#,
+        filler = filler(100),
+        pico = asset("Pico.exe", "github.com")
+    );
+    assert!(parse_release_json(&text).unwrap().asset.is_some());
+    // A second Pico.exe past the window: ambiguous, refused
+    // (previously invisible to the scan and installed).
+    let text = format!(
+        r#"{{"tag_name":"0.45.0","assets":[{pico},{filler},{pico2}]}}"#,
+        pico = asset("Pico.exe", "github.com"),
+        filler = filler(100),
+        pico2 = asset("pico.exe", "github.com")
+    );
+    assert!(parse_release_json(&text).unwrap().asset.is_none());
+    // A duplicate on a disallowed host still counts.
+    let text = format!(
+        r#"{{"tag_name":"0.45.0","assets":[{pico},{evil}]}}"#,
+        pico = asset("Pico.exe", "github.com"),
+        evil = asset("Pico.exe", "example.com")
+    );
+    assert!(parse_release_json(&text).unwrap().asset.is_none());
+    // Past the asset cap the release is refused outright.
+    let text = format!(
+        r#"{{"tag_name":"0.45.0","assets":[{filler}]}}"#,
+        filler = filler(MAX_RELEASE_ASSETS + 1)
+    );
+    assert!(parse_release_json(&text).is_err());
 }

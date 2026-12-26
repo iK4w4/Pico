@@ -666,8 +666,10 @@ fn address_focus_is_a_shadow_only_glow() {
     );
     let focus = rule_body(&style, "#addr-wrap:focus-within");
     assert!(
-        focus.contains("box-shadow: var(--neu-inset), var(--neu-focus), var(--glow)"),
-        "focus must layer the glow over the resting inset pair, got: {focus}"
+        focus.contains(
+            "box-shadow: var(--neu-inset), var(--neu-focus-ring), var(--neu-focus), var(--glow)"
+        ),
+        "focus must layer ring + glow over the resting inset pair, got: {focus}"
     );
     assert!(
         !focus.contains("border"),
@@ -926,7 +928,9 @@ fn every_box_shadow_references_a_neu_token() {
                 continue;
             }
             for term in value.split(',') {
-                let term = term.trim();
+                // Focus rings carry !important (cascade pin
+                // below); the token check is about the term.
+                let term = term.trim().trim_end_matches("!important").trim();
                 assert!(
                     (term.starts_with("var(--neu-")
                         || term == "var(--glow)"
@@ -941,6 +945,94 @@ fn every_box_shadow_references_a_neu_token() {
         checked >= 15,
         "shadow scan saw too few declarations ({checked})"
     );
+}
+
+/// Cascade-aware focus pin: the shared bare `:focus-visible`
+/// ring is `!important` (it loses on specificity to every
+/// resting-shadow page rule otherwise), so EVERY page rule
+/// that paints or suppresses a focus shadow must carry
+/// `!important` too — an intentional layered ring without it
+/// would be flattened to the bare ring, and a suppression
+/// without it would stop suppressing.
+#[test]
+fn focus_visible_shadows_win_the_cascade() {
+    fn style_of(template: &str) -> String {
+        let start = template.find("<style>").expect("style block") + "<style>".len();
+        let end = template.find("</style>").expect("style closes");
+        strip_comments(&template[start..end])
+    }
+    let shared = strip_comments(SHARED_CSS);
+    let global = rule_body(&shared, ":focus-visible");
+    assert!(
+        global.contains("box-shadow: var(--neu-focus-ring) !important"),
+        "shared ring must be !important, got: {global}"
+    );
+    let mut checked = 0usize;
+    for (name, css) in [
+        ("shared", shared),
+        ("chrome", style_of(CHROME_TEMPLATE)),
+        ("start", style_of(START_TEMPLATE)),
+        ("downloads", style_of(DOWNLOADS_TEMPLATE)),
+        ("history", style_of(HISTORY_TEMPLATE)),
+    ] {
+        // Walk rules: selector chunk, then body chunk.
+        let mut rest = css.as_str();
+        while let Some(open) = rest.find('{') {
+            let selector = &rest[..open];
+            let Some(close) = rest[open..].find('}') else {
+                break;
+            };
+            let body = &rest[open + 1..open + close];
+            if selector.contains(":focus-visible") && body.contains("box-shadow:") {
+                checked += 1;
+                for decl in body.split(';') {
+                    let decl = decl.trim();
+                    if decl.starts_with("box-shadow:") {
+                        assert!(
+                            decl.ends_with("!important"),
+                            "{name}: focus shadow must carry !important to beat \
+                             the shared ring: {selector} {{ {decl} }}"
+                        );
+                    }
+                }
+            }
+            rest = &rest[open + close + 1..];
+        }
+    }
+    assert!(checked >= 20, "focus scan saw too little ({checked})");
+    // The two suppressions, by name.
+    let chrome = style_of(CHROME_TEMPLATE);
+    for sel in ["#addr:focus-visible", "#tabsearch-input:focus-visible"] {
+        assert!(
+            rule_body(&chrome, sel).contains("box-shadow: none !important"),
+            "{sel} suppression must be !important"
+        );
+    }
+}
+
+/// Permission card + tab-key + notice/aria pins from the
+/// regression audit: #perm-text clamps inside the 160 cap
+/// with the full origin on the title, tab keydown vetoes
+/// modifier chords, the error bar yields to a shell notice,
+/// and badge/zoom accessible names carry their counts.
+#[test]
+fn shell_overlay_audit_pins() {
+    let chrome = assemble_chrome_html();
+    let style = chrome_style_block();
+    let perm = rule_body(&style, "#perm-text");
+    assert!(perm.contains("-webkit-line-clamp: 4"), "perm clamp: {perm}");
+    assert!(
+        rule_body(&style, "#permprompt").contains("max-height: 160px"),
+        "permission card cap stays 160"
+    );
+    assert!(chrome.contains("permText.title = String(s.permission.origin"));
+    assert!(chrome.contains("if (ev.altKey || ev.ctrlKey || ev.metaKey) return;"));
+    assert!(chrome.contains("!ev.shiftKey && ev.key === \"Delete\""));
+    assert!(chrome.contains("ev.shiftKey && ev.key === \"F10\""));
+    assert!(chrome.contains("if (s.activeError && !s.shellNotice)"));
+    assert!(chrome.contains("zi.setAttribute(\"aria-label\", zi.title)"));
+    assert!(chrome.contains("badge.setAttribute(\"aria-label\", badge.title)"));
+    assert!(chrome.contains("failBadge.setAttribute(\"aria-label\""));
 }
 
 #[test]
@@ -1558,7 +1650,7 @@ fn navbar_clusters_stand_in_order() {
     );
     let style = chrome_style_block();
     assert!(
-        style.contains("@media (max-width: 900px)")
+        style.contains("@media (max-width: 1150px)")
             && style.contains(".badges .badge { display: none !important; }"),
         "counter badges must collapse to icon-only before overflow"
     );
@@ -1583,7 +1675,7 @@ fn shared_sheet_and_panel_base_pins() {
         "the palette-dot ring token must live in the shared sheet's :root"
     );
     assert!(
-        SHARED_CSS.contains("::-webkit-scrollbar-thumb { background: var(--inset-line);"),
+        SHARED_CSS.contains("::-webkit-scrollbar-thumb { background: var(--faint);"),
         "the shared sheet must carry the scrollbar token styling"
     );
     let style = chrome_style_block();
@@ -1758,10 +1850,11 @@ fn chrome_chords_test_shift_before_plain() {
         "!ev.altKey && ev.key === \"PageUp\"",
         // F11 is the bare key only, as in content focus.
         "!mod && !ev.shiftKey && !ev.altKey && ev.key === \"F11\"",
-        // Alt+Arrow/Home navigation requires Ctrl NOT down.
-        "ev.altKey && !mod && ev.key === \"ArrowLeft\"",
-        "ev.altKey && !mod && ev.key === \"ArrowRight\"",
-        "ev.altKey && !mod && ev.key === \"Home\"",
+        // Alt+Arrow/Home navigation requires Ctrl and Shift
+        // NOT down (Alt+Shift+Arrow is word selection).
+        "ev.altKey && !ev.shiftKey && !mod && ev.key === \"ArrowLeft\"",
+        "ev.altKey && !ev.shiftKey && !mod && ev.key === \"ArrowRight\"",
+        "ev.altKey && !ev.shiftKey && !mod && ev.key === \"Home\"",
     ] {
         assert!(html.contains(needle), "chord guard missing: {needle}");
     }

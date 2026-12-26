@@ -36,7 +36,7 @@ body { min-height: 100vh; }
   min-width: 160px; user-select: text;
 }
 #hist-search { transition: box-shadow 140ms ease; }
-#hist-search:focus-visible { box-shadow: var(--neu-inset), var(--neu-focus-ring), var(--neu-focus); }
+#hist-search:focus-visible { box-shadow: var(--neu-inset), var(--neu-focus-ring), var(--neu-focus) !important; }
 /* Clear-range select: a raised control in the toolbar row,
    same 34px height and material as the button beside it;
    the native arrow is replaced by the app's stroke chevron. */
@@ -57,7 +57,7 @@ body { min-height: 100vh; }
 }
 #hist-range:hover { color: var(--accent); }
 #hist-range:active { box-shadow: var(--neu-pressed); }
-#hist-range:focus-visible { box-shadow: var(--neu-raised-sm), var(--neu-focus-ring); }
+#hist-range:focus-visible { box-shadow: var(--neu-raised-sm), var(--neu-focus-ring) !important; }
 #hist-range option { background: var(--surface); color: var(--text); }
 @media (max-width: 560px) {
   #hist-search { flex-basis: 100%; }
@@ -75,9 +75,9 @@ body { min-height: 100vh; }
 }
 .hist-btn:hover { color: var(--accent); }
 .hist-btn:active { box-shadow: var(--neu-pressed); }
-.hist-btn:focus-visible { box-shadow: var(--neu-raised-sm), var(--neu-focus-ring); }
+.hist-btn:focus-visible { box-shadow: var(--neu-raised-sm), var(--neu-focus-ring) !important; }
 .hist-btn.armed { color: var(--warn); box-shadow: var(--neu-pressed); }
-.hist-btn.armed:focus-visible { box-shadow: var(--neu-pressed), var(--neu-focus-ring); }
+.hist-btn.armed:focus-visible { box-shadow: var(--neu-pressed), var(--neu-focus-ring) !important; }
 
 #hist-list { display: flex; flex-direction: column; gap: 12px; }
 /* Date groups speak the start page's sec-head language:
@@ -130,7 +130,7 @@ body { min-height: 100vh; }
 }
 .hist-x:hover { color: var(--danger); }
 .hist-x:active { box-shadow: var(--neu-pressed); }
-.hist-x:focus-visible { box-shadow: var(--neu-raised-sm), var(--neu-focus-ring); }
+.hist-x:focus-visible { box-shadow: var(--neu-raised-sm), var(--neu-focus-ring) !important; }
 /* Row open gesture: the title/URL block is one button; the
    row carries the start page's Recent-row hover/pressed
    language (lift on hover, pressed shadow while active). */

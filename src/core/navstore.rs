@@ -346,6 +346,87 @@ fn prune_tombstones(tombstones: &mut Vec<Tombstone>) -> u64 {
     pruned_max
 }
 
+/// Clamp every deletion stamp to `now_ms`: tombstone
+/// `at_ms`, the tombstone floor, the clear-history
+/// watermark, and range clears. Entry stamps already
+/// clamp in [`NavStore::sanitized`]; a deletion stamp
+/// left in the future would outrank every real entry
+/// stamp forever (a re-visit at `now` is still `<=` a
+/// future tombstone), so deletions from a rolled-back
+/// clock or a crafted file must not reach past now. A
+/// range that starts in the future deletes nothing yet
+/// and is dropped whole; a range spanning now clamps
+/// its end to now.
+fn clamp_deletion_stamps(store: &mut NavStore, now_ms: u64) {
+    store.history_cleared_at = store.history_cleared_at.min(now_ms);
+    store.tombstone_floor_ms = store.tombstone_floor_ms.min(now_ms);
+    for t in &mut store.tombstones {
+        t.at_ms = t.at_ms.min(now_ms);
+    }
+    store.history_cleared_ranges.retain(|r| r.from_ms <= now_ms);
+    for r in &mut store.history_cleared_ranges {
+        r.to_ms = r.to_ms.min(now_ms);
+    }
+}
+
+/// Bound the SERIALIZED size to [`MAX_NAV_BYTES`], the
+/// loader's own cap: at the entry caps with max-length
+/// URLs/titles (JSON escaping inflates them further) the
+/// writer could otherwise produce a file its own loader
+/// refuses as oversized and quarantines. Trimming order
+/// is the priority order: oldest history first (the list
+/// is newest-first, so the tail goes), and bookmarks —
+/// the records the user chose to keep — only when history
+/// is exhausted and bookmarks alone still overflow, also
+/// oldest first. Runs at the end of `sanitized`, the one
+/// choke point every save passes through (merge output
+/// included), so the invariant holds for every writer
+/// path that sanitizes.
+fn enforce_serialized_cap(store: &mut NavStore) {
+    let serialized_len = |s: &NavStore| serde_json::to_string(s).map_or(0, |t| t.len());
+    let total = serialized_len(store);
+    if total as u64 <= MAX_NAV_BYTES {
+        return;
+    }
+    let mut excess = total - MAX_NAV_BYTES as usize;
+    // Estimate each tail entry's serialized size (+1 for
+    // its separator comma) and drop enough of them in one
+    // pass; the verify loop below closes any estimate gap.
+    let mut drop_history = 0usize;
+    while excess > 0 && drop_history < store.history.len() {
+        let entry = &store.history[store.history.len() - 1 - drop_history];
+        excess = excess.saturating_sub(serde_json::to_string(entry).map_or(0, |t| t.len() + 1));
+        drop_history += 1;
+    }
+    let keep = store.history.len() - drop_history;
+    store.history.truncate(keep);
+    let mut drop_bookmarks = 0usize;
+    while excess > 0 && drop_bookmarks < store.bookmarks.len() {
+        let entry = &store.bookmarks[store.bookmarks.len() - 1 - drop_bookmarks];
+        excess = excess.saturating_sub(serde_json::to_string(entry).map_or(0, |t| t.len() + 1));
+        drop_bookmarks += 1;
+    }
+    let keep = store.bookmarks.len() - drop_bookmarks;
+    store.bookmarks.truncate(keep);
+    // Exact guarantee, whatever the estimate missed
+    // (separator accounting at list boundaries).
+    while serialized_len(store) as u64 > MAX_NAV_BYTES {
+        if store.history.pop().is_none() && store.bookmarks.pop().is_none() {
+            break;
+        }
+    }
+}
+
+/// Writer-side bookmark count cap: a store that loaded
+/// over-cap (sanitized keeps it whole) or merged over-cap
+/// is truncated to [`MAX_BOOKMARKS`] newest before it is
+/// written, so the persisted store never exceeds the cap
+/// the toggle/import paths enforce. `sanitized` has
+/// already sorted newest-first.
+fn cap_written_bookmarks(store: &mut NavStore) {
+    store.bookmarks.truncate(MAX_BOOKMARKS);
+}
+
 /// The host a URL belongs to, for fallback titles and
 /// display: the web origin's host, `localhost`-style
 /// hosts included; for a `file://` URL the file name.
@@ -928,6 +1009,12 @@ impl NavStore {
     /// enforce both caps.
     pub fn sanitized(mut self, now_ms: u64) -> Self {
         self.version = NAV_SCHEMA_VERSION;
+        // Deletion stamps clamp to now, exactly like entry
+        // stamps below: a future tombstone / watermark /
+        // floor (clock rollback, crafted file) would
+        // otherwise suppress every re-visit and re-bookmark
+        // until that future instant arrives.
+        clamp_deletion_stamps(&mut self, now_ms);
         // A loaded store self-cleans against its own
         // deletion record — the same survival filters
         // `merge_nav_stores` applies (see there for the
@@ -973,6 +1060,12 @@ impl NavStore {
             bookmarks.push(b);
         }
         bookmarks.sort_by(|a, b| b.added_at.cmp(&a.added_at).then_with(|| a.url.cmp(&b.url)));
+        // No bookmark-count truncate here: an over-cap file
+        // loads whole (the cap refuses NEW bookmarks, it
+        // never prunes existing ones). The count cap binds
+        // on the WRITE side instead — merge output and the
+        // save path truncate to MAX_BOOKMARKS — and the
+        // serialized byte cap below binds everywhere.
         self.bookmarks = bookmarks;
 
         let mut history: Vec<HistoryEntry> = Vec::new();
@@ -1039,6 +1132,7 @@ impl NavStore {
         });
         self.history = history;
         self.prune_history(now_ms);
+        enforce_serialized_cap(&mut self);
         self
     }
 
@@ -2015,6 +2109,14 @@ pub fn merge_nav_stores(ours: &NavStore, disk: &NavStore) -> NavStore {
                 .get(tombstone_key_hash(&canonical_nav_key(&b.url)).as_str())
                 .is_none_or(|&at| b.added_at > at)
     });
+    // The union of two at-cap stores can exceed the
+    // bookmark cap; the merged (written) store must not.
+    // Newest survive. Under the cap the order is untouched.
+    if out.bookmarks.len() > MAX_BOOKMARKS {
+        out.bookmarks
+            .sort_by(|a, b| b.added_at.cmp(&a.added_at).then_with(|| a.url.cmp(&b.url)));
+        out.bookmarks.truncate(MAX_BOOKMARKS);
+    }
     out
 }
 
@@ -2163,9 +2265,17 @@ fn save_merged_impl(
                     // `LastWritten`): write it directly.
                     ours.clone()
                 } else {
-                    merge_nav_stores(ours, &remembered)
+                    // Clamp deletion stamps BEFORE the merge
+                    // filters on them: sanitizing the merged
+                    // result afterwards cannot resurrect an
+                    // entry a future tombstone already
+                    // dropped inside the merge.
+                    let mut ours = ours.clone();
+                    clamp_deletion_stamps(&mut ours, now_ms);
+                    merge_nav_stores(&ours, &remembered)
                 };
-                let written = merged.sanitized(now_ms);
+                let mut written = merged.sanitized(now_ms);
+                cap_written_bookmarks(&mut written);
                 let (len, mtime, hash) = write_serialized(path, &written)?;
                 last_written_set(
                     path,
@@ -2184,10 +2294,15 @@ fn save_merged_impl(
     }
     // Full path: any doubt merges.
     let merged = match load_from_checked(path, now_ms) {
-        NavLoadOutcome::Loaded(disk) => merge_nav_stores(ours, &disk),
+        NavLoadOutcome::Loaded(disk) => {
+            let mut ours = ours.clone();
+            clamp_deletion_stamps(&mut ours, now_ms);
+            merge_nav_stores(&ours, &disk)
+        }
         _ => ours.clone(),
     };
-    let written = merged.sanitized(now_ms);
+    let mut written = merged.sanitized(now_ms);
+    cap_written_bookmarks(&mut written);
     let (len, mtime, hash) = write_serialized(path, &written)?;
     last_written_set(
         path,
@@ -3429,6 +3544,164 @@ mod tests {
                 .iter()
                 .any(|e| e.url == "https://fresh.example/"),
             "an entry newer than the floor is a genuine record, not a resurrection"
+        );
+    }
+
+    #[test]
+    fn sanitized_at_caps_never_exceeds_loader_byte_cap() {
+        // Worst case the caps allow: over-cap bookmarks +
+        // MAX_HISTORY entries with near-max URLs and
+        // max-length multibyte titles. The sanitized form
+        // must fit the loader's MAX_NAV_BYTES, bookmarks
+        // preserved ahead of history, oldest history
+        // trimmed first.
+        let mut store = NavStore::default();
+        let filler = "a".repeat(1900);
+        for i in 0..(MAX_BOOKMARKS + 50) {
+            store.bookmarks.push(Bookmark {
+                url: format!("https://b{i}.example/{filler}"),
+                title: "\u{1f600}".repeat(MAX_NAV_TITLE_CHARS),
+                added_at: NOW - (i as u64),
+            });
+        }
+        for i in 0..MAX_HISTORY {
+            store.history.push(HistoryEntry {
+                url: format!("https://h{i}.example/{filler}"),
+                title: "\u{1f600}".repeat(MAX_NAV_TITLE_CHARS),
+                last_visited: NOW - (i as u64),
+                visits: 1,
+                recent_visits: vec![NOW - (i as u64)],
+                typed_visits: 0,
+                unproven: false,
+            });
+        }
+        let clean = store.sanitized(NOW);
+        assert_eq!(
+            clean.bookmarks.len(),
+            MAX_BOOKMARKS + 50,
+            "sanitizer loads over-cap bookmarks whole"
+        );
+        let bytes = serde_json::to_string(&clean).unwrap().len() as u64;
+        assert!(
+            bytes <= MAX_NAV_BYTES,
+            "writer output {bytes} exceeds loader cap {MAX_NAV_BYTES}"
+        );
+        assert!(
+            clean.history.len() < MAX_HISTORY,
+            "oldest history trimmed to fit"
+        );
+        // Newest history survives the trim; the oldest goes.
+        assert!(clean.history.iter().any(|e| e.url.contains("h0.example")));
+        assert!(!clean
+            .history
+            .iter()
+            .any(|e| e.url.contains(&format!("h{}.example", MAX_HISTORY - 1))));
+        // Bookmarks alone over the byte cap: oldest
+        // bookmarks trim, invariant still holds.
+        let mut store = NavStore::default();
+        for i in 0..MAX_BOOKMARKS {
+            store.bookmarks.push(Bookmark {
+                url: format!("https://b{i}.example/{}", "a".repeat(2000)),
+                title: "\u{1f600}".repeat(MAX_NAV_TITLE_CHARS),
+                added_at: NOW - (i as u64),
+            });
+        }
+        let clean = store.sanitized(NOW);
+        let bytes = serde_json::to_string(&clean).unwrap().len() as u64;
+        assert!(bytes <= MAX_NAV_BYTES, "bookmarks-only {bytes} over cap");
+        assert!(clean.bookmarks.iter().any(|b| b.url.contains("b0.example")));
+
+        // The count cap binds in merge and on write: two
+        // disjoint 700-bookmark stores merge to the newest
+        // MAX_BOOKMARKS, and a saved file never carries
+        // more than the cap or the byte limit.
+        let mut ours = NavStore::default();
+        let mut disk = NavStore::default();
+        for i in 0..700u64 {
+            ours.bookmarks.push(Bookmark {
+                url: format!("https://o{i}.example/"),
+                title: "O".into(),
+                added_at: NOW - i,
+            });
+            disk.bookmarks.push(Bookmark {
+                url: format!("https://d{i}.example/"),
+                title: "D".into(),
+                added_at: NOW - 10_000 - i,
+            });
+        }
+        let merged = merge_nav_stores(&ours, &disk);
+        assert_eq!(merged.bookmarks.len(), MAX_BOOKMARKS);
+        assert!(merged
+            .bookmarks
+            .iter()
+            .any(|b| b.url.contains("o0.example")));
+        assert!(!merged
+            .bookmarks
+            .iter()
+            .any(|b| b.url.contains("d699.example")));
+        let dir = std::env::temp_dir().join(format!("pico-nav-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("nav.json");
+        let mut big = merged;
+        big.bookmarks.push(Bookmark {
+            url: "https://extra.example/".into(),
+            title: "X".into(),
+            added_at: NOW,
+        });
+        save_merged(&path, &big, NOW).unwrap();
+        assert!(std::fs::metadata(&path).unwrap().len() <= MAX_NAV_BYTES);
+        match load_from_checked(&path, NOW) {
+            NavLoadOutcome::Loaded(loaded) => {
+                assert_eq!(loaded.bookmarks.len(), MAX_BOOKMARKS)
+            }
+            other => panic!("written nav file must load, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn future_deletion_stamps_clamp_to_now() {
+        let future = NOW + 365 * 24 * 3_600_000;
+        let mut store = NavStore::default();
+        store.record_visit("https://example.com/a", "A", NOW - 1000);
+        store.toggle_bookmark("https://example.com/b", "B", NOW - 1000);
+        // Crafted / clock-rollback deletion records.
+        store.tombstones.push(Tombstone {
+            key: tombstone_key_hash(&canonical_nav_key("https://example.com/gone")),
+            at_ms: future,
+        });
+        store.tombstone_floor_ms = future;
+        store.history_cleared_ranges.push(HistoryClearRange {
+            from_ms: future,
+            to_ms: future + 1000,
+        });
+        store.history_cleared_ranges.push(HistoryClearRange {
+            from_ms: NOW - 500,
+            to_ms: future,
+        });
+        let clean = store.sanitized(NOW);
+        assert!(clean.tombstones.iter().all(|t| t.at_ms <= NOW));
+        assert!(clean.tombstone_floor_ms <= NOW);
+        assert!(
+            clean
+                .history_cleared_ranges
+                .iter()
+                .all(|r| r.from_ms <= NOW && r.to_ms <= NOW),
+            "ranges clamp, future ranges drop: {:?}",
+            clean.history_cleared_ranges
+        );
+        // A future clear watermark clamps instead of
+        // suppressing every future visit forever.
+        let store = NavStore {
+            history_cleared_at: future,
+            ..NavStore::default()
+        };
+        let mut clean = store.sanitized(NOW);
+        assert_eq!(clean.history_cleared_at, NOW);
+        assert!(
+            clean.record_visit("https://example.com/new", "N", NOW + 1),
+            "a visit after the clamped watermark records"
         );
     }
 }

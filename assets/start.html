@@ -89,7 +89,7 @@ body { min-height: 100vh; }
 }
 .sec-btn:hover { color: var(--accent); }
 .sec-btn:active { box-shadow: var(--neu-pressed); }
-.sec-btn:focus-visible { box-shadow: var(--neu-raised-sm), var(--neu-focus-ring); }
+.sec-btn:focus-visible { box-shadow: var(--neu-raised-sm), var(--neu-focus-ring) !important; }
 
 /* Bookmarks head: the search well and the two tool buttons
    share one 32px control height so the row reads as one
@@ -114,7 +114,7 @@ body { min-height: 100vh; }
   font: inherit; font-size: 12.5px; user-select: text;
   transition: box-shadow 140ms ease;
 }
-#bookmarks-search:focus-visible { box-shadow: var(--neu-inset), var(--neu-focus-ring), var(--neu-focus); }
+#bookmarks-search:focus-visible { box-shadow: var(--neu-inset), var(--neu-focus-ring), var(--neu-focus) !important; }
 .bm-note { margin-top: 10px; color: var(--muted); font-size: 12px; }
 @media (max-width: 640px) {
   #bookmarks-head .sec-tools { flex: 1 1 100%; }
@@ -201,7 +201,7 @@ body { min-height: 100vh; }
   contain-intrinsic-size: auto 104px;
 }
 .bm-card .top { align-items: center; }
-.card:focus-visible { box-shadow: var(--neu-raised), var(--neu-focus-ring); }
+.card:focus-visible { box-shadow: var(--neu-raised), var(--neu-focus-ring) !important; }
 .bm-x {
   position: absolute; top: 8px; right: 8px; z-index: 1;
   width: 26px; height: 26px; display: grid; place-items: center;
@@ -213,7 +213,7 @@ body { min-height: 100vh; }
 .bm-card:hover .bm-x, .bm-card:focus-within .bm-x { opacity: 1; }
 .bm-x:hover { color: var(--danger); }
 .bm-x:active { box-shadow: var(--neu-pressed); }
-.bm-x:focus-visible { opacity: 1; box-shadow: var(--neu-raised-sm), var(--neu-focus-ring); }
+.bm-x:focus-visible { opacity: 1; box-shadow: var(--neu-raised-sm), var(--neu-focus-ring) !important; }
 @media (hover: none) { .bm-x, .recent-x { opacity: 0.55; } }
 .recent .tile {
   width: 28px; height: 28px; flex: none; display: grid; place-items: center;

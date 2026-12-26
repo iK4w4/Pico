@@ -404,6 +404,22 @@ fn format_number(value: f64) -> String {
     if value.fract() == 0.0 && abs < 1e15 {
         return format!("{}", value as i64);
     }
+    // A short exact fraction at large magnitude
+    // (1234567890.5) must survive: the ten-significant-
+    // digit rounding below has no room for it and
+    // printed 1234567891. When a few decimals round-trip
+    // to the exact value, that spelling is the answer;
+    // a fraction that needs binary-noise digits to
+    // spell (the 0.1 + 0.2 class) does not round-trip
+    // short and falls through to the rounding.
+    if (1e9..1e15).contains(&abs) && value.fract() != 0.0 {
+        for decimals in 1..=6usize {
+            let raw = format!("{value:.decimals$}");
+            if raw.parse::<f64>() == Ok(value) {
+                return raw.trim_end_matches('0').trim_end_matches('.').to_string();
+            }
+        }
+    }
     if abs >= 1e12 || abs < 1e-4 {
         // Rust renders `1.234567890e20`; trim the mantissa zeros.
         let raw = format!("{value:.9e}");
@@ -3191,10 +3207,19 @@ fn try_cron(query: &str) -> Option<Answer> {
             desc[1].as_deref().unwrap_or("any")
         ),
     };
+    // The DOM/DOW rule: OR only when BOTH fields are
+    // restricted. A star-step field (`*/2`) still
+    // carries cron's star flag, so it ANDs with the
+    // other field — `0 0 */2 * 5` is Fridays that fall
+    // on an odd day, not every odd day plus Fridays.
+    let restricted = |field: &str| field != "*" && !field.starts_with("*/");
     let mut parts = vec![time];
     match (&desc[2], &desc[4]) {
+        (Some(dom), Some(dow)) if restricted(fields[2]) && restricted(fields[4]) => parts.push(
+            format!("on day {dom} of the month or on {dow} (either one matches)"),
+        ),
         (Some(dom), Some(dow)) => parts.push(format!(
-            "on day {dom} of the month or on {dow} (either one matches)"
+            "on day {dom} of the month and on {dow} (both must match)"
         )),
         (Some(dom), None) => parts.push(format!("on day {dom} of the month")),
         (None, Some(dow)) => parts.push(format!("on {dow}")),
@@ -9832,6 +9857,7 @@ fn try_unix_timestamp(query: &str) -> Option<Answer> {
         );
         if date.next().is_some()
             || token.len() != 10
+            || !token.bytes().all(|b| b.is_ascii_digit() || b == b'-')
             || !(0..=9999).contains(&year)
             || !(1..=12).contains(&month)
         {
@@ -9867,7 +9893,16 @@ fn try_unix_timestamp(query: &str) -> Option<Answer> {
                     t.next()?.parse::<i64>().ok()?,
                     t.next()?.parse::<i64>().ok()?,
                 );
-                if t.next().is_some() || v.0 > 23 || v.1 > 59 || v.2 > 59 {
+                // Negative (or signed) components are not
+                // a time: `22:-1:00` parsed and rolled
+                // into a different instant instead of
+                // staying a search.
+                if t.next().is_some()
+                    || !time.bytes().all(|b| b.is_ascii_digit() || b == b':')
+                    || !(0..=23).contains(&v.0)
+                    || !(0..=59).contains(&v.1)
+                    || !(0..=59).contains(&v.2)
+                {
                     return None;
                 }
                 v
@@ -10111,8 +10146,19 @@ fn try_color_conversion(query: &str) -> Option<Answer> {
     }
 
     fn render(color: Rgba, target: &str) -> String {
-        let alpha = trim_decimal(color.a, 2);
-        let opaque = alpha == "1";
+        // Opaque is the exact value, never the rounded
+        // spelling: alpha 0.999 trimmed to two places
+        // read "1" and the alpha was dropped whole.
+        // The spelling widens until it stops claiming
+        // an endpoint the value does not sit on.
+        let mut alpha = trim_decimal(color.a, 2);
+        for places in 3..=12 {
+            if (alpha != "1" || color.a >= 1.0) && (alpha != "0" || color.a <= 0.0) {
+                break;
+            }
+            alpha = trim_decimal(color.a, places);
+        }
+        let opaque = color.a >= 1.0;
         match target {
             "hex" => {
                 if opaque {
@@ -10967,6 +11013,11 @@ mod tests {
         assert_eq!(text("10^20").as_deref(), Some("1e20"));
         assert_eq!(text("1/300000").as_deref(), Some("3.333333333e-6"));
         assert_eq!(text("123456789*9").as_deref(), Some("1111111101"));
+        // A short exact fraction at large magnitude is
+        // not rounded away by the significant-digit cap.
+        assert_eq!(text("1234567890.5+0").as_deref(), Some("1234567890.5"));
+        assert_eq!(text("9999999999.25+0").as_deref(), Some("9999999999.25"));
+        assert_eq!(text("0.1 + 0.2").as_deref(), Some("0.3"));
     }
 
     #[test]
@@ -13967,6 +14018,16 @@ mod tests {
             Some("At 04:05, on Sunday")
         );
         assert_eq!(text("cron @weekly").as_deref(), Some("At 00:00, on Sunday"));
+        // A star-step day field carries the star flag:
+        // it ANDs with the weekday instead of OR-ing.
+        assert_eq!(
+            text("cron 0 0 */2 * 5").as_deref(),
+            Some("At 00:00, on day every 2 of the month and on Friday (both must match)")
+        );
+        assert_eq!(
+            text("cron 0 0 1 * */2").as_deref(),
+            Some("At 00:00, on day 1 of the month and on every 2 (both must match)")
+        );
         for query in [
             "cron",              // no schedule
             "cron 0 9 * *",      // four fields
@@ -14165,6 +14226,30 @@ mod tests {
             text("#ff88 in rgb").as_deref(),
             Some("rgba(255, 255, 136, 0.53)")
         );
+        // Alpha 0.999 is not opaque, however it rounds.
+        assert_eq!(
+            text("rgba(255, 136, 0, 0.999) in rgb").as_deref(),
+            Some("rgba(255, 136, 0, 0.999)")
+        );
+        assert_eq!(
+            text("rgba(255, 136, 0, 0.999) in hex").as_deref(),
+            Some("#ff8800ff")
+        );
+        assert_eq!(
+            text("rgba(255, 136, 0, 1) in rgb").as_deref(),
+            Some("rgb(255, 136, 0)")
+        );
+        // Near-endpoint alphas widen past six places
+        // instead of rounding onto the endpoint they do
+        // not sit on.
+        assert_eq!(
+            text("rgba(255, 136, 0, 0.9999999) in rgb").as_deref(),
+            Some("rgba(255, 136, 0, 0.9999999)")
+        );
+        assert_eq!(
+            text("rgba(255, 136, 0, 0.0000001) in rgb").as_deref(),
+            Some("rgba(255, 136, 0, 0.0000001)")
+        );
     }
 
     #[test]
@@ -14222,6 +14307,10 @@ mod tests {
             "unix 2023-02-30",          // impossible date, never rolled over
             "unix 1900-02-29",          // century rule
             "unix 2023-11-14 24:00:00", // hour out of range
+            "unix 2023-11-14 22:-1:00", // negative minute
+            "unix 2023-11-14 -1:13:20", // negative hour
+            "unix 2023-11-14 22:13:-1", // negative second
+            "unix 2023-+1-14",          // signed month
             "unix 2023-11-14 22:13",    // partial time
             "unix 1700000000.5",        // whole values only
             "unix 1e9",                 // no exponent spellings

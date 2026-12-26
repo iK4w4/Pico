@@ -3,6 +3,32 @@
 All notable changes to Pico are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## What's different since 0.45.0
+
+### Changed
+
+- **Rolled-back versions stay refused** — a version that failed to start and rolled back is now refused on every install path, manual check included, and the wording says so plainly instead of implying a manual reinstall choice.
+- **Shortcut help completed** — F1 now lists the real chords it was missing (Ctrl+PageUp/Down, Alt/Ctrl+Enter, `/`, Esc), and site Shield/Lite toggles and badge counts carry proper screen-reader names.
+
+### Fixed
+
+- **Local server credential stores** — serving a broad folder no longer exposes other browsers' credential stores (`Login Data`, `Local State`, `logins.json`, `key4.db`, profile folders) or cloud credential files, download records are denied by their real parent folder, and opening a sensitive root shows a notice instead of serving its neighbours.
+- **Auto-update journal safety** — the update journal is bound to the running version so a power cut before the swap settles safely, a corrupt journal preserves the rollback copy and refuses install, quarantine names never overwrite, install re-checks downgrade and blocked versions, and another copy's blocked-version memory is no longer stolen or lost.
+- **Auto-update rollback timing** — quick open/close no longer counts as failed starts (attempts are spaced and a clean exit resets them), confirming a healthy start takes the update lock, and the rollback copy is deleted only after the journal is safely cleared.
+- **Shield list sanity** — a stub list on first fetch is no longer cached as ready for 30 days; the mirror is tried instead and a good cache is preserved.
+- **Shield rule law** — iframe URL-case masquerade closed, cosmetic parent-domain selectors and generichide/elemhide excludes honored including subdomain exceptions, `!#if` recursion capped, includes inside inactive branches no longer fetched, untyped exceptions except documents, `$all` blocks documents, and uppercase options parse.
+- **Secret screening widened** — bare and path-embedded JWTs (including unsigned and comma-joined) and squashed names like `accesskey`, `sessionkey` and `passcode` are now screened from history, recents and logs.
+- **Downloads resurrection and records** — deleted tasks stay deleted (record filenames must match their id exactly), mismatched records are quarantined, completed tasks keep no cookies, rejected addresses are stored redacted, and foreign tasks free scheduler slots.
+- **Downloads bookkeeping** — the history writer can no longer exceed its own loader cap, promotion clears cookies, progress is gated on the write reaching disk, future tombstones are clamped, and planner stealing and per-task name claims are exact.
+- **Dead chrome and tabs** — a dead chrome surface escalates instead of staying dead, closed tabs recreate on reload, closed-tab media is muted and stopped, the graveyard cap is enforced, and the spare pool no longer leaks a 31st tab.
+- **GPU choice respected** — an explicit power-saving choice in Windows graphics settings is never overwritten (duplicate or unknown registry values included), software mode drops the force-GPU flags, and the WebView2 preflight truly fails open.
+- **Session and state safety** — background open/close/reorder/title changes mark the session dirty with idle flush, a failed update install leaves downloads running, peer settings and lifetime stats survive merges between two windows, and the local-server root token stays out of logs.
+- **Error bar and notices visible** — the error bar was clipped entirely below the chrome surface and shell notices showed only their top edge; both now claim their real height, simultaneous overlays claim the tallest height instead of clipping each other, and the update pill is priced at its real wrapped height.
+- **Permission prompt buttons reachable** — long origins no longer push Allow/Block out of the card; the text clamps to four lines with the full origin on hover.
+- **Navbar and focus** — the toolbar no longer overflows at narrow widths, the focus ring now actually paints on the address bar, menus and buttons instead of losing to resting shadows, and the scrollbar thumb is visible in every theme.
+- **Keyboard word selection** — Alt+Shift+Arrow/Home/End no longer hijack word selection in chrome, page fields or the tab strip, and modifier keys no longer trigger tab-strip actions.
+- **Address-bar answers** — cron `*/2` day semantics, negative Unix components rejected, large-number fractions kept, near-opaque and near-transparent alpha spelled exactly, and trailing-dot hosts navigate.
+
 ## What's different since 0.44.0
 
 ### Added

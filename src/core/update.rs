@@ -20,6 +20,17 @@ pub const RELEASES_PAGE: &str = "https://github.com/iK4w4/Pico/releases";
 pub const UPDATED_ARG: &str = "--pico-updated";
 /// Failed starts tolerated before the next launch rolls back.
 pub const MAX_UPDATE_ATTEMPTS: u32 = 3;
+/// Minimum spacing between counted attempts. Launches inside
+/// this window of the last counted attempt are the same
+/// start episode — a Ctrl+N window spawned beside a copy
+/// that has not reached Ready yet, or a quick reopen — not
+/// another failed start, so they do not count.
+pub const ATTEMPT_COUNT_INTERVAL_MS: u64 = 30_000;
+/// Asset-list cap for a release. The whole list is scanned
+/// for the exactly-one Pico.exe rule (a duplicate past any
+/// scan window must still refuse); a list longer than this
+/// is not a plausible Pico release and is refused outright.
+pub const MAX_RELEASE_ASSETS: usize = 512;
 /// Release-notes cap: enough for a full changelog, small enough
 /// that a hostile or broken body cannot hang the dialog.
 pub const MAX_NOTES_CHARS: usize = 12_000;
@@ -327,13 +338,29 @@ pub fn parse_release_json(text: &str) -> Result<Release, String> {
     // display cap must still be found and cross-checked.
     let checksum_notes: String = body.chars().take(256_000).collect();
     let notes: String = body.chars().take(MAX_NOTES_CHARS).collect();
-    let mut assets = Vec::new();
+    // Scan the WHOLE asset list for the exactly-one rule: a
+    // second Pico.exe past a scan window is still a
+    // duplicate and still refuses. The list itself is capped
+    // at a plausible size; past the cap the release is
+    // refused rather than partially judged. A Pico.exe on a
+    // disallowed host still counts toward the duplicate
+    // rule — two assets carrying the name is ambiguous
+    // whatever hosts they name — it just cannot be picked.
+    let mut pico_named = 0usize;
+    let mut candidate: Option<ReleaseAsset> = None;
     if let Some(list) = v.get("assets").and_then(|a| a.as_array()) {
-        for a in list.iter().take(64) {
-            let (Some(name), Some(url)) = (
-                a.get("name").and_then(|n| n.as_str()),
-                a.get("browser_download_url").and_then(|u| u.as_str()),
-            ) else {
+        if list.len() > MAX_RELEASE_ASSETS {
+            return Err("the release lists too many assets; not installed".into());
+        }
+        for a in list {
+            let Some(name) = a.get("name").and_then(|n| n.as_str()) else {
+                continue;
+            };
+            if !name.eq_ignore_ascii_case("Pico.exe") {
+                continue;
+            }
+            pico_named += 1;
+            let Some(url) = a.get("browser_download_url").and_then(|u| u.as_str()) else {
                 continue;
             };
             if !update_url_allowed(url) {
@@ -345,7 +372,7 @@ pub fn parse_release_json(text: &str) -> Result<Release, String> {
                 .and_then(|d| d.strip_prefix("sha256:"))
                 .map(|d| d.to_ascii_lowercase())
                 .filter(|d| d.len() == 64 && d.bytes().all(|b| b.is_ascii_hexdigit()));
-            assets.push(ReleaseAsset {
+            candidate = Some(ReleaseAsset {
                 name: name.to_string(),
                 url: url.to_string(),
                 size: a.get("size").and_then(|s| s.as_u64()).unwrap_or(0),
@@ -353,7 +380,7 @@ pub fn parse_release_json(text: &str) -> Result<Release, String> {
             });
         }
     }
-    let mut asset = pick_asset(&assets);
+    let mut asset = if pico_named == 1 { candidate } else { None };
     if let Some(asset) = &mut asset {
         // Digest first; the notes checksum only fills a missing
         // digest, and a disagreement between the two aborts:
@@ -715,6 +742,11 @@ pub struct Journal {
     /// only remembers the blocked version, if any.
     #[serde(default)]
     pub pending: bool,
+    /// Wall-clock ms of the last counted attempt; launches
+    /// inside [`ATTEMPT_COUNT_INTERVAL_MS`] of it are the
+    /// same start episode and do not count again.
+    #[serde(default)]
+    pub last_attempt_ms: u64,
 }
 
 impl Journal {
@@ -727,7 +759,35 @@ impl Journal {
             confirmed: false,
             blocked_version: String::new(),
             pending: true,
+            last_attempt_ms: 0,
         }
+    }
+
+    /// The journal after a launch that is NOT running
+    /// `to_version` settles a pending update: the swap never
+    /// landed (power cut between the journal write and the
+    /// rename), or the user restored/installed another copy
+    /// by hand. Pending clears and attempts reset; the
+    /// `.old` copy is never touched by settling. The
+    /// to-version is blocked only when it demonstrably
+    /// launched unconfirmed (`attempts > 0`, never confirmed)
+    /// and the from-version is running again — that is a
+    /// manual revert of a bad copy, and re-offering it would
+    /// loop. A swap that never landed blocks nothing: the
+    /// update may simply be retried.
+    pub fn settled(&self, current_version: &str) -> Journal {
+        let mut settled = self.clone();
+        settled.pending = false;
+        settled.confirmed = false;
+        settled.attempts = 0;
+        settled.last_attempt_ms = 0;
+        if self.attempts > 0
+            && !self.confirmed
+            && versions_equal(current_version, &self.from_version)
+        {
+            settled.blocked_version = self.to_version.clone();
+        }
+        settled
     }
 
     /// A journal is only acted on when it names this exe and
@@ -766,14 +826,46 @@ pub enum LaunchAction {
     /// Too many unproven starts: restore the backup, block
     /// the version, relaunch the restored exe.
     Rollback,
+    /// Pending, but this launch is not running the
+    /// to-version: the swap never landed (or another copy
+    /// was restored by hand). Settle the journal via
+    /// [`Journal::settled`] and run; never count, confirm,
+    /// roll back, or delete the `.old` copy.
+    SettleAndRun,
 }
 
-pub fn launch_action(journal: Option<&Journal>, exe_path: &str) -> LaunchAction {
+/// Is a launch at `now_ms` a new start episode, rather than
+/// part of the episode that counted at `last_attempt_ms`?
+/// A stamp in the future beyond the interval is clock skew
+/// and counts as due, so a wrong clock cannot suppress
+/// counting (and rollback) indefinitely.
+pub fn attempt_due(now_ms: u64, last_attempt_ms: u64) -> bool {
+    last_attempt_ms == 0
+        || now_ms >= last_attempt_ms.saturating_add(ATTEMPT_COUNT_INTERVAL_MS)
+        || last_attempt_ms > now_ms.saturating_add(ATTEMPT_COUNT_INTERVAL_MS)
+}
+
+/// The pending journal is bound to the running version:
+/// only a launch actually running `to_version` may count an
+/// attempt, clear on proven health, or roll back. A launch
+/// running the from-version (swap never landed) or any
+/// other version settles the journal instead — counting or
+/// rolling back the old copy for a swap that never happened
+/// would punish the wrong exe.
+pub fn launch_action(
+    journal: Option<&Journal>,
+    exe_path: &str,
+    current_version: &str,
+    now_ms: u64,
+) -> LaunchAction {
     let Some(journal) = journal else {
         return LaunchAction::Run;
     };
     if !journal.applies_to(exe_path) || !journal.pending {
         return LaunchAction::Run;
+    }
+    if !versions_equal(current_version, &journal.to_version) {
+        return LaunchAction::SettleAndRun;
     }
     if journal.confirmed {
         return LaunchAction::ClearAndRun;
@@ -781,14 +873,33 @@ pub fn launch_action(journal: Option<&Journal>, exe_path: &str) -> LaunchAction 
     if journal.attempts >= MAX_UPDATE_ATTEMPTS {
         return LaunchAction::Rollback;
     }
+    if !attempt_due(now_ms, journal.last_attempt_ms) {
+        // Same start episode as the last counted attempt
+        // (concurrent Ctrl+N window, quick reopen): run
+        // without counting another failed start.
+        return LaunchAction::Run;
+    }
     LaunchAction::CountAndRun
 }
 
 /// A version is auto-offered only when it is offered at all
-/// and was not already rolled back from. Manual check may
-/// still show it; installing again is an explicit choice.
+/// and was not already rolled back from. A manual check may
+/// still SHOW it, but installing it is refused everywhere
+/// (see [`staged_install_guard`]) — there is no manual
+/// reinstall of a rolled-back version.
 pub fn auto_offered(release: &Release, current: &str, blocked_version: &str) -> bool {
     update_offered(release, current) && !versions_equal(&release.version, blocked_version)
+}
+
+/// The blocked-version memory an install carries into the
+/// new journal: only THIS exe's own. A journal bound to
+/// another copy sharing the data folder must not block
+/// (or be rewritten as) this copy's version.
+pub fn carried_blocked_version(journal: Option<&Journal>, exe_path: &str) -> String {
+    journal
+        .filter(|j| j.applies_to(exe_path))
+        .map(|j| j.blocked_version.clone())
+        .unwrap_or_default()
 }
 
 /// Why an install must refuse because of the journal already
@@ -832,10 +943,116 @@ pub fn pending_journal_blocks_download(journal: Option<&Journal>, exe_path: &str
 
 /// The marked `.old` may be deleted on healthy-start proof
 /// only when a journal existed, bound to this exe, still
-/// pending confirmation. A missing, corrupt or other-copy
-/// journal proves nothing, so the `.old` stays.
-pub fn confirm_may_delete_old(journal: Option<&Journal>, exe_path: &str) -> bool {
-    journal.is_some_and(|j| j.pending && j.applies_to(exe_path))
+/// pending confirmation, AND this launch is running the
+/// journal's to-version. A missing, corrupt or other-copy
+/// journal proves nothing, and neither does a healthy start
+/// of the from-version after a swap that never landed, so
+/// the `.old` stays.
+pub fn confirm_may_delete_old(
+    journal: Option<&Journal>,
+    exe_path: &str,
+    current_version: &str,
+) -> bool {
+    journal.is_some_and(|j| {
+        j.pending && j.applies_to(exe_path) && versions_equal(current_version, &j.to_version)
+    })
+}
+
+/// A clean exit before Ready is not a failed start: the
+/// copy ran its event loop and shut down on request, so
+/// counted attempts reset (the journal stays pending and
+/// the `.old` copy stays; only Ready confirms). Bound to
+/// the to-version like every other journal transition.
+pub fn clean_exit_resets_attempts(
+    journal: Option<&Journal>,
+    exe_path: &str,
+    current_version: &str,
+) -> bool {
+    journal.is_some_and(|j| {
+        j.pending
+            && !j.confirmed
+            && j.attempts > 0
+            && j.applies_to(exe_path)
+            && versions_equal(current_version, &j.to_version)
+    })
+}
+
+/// Re-check a staged update at install time (and before
+/// download): strictly newer than the running copy, never
+/// the blocked rolled-back version, and a prerelease only
+/// over a prerelease. What was offered earlier may no
+/// longer be installable — the copy may have been upgraded
+/// by hand since staging, or the staged version rolled
+/// back from — so the offer-time guard is never enough.
+pub fn staged_install_guard(
+    staged_version: &str,
+    current_version: &str,
+    blocked_version: &str,
+) -> Result<(), String> {
+    if versions_equal(staged_version, blocked_version) {
+        return Err(format!(
+            "version {staged_version} was rolled back before and will not be installed again; nothing was changed"
+        ));
+    }
+    if !is_newer(staged_version, current_version) {
+        return Err(format!(
+            "version {staged_version} is not newer than this copy ({current_version}); nothing was installed"
+        ));
+    }
+    let staged_is_pre = parse_version(staged_version).is_some_and(|(_, pre)| pre);
+    let current_is_pre = parse_version(current_version).is_some_and(|(_, pre)| pre);
+    if staged_is_pre && !current_is_pre {
+        return Err(format!(
+            "version {staged_version} is a prerelease and this copy is not; nothing was installed"
+        ));
+    }
+    Ok(())
+}
+
+/// How the journal file read: absent, present, or present
+/// but unreadable. Corrupt is its own state, never folded
+/// into absent: a corrupt journal may be the pending proof
+/// record of a swap that already landed, and installing
+/// over it would destroy the rollback copy it protects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JournalReadKind {
+    Missing,
+    Corrupt,
+    Present,
+}
+
+/// Why download/install must refuse for this journal state,
+/// when it must. The recovery is one relaunch: the launch
+/// gate quarantines the corrupt record (never blind-rolls
+/// back), after which installing may proceed with the
+/// `.old` copy still preserved.
+pub fn corrupt_journal_refusal(kind: JournalReadKind) -> Option<&'static str> {
+    match kind {
+        JournalReadKind::Corrupt => Some(
+            "the update record is unreadable, so installing could destroy the previous copy kept for rollback; close and open Pico once, then retry. Nothing was changed",
+        ),
+        JournalReadKind::Missing | JournalReadKind::Present => None,
+    }
+}
+
+/// First free quarantine name for a corrupt journal, given
+/// the names already in its folder: `update.json.corrupt`,
+/// then `update.json.corrupt-1`, `-2`, … An existing
+/// quarantine file is never overwritten (on Windows a
+/// rename onto it would simply fail and leave the corrupt
+/// journal in place to be re-read forever).
+pub fn next_quarantine_name(existing: &[String]) -> String {
+    for n in 0..1000u32 {
+        let name = if n == 0 {
+            "update.json.corrupt".to_string()
+        } else {
+            format!("update.json.corrupt-{n}")
+        };
+        if !existing.iter().any(|e| e.eq_ignore_ascii_case(&name)) {
+            return name;
+        }
+    }
+    "update.json.corrupt-1000".to_string()
 }
 
 /// Auto-check throttle: at most one automatic check per

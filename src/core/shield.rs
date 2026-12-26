@@ -587,39 +587,98 @@ pub fn registrable_domain(host: &str) -> &str {
     }
 }
 
-/// URL equality for main-frame determination: case-insensitive,
-/// and trailing slashes past the authority are ignored
-/// (`https://example.com` ≡ `https://example.com/`). Used by
-/// app.rs to recognize a main-frame document request.
+/// URL equality for main-frame determination. Only the
+/// scheme and host fold case (both are case-insensitive
+/// by spec); the path and query compare EXACTLY — an
+/// iframe at `/Watch` is not the main frame at `/watch`,
+/// and lowercasing the whole URL let it masquerade as
+/// one (law 1 then protected the iframe). The fragment
+/// is dropped (a document request never carries one, so
+/// the recorded target's fragment must not split the
+/// match), a default port drops, a trailing-dot host is
+/// the same host, and the root slash is the empty path
+/// (`https://example.com` \u{2261} `https://example.com/`,
+/// `/?q` \u{2261} `?q`) — but a trailing slash anywhere
+/// else is part of the path and distinguishes
+/// (`/watch/` \u{2260} `/watch`). Used by app.rs to
+/// recognize a main-frame document request.
 pub fn urls_equivalent(a: &str, b: &str) -> bool {
     fn norm(u: &str) -> String {
-        let s = u.trim().to_ascii_lowercase();
-        let s = s.split('#').next().unwrap_or("").to_string();
-        match s.find("://") {
-            Some(i) => {
-                let (head, tail) = s.split_at(i + 3);
-                let tail = tail.trim_end_matches('/');
-                // Only an authority colon counts (before the
-                // first '/'); a path ending in ":80" is a path.
-                let auth_end = tail.find('/').unwrap_or(tail.len());
-                let is_default_port = match (head, tail[..auth_end].rfind(':')) {
-                    ("http://", Some(c)) => &tail[c..auth_end] == ":80",
-                    ("https://", Some(c)) => &tail[c..auth_end] == ":443",
-                    _ => false,
-                };
-                if is_default_port {
-                    let c = tail[..auth_end].rfind(':').unwrap_or(auth_end);
-                    format!("{head}{}{}", &tail[..c], &tail[auth_end..])
-                } else {
-                    format!("{head}{tail}")
-                }
+        let u = u.trim();
+        let u = u.split('#').next().unwrap_or("");
+        let (scheme, rest) = match u.split_once("://") {
+            Some((scheme, rest)) => (scheme.to_ascii_lowercase(), rest),
+            None => match u.strip_prefix("//") {
+                Some(rest) => (String::new(), rest),
+                // No authority: a bare path, compared as-is.
+                None => return u.to_string(),
+            },
+        };
+        let auth_end = rest.find(['/', '?']).unwrap_or(rest.len());
+        let (authority, tail) = rest.split_at(auth_end);
+        // Userinfo is case-sensitive; only the host folds.
+        let (userinfo, host_port) = match authority.rsplit_once('@') {
+            Some((user, hp)) => (Some(user), hp),
+            None => (None, authority),
+        };
+        let (host, port) = if let Some(inner) = host_port.strip_prefix('[') {
+            match inner.split_once(']') {
+                Some((host, after)) => (
+                    format!("[{}]", host.to_ascii_lowercase()),
+                    after.strip_prefix(':'),
+                ),
+                None => (host_port.to_ascii_lowercase(), None),
             }
-            None => s.trim_end_matches('/').to_string(),
+        } else {
+            match host_port.rsplit_once(':') {
+                Some((host, port))
+                    if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) =>
+                {
+                    (host.trim_end_matches('.').to_ascii_lowercase(), Some(port))
+                }
+                _ => (host_port.trim_end_matches('.').to_ascii_lowercase(), None),
+            }
+        };
+        let default_port = match scheme.as_str() {
+            "http" => Some("80"),
+            "https" => Some("443"),
+            _ => None,
+        };
+        let mut out = String::new();
+        if !scheme.is_empty() {
+            out.push_str(&scheme);
+            out.push_str("://");
+        } else {
+            out.push_str("//");
         }
+        if let Some(user) = userinfo {
+            out.push_str(user);
+            out.push('@');
+        }
+        out.push_str(&host);
+        if let Some(port) = port {
+            if Some(port) != default_port {
+                out.push(':');
+                out.push_str(port);
+            }
+        }
+        // The root slash alone is the empty path; any
+        // other trailing slash stays.
+        let tail = if tail == "/" {
+            ""
+        } else if let Some(query) = tail.strip_prefix("/?") {
+            // Rebuilt below without the slash.
+            out.push('?');
+            out.push_str(query);
+            return out;
+        } else {
+            tail
+        };
+        out.push_str(tail);
+        out
     }
     norm(a) == norm(b)
 }
-
 // ---------------------------------------------------------------------------
 // Patterns
 // ---------------------------------------------------------------------------
@@ -1346,10 +1405,11 @@ fn parse_options(tail: &str) -> OptParse {
     // a replace rule containing a comma would fall through to
     // NotOptions and be compiled as a never-matching pattern —
     // a silent misapplication.)
-    if tail == "replace"
-        || tail.starts_with("replace=")
-        || tail.contains(",replace=")
-        || tail.contains(",replace,")
+    let tail_lower = tail.to_ascii_lowercase();
+    if tail_lower == "replace"
+        || tail_lower.starts_with("replace=")
+        || tail_lower.contains(",replace=")
+        || tail_lower.contains(",replace,")
     {
         return OptParse::Replace;
     }
@@ -1391,6 +1451,12 @@ fn parse_options(tail: &str) -> OptParse {
                 }
             }
         };
+        // Option names are case-insensitive (`$SCRIPT`
+        // is `$script`): fold the name before matching,
+        // or an uppercase option tail read as pattern
+        // text and the rule silently never fired.
+        let name_owned = name.to_ascii_lowercase();
+        let name = name_owned.as_str();
         if name.is_empty()
             || !name
                 .chars()
@@ -1414,8 +1480,19 @@ fn parse_options(tail: &str) -> OptParse {
                 out.party = Some(true);
                 any_known = true;
             }
-            // `$all`: every resource type — a known no-op.
+            // `$all`: every resource type, document
+            // included. It must set the type bits, not
+            // read as a no-op: law 1 admits a main-frame
+            // block only from a rule carrying the
+            // document bit, and an anchored `$all` rule
+            // is exactly such a rule.
             "all" => {
+                const ALL_TYPES: u32 = (1 << 11) - 1;
+                if neg {
+                    out.types_neg |= ALL_TYPES;
+                } else {
+                    out.types_pos |= ALL_TYPES;
+                }
                 any_known = true;
             }
             "important" => {
@@ -1584,33 +1661,42 @@ fn shield_env_token(token: &str) -> bool {
 /// dropped, never misapplied (fail-open: fewer rules, and the
 /// lines are counted in `skipped_conditional`).
 fn eval_if_condition(expr: &str) -> bool {
-    fn parse_or(t: &[String], i: &mut usize) -> Option<bool> {
-        let mut v = parse_and(t, i)?;
+    // Recursion cap: a hostile or corrupted list line
+    // (`!#if !!!!!...` a hundred thousand deep, or the
+    // same in parens) must evaluate false, not overflow
+    // the stack and take the process down at compile.
+    // Real conditions nest a handful of levels.
+    const MAX_DEPTH: usize = 64;
+    fn parse_or(t: &[String], i: &mut usize, depth: usize) -> Option<bool> {
+        let mut v = parse_and(t, i, depth)?;
         while t.get(*i).map(std::string::String::as_str) == Some("||") {
             *i += 1;
-            let r = parse_and(t, i)?;
+            let r = parse_and(t, i, depth)?;
             v = v || r;
         }
         Some(v)
     }
-    fn parse_and(t: &[String], i: &mut usize) -> Option<bool> {
-        let mut v = parse_unary(t, i)?;
+    fn parse_and(t: &[String], i: &mut usize, depth: usize) -> Option<bool> {
+        let mut v = parse_unary(t, i, depth)?;
         while t.get(*i).map(std::string::String::as_str) == Some("&&") {
             *i += 1;
-            let r = parse_unary(t, i)?;
+            let r = parse_unary(t, i, depth)?;
             v = v && r;
         }
         Some(v)
     }
-    fn parse_unary(t: &[String], i: &mut usize) -> Option<bool> {
+    fn parse_unary(t: &[String], i: &mut usize, depth: usize) -> Option<bool> {
+        if depth > MAX_DEPTH {
+            return None;
+        }
         match t.get(*i).map(std::string::String::as_str) {
             Some("!") => {
                 *i += 1;
-                Some(!parse_unary(t, i)?)
+                Some(!parse_unary(t, i, depth + 1)?)
             }
             Some("(") => {
                 *i += 1;
-                let v = parse_or(t, i)?;
+                let v = parse_or(t, i, depth + 1)?;
                 if t.get(*i).map(std::string::String::as_str) != Some(")") {
                     return None;
                 }
@@ -1667,7 +1753,7 @@ fn eval_if_condition(expr: &str) -> bool {
         toks.push(word);
     }
     let mut pos = 0usize;
-    match parse_or(&toks, &mut pos) {
+    match parse_or(&toks, &mut pos, 0) {
         Some(v) if pos == toks.len() => v,
         _ => false,
     }
@@ -1793,7 +1879,41 @@ pub fn expand_includes_capped(
         max_expanded_bytes: usize,
         max_includes: usize,
     ) -> Option<()> {
+        // `!#if` stack for THIS text: an include inside a
+        // branch the environment profile turns off must not
+        // be fetched (a missing sublist there would fail the
+        // parent whole) — the compiler drops those lines
+        // unread, and expansion must do the same. The
+        // directive lines themselves still pass through to
+        // the output for the compiler's own accounting.
+        let mut if_stack: Vec<IfFrame> = Vec::new();
         for line in text.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed
+                .strip_prefix("!#if")
+                .filter(|r| r.is_empty() || r.starts_with(char::is_whitespace))
+            {
+                let parent_active = if_stack.last().is_none_or(|f| f.active);
+                let active = parent_active && eval_if_condition(rest.trim());
+                if_stack.push(IfFrame {
+                    parent_active,
+                    active,
+                    taken: active,
+                    else_seen: false,
+                });
+            } else if trimmed == "!#else" {
+                if let Some(f) = if_stack.last_mut() {
+                    if f.else_seen {
+                        f.active = false;
+                    } else {
+                        f.else_seen = true;
+                        f.active = f.parent_active && !f.taken;
+                        f.taken = true;
+                    }
+                }
+            } else if trimmed == "!#endif" {
+                if_stack.pop();
+            }
             let name = line
                 .trim()
                 .strip_prefix("!#include")
@@ -1810,7 +1930,8 @@ pub fn expand_includes_capped(
                 out.push('\n');
                 continue;
             };
-            if !valid_include_name(name)
+            if if_stack.last().is_some_and(|f| !f.active)
+                || !valid_include_name(name)
                 || depth >= MAX_INCLUDE_DEPTH
                 || stack.iter().any(|n| n == name)
             {
@@ -2391,13 +2512,27 @@ impl ShieldEngine {
         // the specific map (the selector isn't there); it is
         // recorded per host instead and the cosmetic runtime
         // suppresses those selectors from the combined list on
-        // matching pages. Scopes with their own exclusions stay
+        // matching pages. The same holds for a selector that
+        // survives in SOME specific set while the exception
+        // names a subdomain of that set's host
+        // (`example.com##.ad` + `sub.example.com#@#.ad`): the
+        // subtraction above judges concrete host keys, so it
+        // cannot remove `.ad` for the subdomain alone, and
+        // without this channel the runtime would apply it
+        // there anyway. Scopes with their own exclusions stay
         // specific-only (documented approximation — the runtime
         // walk has no DomainSet).
         let generic_exceptions: HashMap<String, Vec<String>> = {
+            let specific_selectors: HashSet<&str> = specific_cosmetic
+                .values()
+                .flat_map(|set| set.iter().map(String::as_str))
+                .collect();
             let mut map: HashMap<String, HashSet<String>> = HashMap::new();
             for (domains, sel) in &specific_exceptions {
-                if !domains.exclude.is_empty() || !generic_cosmetic.contains(sel) {
+                if !domains.exclude.is_empty()
+                    || !(generic_cosmetic.contains(sel)
+                        || specific_selectors.contains(sel.as_str()))
+                {
                     continue;
                 }
                 for host in &domains.include {
@@ -2596,10 +2731,23 @@ impl ShieldEngine {
             if rule.anchor_host.is_none() && generic_blocked && !rule.exception {
                 return false;
             }
-            // Safety law 1: main-frame documents.
+            // Safety law 1: main-frame documents. A BLOCK
+            // needs the domain anchor AND the document
+            // type explicitly (`$document`, or `$all`
+            // which carries the bit). An EXCEPTION needs
+            // the anchor too, but an untyped exception
+            // (`@@||host^`) excepts every type in ABP
+            // semantics, document included — requiring
+            // `$document` on it left `||host^$document`
+            // blocks unexceptable by the plain spelling
+            // lists actually write. A typed exception
+            // without the document bit still cannot
+            // except a document (`types_allow` below
+            // would refuse it anyway).
             if rtype == ResourceType::Document {
+                let doc_bit = rule.types_pos & ResourceType::Document.bit() != 0;
                 let ok = rule.anchor_host.is_some()
-                    && rule.types_pos & ResourceType::Document.bit() != 0;
+                    && (doc_bit || (rule.exception && rule.types_pos == 0));
                 if !ok {
                     return false;
                 }
@@ -2891,29 +3039,34 @@ impl ShieldEngine {
     /// (safety law 2, cosmetic half) and cannot throw into the
     /// page.
     pub fn build_cosmetic_script(&self, byte_budget: usize) -> (String, usize, usize) {
-        let mut gh_hosts: Vec<String> = Vec::new();
+        // Page-flag scopes ship as (include, exclude)
+        // pairs, one per declaration: flattening the
+        // includes alone dropped every exclude, so
+        // `example.com,~sub.example.com#$#generichide`
+        // hid generics on the excepted subdomain too,
+        // and an exclude-only scope (`~example.com`)
+        // shipped as nothing at all instead of
+        // "everywhere but here". `*_all` stays the
+        // unconditional global declaration only.
+        let mut gh_scopes: Vec<(&Vec<String>, &Vec<String>)> = Vec::new();
         let mut gh_all = false;
-        let mut eh_hosts: Vec<String> = Vec::new();
+        let mut eh_scopes: Vec<(&Vec<String>, &Vec<String>)> = Vec::new();
         let mut eh_all = false;
-        for (scopes, hosts, all) in [
+        for (scopes, out, all) in [
             (
                 self.page_flags.scopes(PageFlag::Generichide),
-                &mut gh_hosts,
+                &mut gh_scopes,
                 &mut gh_all,
             ),
             (
                 self.page_flags.scopes(PageFlag::Elemhide),
-                &mut eh_hosts,
+                &mut eh_scopes,
                 &mut eh_all,
             ),
         ] {
             for scope in scopes {
                 match scope {
-                    Some(set) => {
-                        for h in &set.include {
-                            hosts.push(h.clone());
-                        }
-                    }
+                    Some(set) => out.push((&set.include, &set.exclude)),
                     None => *all = true,
                 }
             }
@@ -2928,8 +3081,8 @@ impl ShieldEngine {
         let mut count = 0usize;
         let mut len = COSMETIC_RUNTIME.len()
             + generic_json.len()
-            + serde_json::to_string(&gh_hosts).map_or(0, |s| s.len())
-            + serde_json::to_string(&eh_hosts).map_or(0, |s| s.len())
+            + serde_json::to_string(&gh_scopes).map_or(0, |s| s.len())
+            + serde_json::to_string(&eh_scopes).map_or(0, |s| s.len())
             + serde_json::to_string(&self.generic_exceptions).map_or(0, |s| s.len())
             + 256; // JSON braces/keys overhead allowance
         for (host, sels) in ordered {
@@ -2950,8 +3103,8 @@ impl ShieldEngine {
         }
         let specific_json = serde_json::to_string(&serde_json::Value::Object(map))
             .unwrap_or_else(|_| "{}".to_string());
-        let gh_json = serde_json::to_string(&gh_hosts).unwrap_or_else(|_| "[]".to_string());
-        let eh_json = serde_json::to_string(&eh_hosts).unwrap_or_else(|_| "[]".to_string());
+        let gh_json = serde_json::to_string(&gh_scopes).unwrap_or_else(|_| "[]".to_string());
+        let eh_json = serde_json::to_string(&eh_scopes).unwrap_or_else(|_| "[]".to_string());
         // The generic-exception channel ships
         // in full (it is small: exceptions against the generic
         // set, keyed by host/entity) and counts toward the same
@@ -3034,13 +3187,33 @@ const COSMETIC_RUNTIME: &str = r#"(function () {
     if (!host || host === "localhost" || host === "localhost." || host === "::1" || host === "0.0.0.0" || host.endsWith(".localhost") || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)) return;
     var D = __PICO_SHIELD_DATA__;
     function walk(obj, h) {
+      var out = [];
       var cur = h;
       for (;;) {
-        if (Object.prototype.hasOwnProperty.call(obj, cur)) return obj[cur];
+        if (Object.prototype.hasOwnProperty.call(obj, cur)) out = out.concat(obj[cur]);
         var i = cur.indexOf(".");
-        if (i < 0) return null;
+        if (i < 0) return out;
         cur = cur.slice(i + 1);
       }
+    }
+    function scopeHit(entry) {
+      if (entry.slice(-2) === ".*") {
+        var stem = entry.slice(0, -2);
+        var bare = host.slice(0, host.lastIndexOf("."));
+        return bare === stem || bare.endsWith("." + stem);
+      }
+      return host === entry || host.endsWith("." + entry);
+    }
+    function flagOn(scopes, all) {
+      if (all === true) return true;
+      for (var si = 0; si < scopes.length; si++) {
+        var inc = scopes[si][0], exc = scopes[si][1], xi, excluded = false;
+        for (xi = 0; xi < exc.length; xi++) if (scopeHit(exc[xi])) { excluded = true; break; }
+        if (excluded) continue;
+        if (inc.length === 0) return true;
+        for (xi = 0; xi < inc.length; xi++) if (scopeHit(inc[xi])) return true;
+      }
+      return false;
     }
     function entityKey(h) {
       var labels = h.split(".");
@@ -3050,20 +3223,10 @@ const COSMETIC_RUNTIME: &str = r#"(function () {
           /^(co|com|org|net|ac|gov|edu|or|ne)$/.test(labels[labels.length - 2])) take = 2;
       return labels[labels.length - 1 - take] + ".*";
     }
-    if (D.ehAll) return;
-    for (var k2 = 0; k2 < D.eh.length; k2++) {
-      var e2 = D.eh[k2];
-      if (host === e2 || host.endsWith("." + e2)) return;
-    }
+    if (flagOn(D.eh, D.ehAll)) return;
     var sels = [];
-    var gh = D.ghAll === true;
-    for (var k = 0; k < D.gh.length; k++) {
-      var g = D.gh[k];
-      if (host === g || host.endsWith("." + g)) { gh = true; break; }
-    }
-    if (!gh) sels = sels.concat(D.g);
-    var sp = walk(D.s, host);
-    if (sp) sels = sels.concat(sp);
+    if (!flagOn(D.gh, D.ghAll)) sels = sels.concat(D.g);
+    sels = sels.concat(walk(D.s, host));
     var ek = entityKey(host);
     if (ek && D.s[ek]) sels = sels.concat(D.s[ek]);
     if (D.ge) {
@@ -5077,5 +5240,165 @@ mod tests {
         // non-public: it can only resolve on the LAN.
         assert!(!is_local_host("notlocalhost"));
         assert!(is_non_public_host("notlocalhost"));
+    }
+
+    #[test]
+    fn urls_equivalent_folds_only_scheme_and_host_case() {
+        // Host/scheme case folds; path/query case does not
+        // (the iframe masquerade).
+        assert!(urls_equivalent(
+            "HTTPS://EXAMPLE.COM/watch?v=AbC",
+            "https://example.com/watch?v=AbC"
+        ));
+        assert!(!urls_equivalent(
+            "https://example.com/Watch",
+            "https://example.com/watch"
+        ));
+        assert!(!urls_equivalent(
+            "https://example.com/watch?v=ABC",
+            "https://example.com/watch?v=abc"
+        ));
+        // Fragment and root slash are not distinguishing;
+        // a non-root trailing slash is.
+        assert!(urls_equivalent(
+            "https://example.com",
+            "https://example.com/#top"
+        ));
+        assert!(urls_equivalent(
+            "https://example.com/?q=1",
+            "https://example.com?q=1"
+        ));
+        assert!(!urls_equivalent(
+            "https://example.com/watch/",
+            "https://example.com/watch"
+        ));
+        // Default port and trailing-dot host fold; a
+        // non-default port and userinfo case do not.
+        assert!(urls_equivalent(
+            "https://EXAMPLE.com.:443/a",
+            "https://example.com/a"
+        ));
+        assert!(!urls_equivalent(
+            "https://example.com:8443/a",
+            "https://example.com/a"
+        ));
+        assert!(!urls_equivalent(
+            "https://User@example.com/a",
+            "https://user@example.com/a"
+        ));
+    }
+
+    #[test]
+    fn uppercase_filter_options_parse_case_insensitively() {
+        let page = "https://news.example/";
+        let e = engine("||ads.example.com^$SCRIPT");
+        assert!(
+            e.decide("https://ads.example.com/x.js", page, ResourceType::Script)
+                .is_block(),
+            "$SCRIPT is $script"
+        );
+        assert!(
+            !e.decide("https://ads.example.com/x.png", page, ResourceType::Image)
+                .is_block(),
+            "the type scope still applies"
+        );
+        let e = engine("||ads.example.com^$Third-Party,IMAGE");
+        assert!(e
+            .decide("https://ads.example.com/x.png", page, ResourceType::Image)
+            .is_block());
+        // An uppercase unsupported option still skips the
+        // rule instead of compiling as pattern text.
+        let e = engine("||ads.example.com^$CSP=script-src 'none'");
+        assert_eq!(e.report().skipped_unsupported_option, 1);
+        assert!(!e
+            .decide("https://ads.example.com/x.js", page, ResourceType::Script)
+            .is_block());
+    }
+
+    #[test]
+    fn untyped_exception_and_all_reach_the_document_law() {
+        let page = "https://news.example/";
+        let doc = "https://blocked.example/landing";
+        // Anchored $document block, plain untyped
+        // exception: the exception excepts the document.
+        let e = engine("||blocked.example^$document\n@@||blocked.example^");
+        assert!(
+            !e.decide(doc, page, ResourceType::Document).is_block(),
+            "untyped anchored exception excepts a document block"
+        );
+        // A typed exception without the document bit does
+        // not.
+        let e = engine("||blocked.example^$document\n@@||blocked.example^$script");
+        assert!(e.decide(doc, page, ResourceType::Document).is_block());
+        // An UNANCHORED untyped exception does not except
+        // a document block (anchored only).
+        let e = engine("||blocked.example^$document\n@@/landing");
+        assert!(e.decide(doc, page, ResourceType::Document).is_block());
+        // $all carries the document bit: anchored $all
+        // blocks the main frame; unanchored $all does not.
+        let e = engine("||blocked.example^$all");
+        assert!(e.decide(doc, page, ResourceType::Document).is_block());
+        assert!(e
+            .decide("https://blocked.example/x.js", page, ResourceType::Script)
+            .is_block());
+        let e = engine("/landing$all");
+        assert!(!e.decide(doc, page, ResourceType::Document).is_block());
+        // Law 1 unchanged for the plain untyped block.
+        let e = engine("||blocked.example^");
+        assert!(!e.decide(doc, page, ResourceType::Document).is_block());
+    }
+
+    #[test]
+    fn if_condition_recursion_is_capped() {
+        // 100k negations / parens: false, no stack overflow.
+        let bangs = "!".repeat(100_000);
+        assert!(!eval_if_condition(&format!("{bangs}env_chromium")));
+        let parens = format!("{}env_chromium{}", "(".repeat(100_000), ")".repeat(100_000));
+        assert!(!eval_if_condition(&parens));
+        // Ordinary nesting still evaluates.
+        assert!(eval_if_condition("!!env_chromium"));
+        assert!(eval_if_condition("((env_chromium))"));
+        assert!(!eval_if_condition("!env_chromium"));
+        // And through the compiler: the deep branch drops.
+        let list = format!("!#if {bangs}env_chromium\n||ads.example.com^\n!#endif");
+        let e = engine(&list);
+        assert_eq!(e.report().network_rules, 0);
+        assert_eq!(e.report().skipped_conditional, 1);
+    }
+
+    #[test]
+    fn cosmetic_walk_collects_parents_and_flag_excludes_ship() {
+        let e = engine(
+            "example.com##.parent-ad\nsub.example.com##.child-ad\n##.generic-ad\n\
+             example.com,~sub.example.com#$#generichide\n~only.example#$#elemhide",
+        );
+        let (script, _, _) = e.build_cosmetic_script(150_000);
+        // Both parent and child selectors ship in the map;
+        // the runtime walk concatenates every level
+        // instead of returning the first hit.
+        assert!(script.contains(".parent-ad"), "{script}");
+        assert!(script.contains(".child-ad"), "{script}");
+        assert!(
+            script.contains("out = out.concat(obj[cur])"),
+            "walk collects all parent entries: {script}"
+        );
+        assert!(
+            !script.contains("return obj[cur]"),
+            "walk must not stop at the most specific entry"
+        );
+        // Generichide scope ships include AND exclude as
+        // one pair; elemhide exclude-only scope ships as
+        // empty-include (everywhere but the exclude).
+        assert!(
+            script.contains(r#""gh":[[["example.com"],["sub.example.com"]]]"#),
+            "generichide exclude scope carried: {script}"
+        );
+        assert!(
+            script.contains(r#""eh":[[[],["only.example"]]]"#),
+            "elemhide exclude-only scope carried: {script}"
+        );
+        assert!(script.contains("flagOn(D.gh, D.ghAll)"));
+        assert!(script.contains("flagOn(D.eh, D.ehAll)"));
+        assert!(script.contains("excluded = true"));
     }
 }

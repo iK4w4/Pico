@@ -802,7 +802,7 @@ fn normalized_key_is_secret(segments: &[String], ephemeral: bool) -> bool {
         "saml_response",
         "authorization",
     ];
-    const SECRET_SQUASHED: [&str; 15] = [
+    const SECRET_SQUASHED: [&str; 25] = [
         "sessionid",
         "phpsessid",
         "jsessionid",
@@ -818,6 +818,22 @@ fn normalized_key_is_secret(segments: &[String], ephemeral: bool) -> bool {
         "sessiontoken",
         "privatekey",
         "codeverifier",
+        // Squashed spellings of the composed credential
+        // names: written as one word they normalize to a
+        // single segment, so neither the segment list nor
+        // the pair list above can see them — `accesskey=`,
+        // `authcode=`, `passcode=` and friends rode past
+        // the persisted screen whole.
+        "accesskey",
+        "authkey",
+        "sessionkey",
+        "loginkey",
+        "authcode",
+        "verificationcode",
+        "passcode",
+        "passphrase",
+        "secretkey",
+        "otpcode",
     ];
     if segments.is_empty() {
         return false;
@@ -873,6 +889,12 @@ pub fn has_query_secret(url: &str) -> bool {
     url_param_keys(url)
         .iter()
         .any(|key| normalized_key_is_secret(&normalized_key_segments(key), true))
+        // The ephemeral predicate is a superset of the
+        // persisted one: a bare JWT trips both. (It
+        // tripped only the persisted screen, so a
+        // JWT-bearing URL could still ride a command
+        // line / closed-tab entry.)
+        || url_carries_bare_jwt(url)
         || url_path_carries_secret(url)
 }
 
@@ -1019,34 +1041,50 @@ fn is_long_opaque_segment(raw: &str, min_len: usize) -> bool {
     !slug_shaped
 }
 
-/// A JWT riding bare in the query or fragment with no
-/// parameter name at all (`#eyJ... . ... . ...`): the
+/// A JWT riding bare with no parameter name at all —
+/// in the query or fragment (`#eyJ... . ... . ...`) or
+/// as a path segment (`/auth/eyJ... . ... . ...`): the
 /// key-based screening above cannot see it, and a token
 /// in a persisted URL is a credential whatever shape it
 /// wears. Strict shape only: three base64url segments,
 /// the first decoding-shaped (`eyJ` is `{"` in base64url,
-/// how every JWT header starts).
+/// how every JWT header starts). The path scan reads
+/// path segments only, never the authority, so a dotted
+/// hostname is not a candidate.
 fn url_carries_bare_jwt(url: &str) -> bool {
+    let head = url.split(['?', '#']).next().unwrap_or(url);
+    let path = match head.split_once("://") {
+        Some((_, rest)) => match rest.find('/') {
+            Some(at) => &rest[at..],
+            None => "",
+        },
+        None => head,
+    };
     let tail = match url.find(['?', '#']) {
         Some(at) => &url[at + 1..],
-        None => return false,
+        None => "",
     };
-    tail.split(['&', ';', '/', '?', '#', '=']).any(|part| {
-        let mut segs = part.split('.');
-        match (segs.next(), segs.next(), segs.next(), segs.next()) {
-            (Some(head), Some(mid), Some(sig), None) => {
-                head.starts_with("eyJ")
-                    && head.len() >= 10
-                    && mid.len() >= 4
-                    && sig.len() >= 8
-                    && [head, mid, sig].iter().all(|seg| {
-                        seg.bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-                    })
+    path.split(['/', ';', '='])
+        .chain(tail.split(['&', ';', '/', '?', '#', '=', ',']))
+        .any(|part| {
+            let mut segs = part.split('.');
+            match (segs.next(), segs.next(), segs.next(), segs.next()) {
+                (Some(head), Some(mid), Some(sig), None) => {
+                    head.starts_with("eyJ")
+                        && head.len() >= 10
+                        && mid.len() >= 4
+                        // An empty signature is the
+                        // `alg: none` shape — still a token
+                        // riding bare, still screened.
+                        && (sig.is_empty() || sig.len() >= 8)
+                        && [head, mid, sig].iter().all(|seg| {
+                            seg.bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                        })
+                }
+                _ => false,
             }
-            _ => false,
-        }
-    })
+        })
 }
 
 /// Assemble a tab's new-Pico facts from its URL and the shell's
@@ -1919,6 +1957,72 @@ mod tests {
             assert_eq!(last.label, "Reopen Closed Tab");
             assert!(last.enabled);
             assert!(items[items.len() - 2].sep, "{plan:?}");
+        }
+    }
+
+    #[test]
+    fn bare_jwt_and_squashed_secret_names_trip_both_screens() {
+        // A bare JWT — fragment, query, or path segment —
+        // trips the ephemeral screen too, not only the
+        // persisted one.
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.signaturepart";
+        for u in [
+            format!("https://example.com/app#{jwt}"),
+            format!("https://example.com/cb?{jwt}"),
+            format!("https://example.com/auth/{jwt}"),
+            format!("https://example.com/{jwt}/callback"),
+        ] {
+            assert!(has_query_secret(&u), "{u} must block ephemeral use");
+            assert!(has_persisted_secret(&u), "{u} must block persistence");
+        }
+        // `alg: none` shape: empty signature still trips,
+        // including comma-separated in the tail.
+        let none_jwt = "eyJhbGciOiJub25lIn0.eyJzdWIiOiIxIn0.";
+        for u in [
+            format!("https://example.com/app#{none_jwt}"),
+            format!("https://example.com/cb?x=1,{none_jwt}"),
+            format!("https://example.com/cb?{jwt},other=1"),
+        ] {
+            assert!(has_query_secret(&u), "{u} must block ephemeral use");
+            assert!(has_persisted_secret(&u), "{u} must block persistence");
+        }
+        // Squashed credential names, one word each: the
+        // persisted screen must catch every spelling.
+        for name in [
+            "accesskey",
+            "authkey",
+            "sessionkey",
+            "loginkey",
+            "authcode",
+            "verificationcode",
+            "passcode",
+            "passphrase",
+            "secretkey",
+            "otpcode",
+        ] {
+            let u = format!("https://example.com/cb?{name}=abc123");
+            assert!(has_persisted_secret(&u), "{u} must block persistence");
+            assert!(has_query_secret(&u), "{u} must block ephemeral use");
+        }
+        // Legit neighbours pass both screens: dotted
+        // hosts/paths that are not JWT-shaped, and keys
+        // that merely contain a credential word.
+        for u in [
+            "https://www.example.com/releases/v1.2.3/notes",
+            "https://example.com/files/report.2024.final.pdf",
+            "https://example.com/?monkey=abc&keyboard=us",
+            "https://example.com/?passage=abc&secretary=abc",
+            "https://example.com/?country_code=US&author=abc",
+            "https://example.com/articles/how-to-choose-a-passphrase",
+        ] {
+            assert!(!has_persisted_secret(u), "{u} must NOT block persistence");
+        }
+        for u in [
+            "https://www.example.com/releases/v1.2.3/notes",
+            "https://example.com/?monkey=abc&keyboard=us",
+            "https://example.com/?passage=abc&secretary=abc",
+        ] {
+            assert!(!has_query_secret(u), "{u} must NOT block ephemeral use");
         }
     }
 }

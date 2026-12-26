@@ -246,7 +246,7 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
 /* Narrow windows: the count badges collapse first (the
    toggles themselves stay — a hidden count loses information,
    a hidden control loses function). */
-@media (max-width: 900px) {
+@media (max-width: 1150px) {
   .badges .badge { display: none !important; }
 }
 @media (max-width: 820px) {
@@ -273,7 +273,7 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
   transition: box-shadow 120ms ease;
 }
 #addr-wrap:focus-within {
-  box-shadow: var(--neu-inset), var(--neu-focus), var(--glow);
+  box-shadow: var(--neu-inset), var(--neu-focus-ring), var(--neu-focus), var(--glow);
 }
 #addr-wrap svg { color: var(--faint); }
 #addr {
@@ -284,8 +284,9 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
 }
 #addr::placeholder { color: var(--faint); }
 /* The input itself never draws a focus ring: the wrap's
-   :focus-within glow IS the address bar's focus indication. */
-#addr:focus-visible { box-shadow: none; }
+   :focus-within ring + glow is the address bar's focus
+   indication (glow alone is under 2:1 in every theme). */
+#addr:focus-visible { box-shadow: none !important; }
 #bookmark-star {
   flex: none; width: 24px; height: 24px; border-radius: var(--r-pill);
   display: grid; place-items: center; color: var(--faint);
@@ -460,7 +461,7 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
   padding: 0 8px; color: var(--text); font: inherit; font-size: 12px;
   min-width: 0; user-select: text;
 }
-#dl-add-url:focus-visible { box-shadow: var(--neu-inset), var(--neu-focus-ring), var(--neu-focus), var(--glow); }
+#dl-add-url:focus-visible { box-shadow: var(--neu-inset), var(--neu-focus-ring), var(--neu-focus), var(--glow) !important; }
 #dl-add-btn {
   height: 30px; flex: none; padding: 4px 8px;
   border-radius: var(--r-md); font-size: 12px; font-weight: 600;
@@ -478,6 +479,7 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
      the header/footer stay on screen. */
   min-height: 0;
 }
+#dl-list:empty { display: none; }
 #dl-empty {
   display: none; padding: 6px 8px; text-align: center;
   font-size: 12px; line-height: 18px; color: var(--muted);
@@ -611,7 +613,8 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
    it can never paint over one. */
 #dl-toast.shell-notice { max-width: min(460px, calc(100vw - 24px)); z-index: 5; }
 #dl-toast.shell-notice .dt-name {
-  white-space: normal; overflow: visible; text-overflow: clip;
+  white-space: normal; overflow: hidden; text-overflow: clip;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
 }
 /* Shell-notice action chip: names what a click does (Open
    for a blocked popup, Dismiss for the rest) instead of
@@ -651,7 +654,7 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
   transition: color 120ms ease, box-shadow 120ms ease;
 }
 .ctx-row:hover:not(.off) { box-shadow: var(--neu-raised-sm); }
-.ctx-row:focus-visible { box-shadow: var(--neu-raised-sm), var(--neu-focus); }
+.ctx-row:focus-visible { box-shadow: var(--neu-raised-sm), var(--neu-focus-ring), var(--neu-focus) !important; }
 .ctx-row:active:not(.off) { box-shadow: var(--neu-pressed); }
 .ctx-row.off { color: var(--faint); cursor: default; }
 .ctx-row .ctx-label {
@@ -685,7 +688,7 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
   padding: 0 12px; color: var(--text); font: inherit; font-size: 12px;
   text-overflow: ellipsis; user-select: text;
 }
-#tpanel .tp-url:focus-visible { box-shadow: var(--neu-inset), var(--neu-focus-ring), var(--neu-focus), var(--glow); }
+#tpanel .tp-url:focus-visible { box-shadow: var(--neu-inset), var(--neu-focus-ring), var(--neu-focus), var(--glow) !important; }
 #tpanel .tp-note { font-size: 11px; line-height: 1.5; color: var(--muted); }
 #tpanel .tp-copy {
   align-self: flex-start; padding: 6px 12px;
@@ -696,7 +699,7 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
 }
 #tpanel .tp-copy:active { box-shadow: var(--neu-pressed); }
 .badge {
-  display: none; align-items: center; gap: 4px;
+  display: none; align-items: center; gap: 4px; white-space: nowrap;
   font-size: 11px; font-weight: 600; line-height: 13px; color: var(--muted);
   border-radius: var(--r-pill); padding: 4px 8px;
 }
@@ -746,7 +749,7 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
 
 /* Shell overlays: find bar, tab search, site panel,
    permission prompt. Geometry contract with core::layout
-   (top 80; heights 44/420/300/120). These surfaces speak the
+   (top 80; heights 44/420/300/160). These surfaces speak the
    panel family's language: raised --r-xl card, inset-well
    inputs, raised-sm buttons that press in on :active, the
    glow joining the shadow on hover, 120ms transitions. */
@@ -767,7 +770,7 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
   transition: box-shadow 120ms ease;
 }
 #find-input::placeholder { color: var(--faint); }
-#find-input:focus-visible { box-shadow: var(--neu-inset), var(--neu-focus-ring), var(--neu-focus), var(--glow); }
+#find-input:focus-visible { box-shadow: var(--neu-inset), var(--neu-focus-ring), var(--neu-focus), var(--glow) !important; }
 #find-count {
   font-size: 11px; font-weight: 600; color: var(--muted);
   min-width: 58px; text-align: center; flex: none;
@@ -808,7 +811,7 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
   user-select: text; caret-color: var(--accent);
 }
 #tabsearch-input::placeholder, #help-search-input::placeholder { color: var(--faint); }
-#tabsearch-input:focus-visible, #help-search-input:focus-visible { box-shadow: none; }
+#tabsearch-input:focus-visible, #help-search-input:focus-visible { box-shadow: none !important; }
 #tabsearch-list { overflow-y: auto; display: flex; flex-direction: column; gap: 2px; min-height: 0; }
 /* Rows speak the suggest panel's language: flat at rest,
    pressed into the slab on hover/selection — never a fill. */
@@ -912,7 +915,7 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
   overflow-y: auto; min-height: 0; padding: 4px 8px;
   color: var(--text); line-height: 1.5; user-select: text;
 }
-#update-notes:focus-visible { box-shadow: var(--neu-inset), var(--neu-focus-ring), var(--neu-focus), var(--glow); }
+#update-notes:focus-visible { box-shadow: var(--neu-inset), var(--neu-focus-ring), var(--neu-focus), var(--glow) !important; }
 .update-note-heading { font-size: 15px; font-weight: 700; color: var(--text); margin: 4px 0 6px; }
 .update-note-section {
   font-size: 11px; font-weight: 650; letter-spacing: 0.04em;
@@ -957,7 +960,7 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
 .update-btn:disabled { color: var(--faint); box-shadow: none; cursor: default; }
 .update-btn:disabled:hover { color: var(--faint); box-shadow: none; }
 .update-btn:focus-visible, #help-updates .site-btn:focus-visible {
-  box-shadow: var(--neu-raised-sm), var(--neu-focus-ring), var(--neu-focus), var(--glow);
+  box-shadow: var(--neu-raised-sm), var(--neu-focus-ring), var(--neu-focus), var(--glow) !important;
 }
 #sitepanel {
   position: fixed; top: 80px; left: 12px; z-index: 7;
@@ -1055,7 +1058,7 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
 #permprompt {
   position: fixed; top: 80px; left: 12px; z-index: 8;
   display: none; flex-direction: column; gap: 8px;
-  width: 360px; max-width: calc(100vw - 24px); max-height: 120px;
+  width: 360px; max-width: calc(100vw - 24px); max-height: 160px;
   padding: 16px;
   background: var(--surface); border-radius: var(--r-xl);
   box-shadow: var(--neu-raised); font-size: 13px;
@@ -1067,7 +1070,15 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
   display: grid; place-items: center; color: var(--accent);
   background: var(--surface); box-shadow: var(--neu-raised-sm);
 }
-#perm-text { flex: 1; min-width: 0; line-height: 1.45; color: var(--muted); }
+/* Clamped to four lines inside the 160px card cap: a long
+   origin wraps (overflow-wrap on .perm-origin) instead of
+   pushing the Allow/Block row out of the card; the full
+   origin rides the title tooltip (set in renderShellExtras). */
+#perm-text {
+  flex: 1; min-width: 0; line-height: 1.45; color: var(--muted);
+  display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical;
+  overflow: hidden;
+}
 #perm-text .perm-origin { color: var(--text); font-weight: 650; overflow-wrap: anywhere; }
 .perm-actions { display: flex; gap: 8px; justify-content: flex-end; }
 .perm-btn {
@@ -1152,6 +1163,12 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
   <div id="shell">
     <div id="topbar">
       <div class="brand"><span class="dot">P</span> Pico <span class="ver" id="ver">__PICO_VERSION__</span><button class="byline" id="brand-by" title="Telegram — @iK4w4" aria-label="Open the author's Telegram">by @iK4w4</button></div>
+      <!-- Known ARIA wart, documented not fixed: #newtab is a
+           plain button inside role=tablist (tablist children
+           should be tabs). Moving it out breaks the strip's
+           scroll/drag geometry, which measures tabs against
+           the button as the strip's tail; revisit only with
+           that geometry reworked and re-tested. -->
       <div id="tabstrip" role="tablist" aria-label="Tabs">
         <div id="tab-drop" aria-hidden="true"></div>
         <button id="newtab" title="New tab (Ctrl+T)" aria-label="New tab" aria-keyshortcuts="Control+T">
@@ -1232,8 +1249,8 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
         </button>
         <div class="badges">
           <span class="badge raised-sm" id="svc-badge"></span>
-          <span class="badge raised-sm" id="dl-count"></span>
-          <span id="dl-fail-badge" class="dl-fail-badge"></span>
+          <span class="badge raised-sm" id="dl-count" role="img"></span>
+          <span id="dl-fail-badge" class="dl-fail-badge" role="img"></span>
         </div>
       </div>
     </div>
@@ -1327,7 +1344,10 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
         <div class="help-row"><span class="help-what">Close tab</span><kbd>Ctrl+W</kbd></div>
         <div class="help-row"><span class="help-what">Reopen closed tab</span><kbd>Ctrl+Shift+T</kbd></div>
         <div class="help-row"><span class="help-what">Duplicate tab</span><kbd>Alt+Shift+D</kbd></div>
-        <div class="help-row"><span class="help-what">Next / previous tab</span><kbd>Ctrl+Tab</kbd><kbd>Ctrl+Shift+Tab</kbd></div>
+        <div class="help-row"><span class="help-what">Next / previous tab</span><kbd>Ctrl+Tab</kbd><kbd>Ctrl+Shift+Tab</kbd><kbd>Ctrl+PageDown</kbd><kbd>Ctrl+PageUp</kbd></div>
+        <div class="help-row"><span class="help-what">Open address in a new tab / as www.…com</span><kbd>Alt+Enter</kbd><kbd>Ctrl+Enter</kbd></div>
+        <div class="help-row"><span class="help-what">Search on start, history and downloads pages</span><kbd>/</kbd></div>
+        <div class="help-row"><span class="help-what">Stop loading / close the open panel</span><kbd>Esc</kbd></div>
         <div class="help-row"><span class="help-what">Jump to a tab (9 is the last)</span><kbd>Ctrl+1-9</kbd></div>
         <div class="help-row"><span class="help-what">Search tabs</span><kbd>Ctrl+Shift+A</kbd></div>
         <div class="help-row"><span class="help-what">Move tab left / right</span><kbd>Ctrl+Shift+PageUp</kbd><kbd>Ctrl+Shift+PageDown</kbd></div>
@@ -1410,12 +1430,12 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
       <div class="site-row">
         <span class="site-ic" aria-hidden="true"><svg viewBox="0 0 24 24" class="ic"><path d="M12 3l7 2.8V11c0 4.6-3 7.9-7 9.2C8 18.9 5 15.6 5 11V5.8z"/><path d="M9.2 11.8l2 2 3.6-4"/></svg></span>
         <span class="grow"><span class="site-label">Shield on this site</span><span class="site-hint">Block ads and trackers here</span></span>
-        <button class="site-btn" id="site-shield" aria-pressed="true">On</button>
+        <button class="site-btn" id="site-shield" aria-pressed="true" aria-label="Shield on this site">On</button>
       </div>
       <div class="site-row">
         <span class="site-ic" aria-hidden="true"><svg viewBox="0 0 24 24" class="ic"><path d="M20 4c-6 0-12 2.5-14 10-1.2 4.5 1 6 1 6s4.5 1 8-3c3-3.5 5-9 5-13z"/><path d="M6 20c1-5 3.5-8.5 8-11"/></svg></span>
         <span class="grow"><span class="site-label">Lite on this site</span><span class="site-hint" id="site-lite-hint">Save data on this site</span></span>
-        <button class="site-btn" id="site-lite" aria-pressed="true">On</button>
+        <button class="site-btn" id="site-lite" aria-pressed="true" aria-label="Lite on this site">On</button>
       </div>
       <div class="site-row">
         <span class="site-ic" aria-hidden="true"><svg viewBox="0 0 24 24" class="ic"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3M8.5 11h5M11 8.5v5"/></svg></span>
@@ -1777,13 +1797,20 @@ function makeTab(tab) {
      its rows are focusable and arrow-operable like the
      content menu's. */
   el.addEventListener("keydown", function (ev) {
-    if (ev.key === "Delete") { send({ t: "close_tab", tab: tab.id }); }
-    else if (ev.key === "ArrowRight" || ev.key === "ArrowLeft") {
+    /* Modifier veto: Alt/Ctrl/Meta chords are the shell's
+       global shortcuts (Alt+arrows navigate, Ctrl+Home…),
+       never tab-strip keys — acting on them here would
+       double-fire. Shift likewise vetoes Delete/arrows/
+       Home/End; Shift+F10 below is the one shifted key
+       this handler owns. */
+    if (ev.altKey || ev.ctrlKey || ev.metaKey) return;
+    if (!ev.shiftKey && ev.key === "Delete") { send({ t: "close_tab", tab: tab.id }); }
+    else if (!ev.shiftKey && (ev.key === "ArrowRight" || ev.key === "ArrowLeft")) {
       ev.preventDefault();
       send({ t: "cycle_tab_from", tab: tab.id, dir: ev.key === "ArrowRight" ? 1 : -1 });
     }
-    else if (ev.key === "Home") { ev.preventDefault(); focusStripTab(0); }
-    else if (ev.key === "End") { ev.preventDefault(); focusStripTab(-1); }
+    else if (!ev.shiftKey && ev.key === "Home") { ev.preventDefault(); focusStripTab(0); }
+    else if (!ev.shiftKey && ev.key === "End") { ev.preventDefault(); focusStripTab(-1); }
     else if ((ev.shiftKey && ev.key === "F10") || ev.key === "ContextMenu") {
       ev.preventDefault();
       tabMenuTabId = tab.id;
@@ -2002,6 +2029,7 @@ function renderStatus(s) {
   if (s.services > 0) {
     svc.classList.add("on");
     svc.textContent = s.services + (s.services === 1 ? " local service" : " local services");
+    svc.setAttribute("aria-label", svc.textContent);
   } else {
     svc.classList.remove("on");
   }
@@ -2049,6 +2077,7 @@ function renderStatus(s) {
     shb.textContent = s.blockedTotal + " blocked";
     shb.title = s.blockedTab + " blocked in this tab · " +
       s.blockedTotal + " this session";
+    shb.setAttribute("aria-label", shb.title);
   } else {
     shb.classList.remove("on");
     shb.textContent = "";
@@ -2063,6 +2092,7 @@ function renderStatus(s) {
     lb.classList.add("on");
     lb.textContent = s.liteBlocked + " lite-blocked";
     lb.title = s.liteBlocked + " heavy resources blocked by Lite mode this session";
+    lb.setAttribute("aria-label", lb.title);
   } else {
     lb.classList.remove("on");
     lb.textContent = "";
@@ -2123,7 +2153,11 @@ function renderStatus(s) {
     closeSuggest(false);
   }
   var err = document.getElementById("errbar");
-  if (s.activeError) {
+  /* Suppressed while a shell notice shows: the notice pill
+     (top 80) and the error bar (top 92) overlap, and the
+     notice is the transient, actionable one. The error
+     returns when the notice retires. */
+  if (s.activeError && !s.shellNotice) {
     err.classList.add("on");
     err.textContent = "This tab couldn't load: " + s.activeError + " — Reload retries, or close the tab.";
   } else {
@@ -2288,6 +2322,9 @@ function renderShellExtras(s) {
       var strong = document.createElement("span");
       strong.className = "perm-origin";
       strong.textContent = String(s.permission.origin || "This page");
+      /* The text clamps at four lines; the title carries
+         the full origin for hover / assistive tech. */
+      permText.title = String(s.permission.origin || "This page");
       permText.appendChild(strong);
       permText.appendChild(document.createTextNode(
         s.permission.kind === "downloads"
@@ -2314,6 +2351,8 @@ function renderShellExtras(s) {
   var zoom = s.zoom || 1;
   zi.classList.toggle("on", Math.abs(zoom - 1) > 0.001);
   zi.textContent = Math.round(zoom * 100) + "%";
+  zi.title = "Zoom " + Math.round(zoom * 100) + "% — click to reset";
+  zi.setAttribute("aria-label", zi.title);
   /* Site button: the glyph itself carries the security state
      (lock / warning / local / globe), not color alone; the
      site panel head mirrors the same face + a plain-words
@@ -2844,6 +2883,9 @@ function syncDownloads(s) {
   if (snap.failed_unseen > 0) {
     failBadge.classList.add("on");
     failBadge.textContent = String(snap.failed_unseen);
+    failBadge.setAttribute("aria-label",
+      snap.failed_unseen + (snap.failed_unseen === 1
+        ? " failed download" : " failed downloads"));
   } else {
     failBadge.classList.remove("on");
     failBadge.textContent = "";
@@ -2853,6 +2895,7 @@ function syncDownloads(s) {
     badge.classList.add("on");
     badge.textContent = String(active);
     badge.title = active + (active === 1 ? " download in progress" : " downloads in progress");
+    badge.setAttribute("aria-label", badge.title);
   } else {
     badge.classList.remove("on");
     badge.textContent = "";
@@ -3915,9 +3958,9 @@ document.addEventListener("keydown", function (ev) {
     ev.preventDefault();
     if (state) sendTab({ action: "duplicate", tab: state.active });
   }
-  else if (ev.altKey && !mod && ev.key === "ArrowLeft") { ev.preventDefault(); send({ t: "back" }); }
-  else if (ev.altKey && !mod && ev.key === "ArrowRight") { ev.preventDefault(); send({ t: "forward" }); }
-  else if (ev.altKey && !mod && ev.key === "Home") { ev.preventDefault(); send({ t: "home" }); }
+  else if (ev.altKey && !ev.shiftKey && !mod && ev.key === "ArrowLeft") { ev.preventDefault(); send({ t: "back" }); }
+  else if (ev.altKey && !ev.shiftKey && !mod && ev.key === "ArrowRight") { ev.preventDefault(); send({ t: "forward" }); }
+  else if (ev.altKey && !ev.shiftKey && !mod && ev.key === "Home") { ev.preventDefault(); send({ t: "home" }); }
 });
 
 /* Toolbar right-click: never the stock menu. On the

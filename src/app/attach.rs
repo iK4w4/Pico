@@ -101,6 +101,7 @@ pub(super) fn attach_downloads_shortcut(view: &WebView, proxy: EventLoopProxy<Us
                         // the page's).
                         if GetKeyState(i32::from(VK_MENU)) < 0
                             && GetKeyState(i32::from(VK_CONTROL)) >= 0
+                            && GetKeyState(i32::from(VK_SHIFT)) >= 0
                         {
                             let event = match vk {
                                 0x25 => UserEvent::AltNavShortcut { dir: -1 }, // VK_LEFT

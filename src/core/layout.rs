@@ -149,6 +149,27 @@ pub fn downloads_toast_h() -> f64 {
     (DL_TOAST_TOP + DL_TOAST_H + 10.0 - CHROME_H).max(0.0)
 }
 
+/// Shell-notice variant of the toast: the name wraps to at
+/// most two lines (CSS line-clamp in assets/chrome.html),
+/// so the pill is 8 + 2*18 + 8 = 52 DIP tall at the same
+/// top-80 anchor.
+pub const SHELL_NOTICE_H: f64 = 52.0;
+
+pub fn shell_notice_h() -> f64 {
+    (DL_TOAST_TOP + SHELL_NOTICE_H + 10.0 - CHROME_H).max(0.0)
+}
+
+/// Error bar geometry: the single-line "couldn't load"
+/// strip hangs at top 92 (below the feather), 23 DIP tall
+/// (4px vertical padding around a 15px line). The CSS in
+/// assets/chrome.html (#errbar) shares these numbers.
+pub const ERRBAR_TOP: f64 = 92.0;
+pub const ERRBAR_H: f64 = 23.0;
+
+pub fn errbar_h() -> f64 {
+    (ERRBAR_TOP + ERRBAR_H + 10.0 - CHROME_H).max(0.0)
+}
+
 /// Address-bar suggestions geometry: the dropdown
 /// card hangs under the address bar at top 80 and is at
 /// most 330 DIP tall (8 rows + the "go" row, scrolling
@@ -176,7 +197,7 @@ pub fn suggestions_h() -> f64 {
 pub const FIND_BAR_H: f64 = 44.0;
 pub const TAB_SEARCH_MAX_H: f64 = 420.0;
 pub const SITE_PANEL_H: f64 = 300.0;
-pub const PERMISSION_H: f64 = 120.0;
+pub const PERMISSION_H: f64 = 160.0;
 /// Shortcuts help card (F1): same anchor as tab search;
 /// the list scrolls inside the card. Taller than tab
 /// search's cap by the Updates row that sits above the
@@ -279,6 +300,22 @@ pub fn chrome_rect_with_extra(inner_w: u32, inner_h: u32, scale: f64, extra_dip:
         h: chrome.h.saturating_add(extra).min(inner_h),
         ..chrome
     }
+}
+
+/// The winning chrome-rect extension among simultaneous
+/// overlay claims: the MAX, never the first. Overlays do
+/// coexist (a permission prompt over the help card, the
+/// find bar over a shell notice, a menu over a permission
+/// prompt), and an else-if claim chain clipped whichever
+/// surface was taller than the first claim checked.
+/// Inactive claims pass 0; non-finite/negative values
+/// claim nothing.
+pub fn max_extra_claim(claims: &[f64]) -> f64 {
+    claims
+        .iter()
+        .copied()
+        .filter(|c| c.is_finite() && *c > 0.0)
+        .fold(0.0, f64::max)
 }
 
 /// The chrome rect, optionally extended for the Teleport panel.
@@ -524,6 +561,26 @@ mod tests {
         assert_eq!(downloads_popover_h(2, 2) - plain, 2.0 * DL_ROW_ERR_H);
         // The empty state ignores error rows (there are no rows).
         assert_eq!(downloads_popover_h(0, 3), downloads_popover_h(0, 0));
+    }
+
+    #[test]
+    fn max_extra_claim_prices_simultaneous_overlays() {
+        // Permission + help: help is taller and must win
+        // even though permission is checked first.
+        assert_eq!(max_extra_claim(&[permission_h(), help_h()]), help_h());
+        // Find + shell notice, menu + permission.
+        assert_eq!(
+            max_extra_claim(&[find_bar_h(), shell_notice_h()]),
+            shell_notice_h()
+        );
+        let menu = ctx_menu_extra(300.0, 200.0);
+        assert_eq!(max_extra_claim(&[menu, permission_h()]), menu);
+        // No claims / junk claims = plain tiling.
+        assert_eq!(max_extra_claim(&[]), 0.0);
+        assert_eq!(max_extra_claim(&[0.0, -5.0, f64::NAN]), 0.0);
+        // The update pill prices at shell-notice height,
+        // strictly above the one-line toast claim.
+        assert!(shell_notice_h() > downloads_toast_h());
     }
 
     #[test]

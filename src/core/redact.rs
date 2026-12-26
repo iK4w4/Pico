@@ -87,11 +87,19 @@ fn is_valid_scheme(s: &str) -> bool {
 fn scrub_path(path: &str) -> String {
     let mut out = String::with_capacity(path.len());
     let mut prev_was_root_marker = false;
+    let mut prev_seg = "";
+    let mut prev_prev_seg = "";
     for (i, seg) in path.split('/').enumerate() {
         if i > 0 {
             out.push('/');
         }
-        if prev_was_root_marker && !seg.is_empty() {
+        // Pico's token shapes: `/r/<token>/…`,
+        // `/__pico/events/<token>` and
+        // `/__pico/reload.js/<token>` — the segment after
+        // the marker is a root token, never log material.
+        let after_token_marker = prev_was_root_marker
+            || (prev_prev_seg == "__pico" && matches!(prev_seg, "events" | "reload.js"));
+        if after_token_marker && !seg.is_empty() {
             out.push('\u{2026}');
         } else if let Some((name, _)) = seg.split_once(';') {
             out.push_str(name);
@@ -110,6 +118,8 @@ fn scrub_path(path: &str) -> String {
             out.push_str(seg);
         }
         prev_was_root_marker = seg == "r";
+        prev_prev_seg = prev_seg;
+        prev_seg = seg;
     }
     out
 }
@@ -208,7 +218,14 @@ pub fn redact_free_text(text: &str) -> String {
         } else if lower.starts_with("cookie:") || lower.starts_with("set-cookie:") {
             out.push_str(&token[..token.find(':').unwrap_or(token.len()) + 1]);
             hide_next = true;
-        } else if token.contains("://") || token.contains('?') && token.contains('=') {
+        } else if token.contains("://")
+            || token.contains('?') && token.contains('=')
+            // A bare token-bearing path in free text (an
+            // error string naming the events endpoint)
+            // carries no scheme or query to catch it.
+            || token.contains("/__pico/")
+            || token.contains("/r/")
+        {
             out.push_str(&redact_url(token));
         } else {
             out.push_str(token);
@@ -322,6 +339,24 @@ mod tests {
         assert!(!out.contains("SECRETTOKEN"), "{out}");
         let out = redact_free_text("Cookie: session=SECRETVALUE");
         assert!(!out.contains("SECRETVALUE"), "{out}");
+    }
+
+    #[test]
+    fn pico_events_and_reload_tokens_never_survive() {
+        let out = redact_url("http://127.0.0.1:9/__pico/events/987654321");
+        assert_eq!(out, "http://127.0.0.1:9/__pico/events/\u{2026}");
+        let out = redact_url("http://127.0.0.1:9/__pico/reload.js/987654321");
+        assert!(!out.contains("987654321"), "{out}");
+        // Bare paths in free text are caught too.
+        let out = redact_free_text("GET /__pico/events/987654321 failed");
+        assert!(!out.contains("987654321"), "{out}");
+        let out = redact_free_text("serving /r/987654321/index.html now");
+        assert!(!out.contains("987654321"), "{out}");
+        // Ordinary lookalikes keep their segments.
+        assert_eq!(
+            redact_url("https://ex.test/events/2026/schedule"),
+            "https://ex.test/events/2026/schedule"
+        );
     }
 
     #[test]

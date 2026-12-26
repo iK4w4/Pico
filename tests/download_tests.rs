@@ -1458,15 +1458,15 @@ fn load_tasks_dedupes_ids_and_names_and_parks_queued_tasks() {
     let mut a = task(Some(10), plan_segments(10, 1));
     a.id = 21;
     a.status = TaskStatus::Queued;
-    write("a.json", &a);
+    write("21.json", &a);
     let mut b = task(Some(10), plan_segments(10, 1));
-    b.id = 21; // same id, different file
+    b.id = 21; // same id under a non-canonical stem: quarantined
     b.file_name = "other.mkv".to_string();
     write("b.json", &b);
     let mut c = task(Some(10), plan_segments(10, 1));
     c.id = 22;
     c.file_name = a.file_name; // same name as task 21
-    write("c.json", &c);
+    write("22.json", &c);
     let loaded = load_tasks(&dir);
     assert_eq!(loaded.len(), 2, "the duplicate id is dropped: {loaded:?}");
     let t21 = loaded.iter().find(|t| t.id == 21).expect("task 21");
@@ -3020,6 +3020,51 @@ fn load_tasks_quarantines_corrupt_files() {
         "oversized file quarantined"
     );
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn load_tasks_quarantines_noncanonical_id_stems() {
+    // Only the exact decimal stem loads: `foo.json`,
+    // `007.json` and `+7.json` carrying id 7 used to load
+    // on the embedded id, and delete_task_file (which
+    // removes `7.json`) could never remove them — the
+    // task resurrected after every delete.
+    let dir = tmp("stem-mismatch");
+    let good = task(Some(10), plan_segments(10, 1)); // id 7
+    save_task(&dir, &good).expect("save good");
+    let text = fs::read_to_string(dir.join("7.json")).expect("read saved");
+    for name in ["foo.json", "007.json", "+7.json"] {
+        fs::write(dir.join(name), &text).expect("write alias");
+    }
+    let loaded = load_tasks(&dir);
+    assert_eq!(loaded.len(), 1, "only the canonical 7.json loads");
+    assert_eq!(loaded[0].id, 7);
+    for name in ["foo.json", "007.json", "+7.json"] {
+        assert!(!dir.join(name).exists(), "{name} left the load path");
+        assert!(
+            dir.join(format!("{name}.corrupt")).exists(),
+            "{name} quarantined"
+        );
+    }
+    // And after deleting the real record nothing resurrects.
+    delete_task_file(&dir, 7);
+    assert!(load_tasks(&dir).is_empty(), "no resurrection after delete");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sanitized_clears_cookies_when_complete() {
+    // A completed task never fetches again; its cookies
+    // are credential residue and must not persist. A
+    // paused task keeps them for resume.
+    let mut t = task(Some(10), plan_segments(10, 1));
+    t.status = TaskStatus::Complete;
+    t.cookies = vec![cookie("sid", "example.com", false, false)];
+    assert!(t.sanitized().expect("ok").cookies.is_empty());
+    let mut t = task(Some(10), plan_segments(10, 1));
+    t.status = TaskStatus::Paused;
+    t.cookies = vec![cookie("sid", "example.com", false, false)];
+    assert_eq!(t.sanitized().expect("ok").cookies.len(), 1);
 }
 
 #[test]

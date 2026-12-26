@@ -35,7 +35,7 @@ body { min-height: 100vh; }
   padding: 0 14px; color: var(--text); font: inherit; font-size: 13px;
   min-width: 160px; user-select: text;
 }
-#dl-search:focus-visible { box-shadow: var(--neu-inset), var(--neu-focus-ring), var(--neu-focus), var(--glow); }
+#dl-search:focus-visible { box-shadow: var(--neu-inset), var(--neu-focus-ring), var(--neu-focus), var(--glow) !important; }
 #dl-chips { display: inline-flex; gap: 6px; flex-wrap: wrap; }
 .dl-chip {
   padding: 6px 12px; border-radius: var(--r-pill); font-size: 12px; font-weight: 650;
@@ -53,7 +53,7 @@ body { min-height: 100vh; }
   padding: 0 12px; color: var(--text); font: inherit; font-size: 13px;
   min-width: 0; user-select: text;
 }
-#dl-add-url:focus-visible { box-shadow: var(--neu-inset), var(--neu-focus-ring), var(--neu-focus), var(--glow); }
+#dl-add-url:focus-visible { box-shadow: var(--neu-inset), var(--neu-focus-ring), var(--neu-focus), var(--glow) !important; }
 .dl-btn {
   display: inline-flex; align-items: center; justify-content: center;
   min-height: 34px; padding: 6px 14px; border-radius: var(--r-md);
@@ -99,7 +99,7 @@ body { min-height: 100vh; }
   transition: box-shadow 120ms ease;
 }
 .dl-settings select:hover { box-shadow: var(--neu-raised-sm), var(--glow); }
-.dl-settings select:focus-visible { box-shadow: var(--neu-focus-ring); }
+.dl-settings select:focus-visible { box-shadow: var(--neu-focus-ring) !important; }
 .dl-settings select:disabled {
   color: var(--faint); box-shadow: var(--neu-pressed); cursor: default;
 }
@@ -203,7 +203,7 @@ body { min-height: 100vh; }
   padding: 0 14px; color: var(--text); font: inherit; font-size: 12.5px;
   min-width: 0; user-select: text;
 }
-.dlp-refresh input:focus-visible { box-shadow: var(--neu-inset), var(--neu-focus-ring), var(--neu-focus), var(--glow); }
+.dlp-refresh input:focus-visible { box-shadow: var(--neu-inset), var(--neu-focus-ring), var(--neu-focus), var(--glow) !important; }
 
 .empty {
   border-radius: var(--r-xl); padding: 28px 24px; text-align: center; color: var(--faint);

@@ -417,7 +417,26 @@ impl App {
             }
         }
         while visibility::graveyard_over_cap(self.graveyard.len()) {
-            let Some(pos) = self.graveyard.iter().position(|d| !d.tab.hwnd_shown) else {
+            // Hidden entries first (cannot flash). If
+            // every entry is still shown, the OLDEST shown
+            // cover goes — never the newest, which is the
+            // live presentation cover — after the
+            // mute/stop it already got at close time.
+            // Rapid closes inside one gate window are the
+            // only way here; without this, shown covers
+            // accumulated without bound.
+            let pos = self
+                .graveyard
+                .iter()
+                .position(|d| !d.tab.hwnd_shown)
+                .or_else(|| {
+                    let last = self.graveyard.len().saturating_sub(1);
+                    self.graveyard
+                        .iter()
+                        .position(|d| d.tab.hwnd_shown)
+                        .filter(|&p| p < last)
+                });
+            let Some(pos) = pos else {
                 break;
             };
             let d = self.graveyard.remove(pos);

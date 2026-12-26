@@ -110,15 +110,17 @@ pub const PICO_BROWSER_ARGS_POWER_SAVING: &str = "--disable-features=msWebOOUI,m
 /// after a failed first start. Every WebView in the
 /// launch must use the same composed string.
 pub fn browser_args(force_high_performance: bool, software_rendering: bool) -> String {
-    let base = if force_high_performance {
-        PICO_BROWSER_ARGS
-    } else {
-        PICO_BROWSER_ARGS_POWER_SAVING
-    };
+    // Software rendering wins outright: `--disable-gpu`
+    // beside the force-high-performance pair is a
+    // contradiction the runtime resolves unpredictably,
+    // so the force flags are dropped, not just outvoted.
     if software_rendering {
-        format!("{base} --disable-gpu")
+        return format!("{PICO_BROWSER_ARGS_POWER_SAVING} --disable-gpu");
+    }
+    if force_high_performance {
+        PICO_BROWSER_ARGS.to_string()
     } else {
-        base.to_string()
+        PICO_BROWSER_ARGS_POWER_SAVING.to_string()
     }
 }
 
@@ -313,6 +315,22 @@ mod tests {
         );
         assert!(!ua.contains("Edg/"));
         assert!(!ua.contains("Pico"));
+    }
+
+    #[test]
+    fn software_rendering_drops_the_force_gpu_flags() {
+        for force in [true, false] {
+            let args = browser_args(force, true);
+            assert!(args.contains("--disable-gpu"), "{args}");
+            assert!(!args.contains("force-high-performance"), "{args}");
+            assert!(!args.contains("force_high_performance"), "{args}");
+        }
+        let args = browser_args(true, false);
+        assert!(args.contains("--force-high-performance-gpu"), "{args}");
+        assert!(!args.contains("--disable-gpu"), "{args}");
+        let args = browser_args(false, false);
+        assert!(!args.contains("force"), "{args}");
+        assert!(!args.contains("--disable-gpu"), "{args}");
     }
 
     #[test]

@@ -128,20 +128,28 @@ fn shield_synthetic_flag_lists_match_pristine_golden() {
         }
     }
     assert_eq!(out, SYNTH_GOLDEN);
+    // Cosmetic runtime goldens refreshed 2026-12-26: parent-
+    // domain selectors now concatenate and generichide/
+    // elemhide scopes ship (include, exclude) pairs, so the
+    // script grew; decision golden above is unchanged.
+    // Refreshed again for the ge-channel fix: the
+    // `~foo.example,bar.example##.adbox` exclusion now rides
+    // ge (foo.example: [.adbox]) because .adbox survives in
+    // a specific set — +25 bytes at every budget.
     for (budget, len, data_hash, hosts) in [
         (
             344_000usize,
-            2991usize,
-            11_027_238_329_461_350_098u64,
+            3545usize,
+            16_977_499_576_721_930_124u64,
             3usize,
         ),
-        (1_000, 2928, 5_748_750_442_745_851_440, 1),
-        (0, 2928, 5_748_750_442_745_851_440, 1),
+        (1_000, 3482, 5_737_023_811_911_716_982, 1),
+        (0, 3482, 5_737_023_811_911_716_982, 1),
     ] {
         let (script, got_hosts, generic) = synth.build_cosmetic_script(budget);
         assert_eq!(script.len(), len, "budget {budget}");
         let (runtime, data) = script_digests(&script);
-        assert_eq!(runtime, 11_726_056_296_211_503_932, "budget {budget}");
+        assert_eq!(runtime, 8_670_559_267_429_028_970, "budget {budget}");
         assert_eq!(data, data_hash, "budget {budget}");
         assert_eq!(got_hosts, hosts, "budget {budget}");
         assert_eq!(generic, 1, "budget {budget}");
