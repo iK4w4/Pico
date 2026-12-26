@@ -2,7 +2,7 @@
   <img src="pico-icon.png" width="120" alt="Pico icon">
 </p>
 
-<h1 align="center">Pico</h1>
+<h1 align="center">Pico — Lightweight Portable Web Browser for Windows</h1>
 
 <p align="center">
   A tiny browser for Windows that fits in a single file — nothing to install.<br>
