@@ -587,6 +587,13 @@ pub struct Coordinator<B: DlBackend> {
     notice_seq: u64,
     notice: Option<Notice>,
     failed_unseen: u32,
+    /// Ids behind `failed_unseen`: a bare counter went
+    /// stale when an unseen failure was deleted/cleared
+    /// (or resumed) before the page was visited — the card
+    /// kept reporting a failure that no longer exists.
+    /// The set is pruned against live views on every
+    /// backend change and the counter re-derived from it.
+    unseen_failed_ids: HashSet<u64>,
     prev_views: Vec<DlTaskView>,
     prev_version: u64,
     /// Seeded `true` by `Coordinator::new`: the
@@ -620,6 +627,7 @@ impl<B: DlBackend> Coordinator<B> {
         let prev_views = backend.views();
         let prev_version = backend.version();
         let seen_ids: HashSet<u64> = prev_views.iter().map(|v| v.id).collect();
+        let settings = normalize_settings(settings);
         Self {
             backend,
             settings,
@@ -628,6 +636,7 @@ impl<B: DlBackend> Coordinator<B> {
             notice_seq: 0,
             notice: None,
             failed_unseen: 0,
+            unseen_failed_ids: HashSet::new(),
             prev_views,
             prev_version,
             started: true,
@@ -724,6 +733,29 @@ impl<B: DlBackend> Coordinator<B> {
     ) -> (u64, Vec<DlEffect>) {
         let token = self.next_token;
         self.next_token = self.next_token.saturating_add(1).max(1);
+        // Landed records exist only to swallow one
+        // navigation Finished; a context-menu capture's
+        // finish may never match, so without a bound they
+        // accumulate for the tab's whole lifetime. Keep the
+        // newest 128; dropping an old one only loses its
+        // swallow, never a task or a fate.
+        loop {
+            let landed: Vec<u64> = self
+                .captures
+                .values()
+                .filter(|c| c.phase == CapturePhase::Landed)
+                .map(|c| c.token)
+                .collect();
+            if landed.len() <= 128 {
+                break;
+            }
+            match landed.iter().min() {
+                Some(oldest) => {
+                    self.captures.remove(oldest);
+                }
+                None => break,
+            }
+        }
         // The decision is NOT widened anywhere else: the live
         // URL is never added, so a non-navigation capture
         // (context menu, live = the page being read) still
@@ -1054,7 +1086,7 @@ impl<B: DlBackend> Coordinator<B> {
                             None => first_sight,
                         };
                         if newly_final {
-                            self.failed_unseen = self.failed_unseen.saturating_add(1);
+                            self.unseen_failed_ids.insert(view.id);
                             if failed_pick.is_none() {
                                 failed_pick = Some(view);
                             }
@@ -1063,6 +1095,15 @@ impl<B: DlBackend> Coordinator<B> {
                     _ => {}
                 }
             }
+            // Prune unseen failures that are gone or no
+            // longer final-failed (deleted, cleared, resumed
+            // by another surface) and re-derive the counter.
+            self.unseen_failed_ids.retain(|id| {
+                views
+                    .iter()
+                    .any(|v| v.id == *id && v.status == TaskStatus::Failed && !v.retry_pending)
+            });
+            self.failed_unseen = u32::try_from(self.unseen_failed_ids.len()).unwrap_or(u32::MAX);
             if let Some(view) = failed_pick {
                 self.set_notice(NoticeKind::Failed, view.name.clone(), view.error.clone());
             } else if let Some(view) = finished_pick {
@@ -1115,6 +1156,7 @@ impl<B: DlBackend> Coordinator<B> {
         let retired = self.retire_notice();
         if self.failed_unseen > 0 {
             self.failed_unseen = 0;
+            self.unseen_failed_ids.clear();
             vec![DlEffect::PushChrome]
         } else if retired {
             vec![DlEffect::PushChrome]
@@ -1211,16 +1253,26 @@ impl<B: DlBackend> Coordinator<B> {
                 pushes()
             }
             DlCommand::SetDefaultConnections(n) => {
+                let n = normalize_settings(DlSettings {
+                    default_connections: n,
+                    ..self.settings
+                })
+                .default_connections;
                 self.backend.set_default_connections(n);
                 self.settings.default_connections = n;
                 persist_then_pushes(self.settings)
             }
             DlCommand::SetMaxConcurrent(n) => {
+                let n = n.clamp(1, 5);
                 self.backend.set_max_concurrent(n);
                 self.settings.max_concurrent = n;
                 persist_then_pushes(self.settings)
             }
             DlCommand::SetSpeedLimitKbps(kbps) => {
+                // 0 is off, never a stored Some(0) the
+                // manager and the mirror would spell
+                // differently; the cap matches dlcmd.
+                let kbps = kbps.filter(|k| *k > 0).map(|k| k.min(1_000_000));
                 self.backend.set_speed_limit(kbps);
                 self.settings.speed_limit_kbps = kbps;
                 persist_then_pushes(self.settings)
@@ -1311,6 +1363,29 @@ impl<B: DlBackend> Coordinator<B> {
                 }
             }
         }
+    }
+}
+
+/// Settings as the manager actually applies them, so the
+/// mirror (and the persisted copy) can never disagree with
+/// the backend: default connections 0 means the core
+/// default, counts clamp to their ranges, a 0 speed limit
+/// is off.
+fn normalize_settings(settings: DlSettings) -> DlSettings {
+    DlSettings {
+        default_connections: if settings.default_connections == 0 {
+            crate::core::download::DEFAULT_CONNECTIONS
+        } else {
+            settings.default_connections.clamp(
+                crate::core::download::MIN_CONNECTIONS,
+                crate::core::download::MAX_CONNECTIONS,
+            )
+        },
+        max_concurrent: settings.max_concurrent.clamp(1, 5),
+        speed_limit_kbps: settings
+            .speed_limit_kbps
+            .filter(|k| *k > 0)
+            .map(|k| k.min(1_000_000)),
     }
 }
 
@@ -1718,6 +1793,125 @@ mod tests {
             eta_secs: None,
             foreign: false,
         }
+    }
+
+    struct FakeBackend {
+        views: std::cell::RefCell<Vec<DlTaskView>>,
+    }
+    impl DlBackend for FakeBackend {
+        fn add(
+            &self,
+            _u: &str,
+            _s: Option<&str>,
+            _c: Vec<CookiePair>,
+            _n: u32,
+            _r: Option<String>,
+        ) -> Option<u64> {
+            None
+        }
+        fn add_failed(&self, _u: &str, _s: Option<&str>, _r: &str) -> Option<u64> {
+            None
+        }
+        fn pause(&self, _id: u64) {}
+        fn resume(&self, _id: u64) {}
+        fn cancel(&self, _id: u64) {}
+        fn restart(&self, _id: u64) {}
+        fn refresh_link(&self, _id: u64, _u: &str) {}
+        fn remove(&self, _id: u64) {}
+        fn delete_file(&self, _id: u64) {}
+        fn clear_completed(&self) {}
+        fn clear_all(&self) {}
+        fn set_connections(&self, _id: u64, _n: u32) {}
+        fn set_default_connections(&self, _n: u32) {}
+        fn set_max_concurrent(&self, _n: u32) {}
+        fn set_speed_limit(&self, _k: Option<u64>) {}
+        fn views(&self) -> Vec<DlTaskView> {
+            self.views.borrow().clone()
+        }
+        fn version(&self) -> u64 {
+            0
+        }
+        fn active_count(&self) -> usize {
+            0
+        }
+        fn failed_count(&self) -> usize {
+            0
+        }
+        fn name_of(&self, _id: u64) -> Option<String> {
+            None
+        }
+        fn completed_path(&self, _id: u64) -> Option<PathBuf> {
+            None
+        }
+        fn downloads_dir(&self) -> PathBuf {
+            PathBuf::from("/tmp")
+        }
+    }
+
+    #[test]
+    fn unseen_failed_prunes_when_task_deleted() {
+        let settings = DlSettings {
+            default_connections: 0,
+            max_concurrent: 99,
+            speed_limit_kbps: Some(0),
+        };
+        let backend = FakeBackend {
+            views: std::cell::RefCell::new(vec![card_task(
+                "a.bin",
+                TaskStatus::Downloading,
+                1,
+                None,
+            )]),
+        };
+        let mut coord = Coordinator::new(backend, settings);
+        // Settings normalized to what the manager applies.
+        assert_eq!(coord.settings().default_connections, 8);
+        assert_eq!(coord.settings().max_concurrent, 5);
+        assert_eq!(coord.settings().speed_limit_kbps, None);
+        coord.backend.views.borrow_mut()[0].status = TaskStatus::Failed;
+        coord.backend_changed();
+        assert_eq!(coord.snapshot().failed_unseen, 1);
+        // Deleted before the page visit: no stale unseen.
+        coord.backend.views.borrow_mut().clear();
+        coord.backend_changed();
+        assert_eq!(coord.snapshot().failed_unseen, 0);
+        assert_eq!(coord.snapshot().card.state, "empty");
+    }
+
+    #[test]
+    fn landed_captures_are_bounded() {
+        let backend = FakeBackend {
+            views: std::cell::RefCell::new(Vec::new()),
+        };
+        let mut coord = Coordinator::new(
+            backend,
+            DlSettings {
+                default_connections: 8,
+                max_concurrent: 3,
+                speed_limit_kbps: None,
+            },
+        );
+        for _ in 0..140 {
+            coord.capture_started(
+                1,
+                String::new(),
+                String::new(),
+                None,
+                facts(
+                    FILE,
+                    Some(PAGE),
+                    Some(OLDER),
+                    CaptureOrigin::User,
+                    false,
+                    false,
+                ),
+            );
+        }
+        assert!(
+            coord.captures.len() <= 129,
+            "landed captures bounded: {}",
+            coord.captures.len()
+        );
     }
 
     #[test]

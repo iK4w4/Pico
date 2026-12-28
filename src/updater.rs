@@ -354,7 +354,13 @@ fn github_headers() -> Vec<(String, String)> {
 fn status_error(status: u16, retry_after: Option<&str>) -> String {
     match status {
         404 => "no GitHub release found yet".into(),
-        403 | 429 => match retry_after {
+        // Only a plain delay-seconds value is echoed: the
+        // header is server-controlled text and must not be
+        // interpolated into a user-facing (and logged)
+        // message verbatim.
+        403 | 429 => match retry_after.filter(|v| {
+            !v.is_empty() && v.len() <= 10 && v.bytes().all(|b| b.is_ascii_digit())
+        }) {
             Some(secs) => format!(
                 "GitHub is rate-limiting update checks (HTTP {status}); try again in about {secs} seconds"
             ),
@@ -430,10 +436,12 @@ fn prepare_staging_dir(dir: &Path) -> Result<(), String> {
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            // Sweep only our own pid's leftovers, or files
-            // plainly abandoned (>24h): another Pico copy may
-            // have a staged exe here it is about to install,
-            // and deleting it would break that install.
+            // Sweep only files plainly abandoned (>24h):
+            // another Pico copy — or this same process, from
+            // an earlier download_and_stage awaiting its
+            // install click — may have a staged exe here it
+            // is about to install, and deleting it would
+            // break that install.
             let Some(owner) = name
                 .strip_prefix("Pico-new-")
                 .and_then(|rest| rest.split('-').next())
@@ -442,18 +450,33 @@ fn prepare_staging_dir(dir: &Path) -> Result<(), String> {
             else {
                 continue;
             };
+            // This process's own staged exe is never
+            // swept, however long it has awaited its
+            // install click: deleting it would break the
+            // install this very process is about to run.
+            if owner == std::process::id() {
+                continue;
+            }
             let abandoned = entry
                 .metadata()
                 .and_then(|m| m.modified())
                 .ok()
                 .and_then(|t| t.elapsed().ok())
                 .is_some_and(|age| age.as_secs() > 24 * 60 * 60);
-            if owner == std::process::id() || abandoned {
+            if abandoned {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
     }
-    let probe = dir.join(format!(".write-probe-{}", std::process::id()));
+    static PROBE_COUNTER: AtomicU64 = AtomicU64::new(0);
+    // Unique per call: a probe leftover from a crashed run
+    // (or a reused pid) must not make a writable folder
+    // look unwritable through create_new.
+    let probe = dir.join(format!(
+        ".write-probe-{}-{}",
+        std::process::id(),
+        PROBE_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
     let written = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -838,11 +861,13 @@ pub fn launch_gate() -> LaunchGate {
     let journal = match read_journal_state() {
         JournalRead::Missing => return LaunchGate::Run,
         JournalRead::Corrupt => {
-            let _ = quarantine_journal(&journal_path());
+            let quarantined = quarantine_journal(&journal_path());
             if kind.managed() {
-                crate::log::info(
-                    "update: managed install — unreadable update record quarantined in the data folder; nothing beside the exe was swapped or deleted",
-                );
+                crate::log::info(if quarantined {
+                    "update: managed install — unreadable update record quarantined in the data folder; nothing beside the exe was swapped or deleted"
+                } else {
+                    "update: managed install — unreadable update record could not be quarantined; nothing beside the exe was swapped or deleted"
+                });
             }
             return LaunchGate::Run;
         }
@@ -1145,4 +1170,72 @@ pub fn relaunch(exe: &Path) -> Result<(), String> {
         .spawn()
         .map(|_| ())
         .map_err(|e| format!("could not reopen Pico: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_error_echoes_only_numeric_retry_after() {
+        assert!(status_error(429, Some("60")).contains("about 60 seconds"));
+        let hostile = status_error(429, Some("60 seconds\r\nforged log line"));
+        assert!(!hostile.contains("forged"), "{hostile}");
+        assert!(hostile.contains("try again later"), "{hostile}");
+        assert!(status_error(403, None).contains("try again later"));
+        assert_eq!(status_error(404, None), "no GitHub release found yet");
+    }
+
+    #[test]
+    fn prepare_staging_keeps_this_processs_staged_exe() {
+        let dir = std::env::temp_dir().join(format!("pico-updater-staging-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("staging dir");
+        let staged = dir.join(format!("Pico-new-{}-0.exe", std::process::id()));
+        std::fs::write(&staged, b"staged").expect("staged exe");
+        // A leftover probe from a crashed run with this pid.
+        std::fs::write(
+            dir.join(format!(".write-probe-{}", std::process::id())),
+            b"leftover",
+        )
+        .expect("probe leftover");
+        prepare_staging_dir(&dir).expect("writable staging dir");
+        assert!(staged.exists(), "own staged exe survives prepare");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prepare_staging_sweeps_only_foreign_abandoned_exes() {
+        let dir =
+            std::env::temp_dir().join(format!("pico-updater-staging-sweep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("staging dir");
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(25 * 60 * 60);
+        let age = |p: &Path| {
+            std::fs::File::options()
+                .write(true)
+                .open(p)
+                .expect("open for aging")
+                .set_modified(old)
+                .expect("age file");
+        };
+        // This process's staged exe, awaiting its install
+        // click for over a day: still ours, never swept.
+        let own = dir.join(format!("Pico-new-{}-0.exe", std::process::id()));
+        std::fs::write(&own, b"staged").expect("own staged");
+        age(&own);
+        // Another process's abandoned staged exe: swept.
+        let foreign = dir.join("Pico-new-424242-0.exe");
+        std::fs::write(&foreign, b"staged").expect("foreign staged");
+        age(&foreign);
+        // A fresh foreign staged exe may be about to
+        // install: kept.
+        let fresh = dir.join("Pico-new-424243-0.exe");
+        std::fs::write(&fresh, b"staged").expect("fresh staged");
+        prepare_staging_dir(&dir).expect("writable staging dir");
+        assert!(own.exists(), "own staged exe survives however old");
+        assert!(!foreign.exists(), "foreign abandoned exe is swept");
+        assert!(fresh.exists(), "fresh foreign staged exe is kept");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

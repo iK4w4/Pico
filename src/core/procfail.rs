@@ -113,12 +113,18 @@ pub fn consumes_budget(kind: ProcKind) -> bool {
 ///   the user instead of leaving a dead shell silently.
 /// - Renderer / frame-renderer exit: reload, while budget
 ///   remains (WebView2 already spawned a replacement
-///   renderer on an error page).
+///   renderer on an error page). A budget-spent TAB stays
+///   LogOnly (marked; manual reload works — its
+///   controller is alive), but a budget-spent CHROME is
+///   a dead shell with no manual reload: it escalates,
+///   exactly like a budget-spent browser exit.
 /// - Renderer unresponsive: the event repeats every few
 ///   seconds on its own, so patience is the first policy —
 ///   log the first two strikes in the window, reload on
 ///   the third, log after that (the reload consumed the
-///   budget the same way).
+///   budget the same way). A chrome still unresponsive
+///   after that reload escalates instead of sitting
+///   frozen with no signal.
 /// - Anything else: the runtime recreates those processes
 ///   itself; diagnostics only.
 pub fn recovery(kind: ProcKind, is_chrome: bool, attempts: u32) -> ProcRecovery {
@@ -135,7 +141,9 @@ pub fn recovery(kind: ProcKind, is_chrome: bool, attempts: u32) -> ProcRecovery 
             }
         }
         ProcKind::RenderExited | ProcKind::FrameRenderExited => {
-            if attempts >= RECOVERY_BUDGET {
+            if attempts >= RECOVERY_BUDGET && is_chrome {
+                ProcRecovery::EscalateChrome
+            } else if attempts >= RECOVERY_BUDGET {
                 ProcRecovery::LogOnly
             } else {
                 ProcRecovery::ReloadView
@@ -144,12 +152,27 @@ pub fn recovery(kind: ProcKind, is_chrome: bool, attempts: u32) -> ProcRecovery 
         ProcKind::RenderUnresponsive => {
             if attempts == RECOVERY_BUDGET {
                 ProcRecovery::ReloadView
+            } else if is_chrome && attempts > RECOVERY_BUDGET {
+                ProcRecovery::EscalateChrome
             } else {
                 ProcRecovery::LogOnly
             }
         }
         ProcKind::Other => ProcRecovery::LogOnly,
     }
+}
+
+/// Must a failure of this kind discard the parked
+/// spare? Only failures that actually kill or hang its
+/// renderer/browser: a GPU, utility or other
+/// auto-recreated process exit (kind `Other`) leaves
+/// the spare's painted start page intact, and
+/// discarding + re-warming on every such event churns
+/// views for nothing — a GPU crash loop would spin the
+/// pool. `Other` is diagnostics-only for the spare
+/// exactly as for every other view.
+pub fn spare_must_discard(kind: ProcKind) -> bool {
+    !matches!(kind, ProcKind::Other)
 }
 
 /// What a MANUAL reload (toolbar / F5 / tab menu — the
@@ -175,10 +198,16 @@ mod tests {
         assert_eq!(classify(1), ProcKind::RenderExited);
         assert_eq!(classify(2), ProcKind::RenderUnresponsive);
         assert_eq!(classify(3), ProcKind::FrameRenderExited);
-        // Utility (4), GPU (5) and anything newer or
-        // negative is diagnostics-only.
+        // Utility (4), sandbox helper (5), GPU (6),
+        // PPAPI plugin (7), PPAPI broker (8), unknown
+        // (9) — and anything newer or negative — is
+        // diagnostics-only.
         assert_eq!(classify(4), ProcKind::Other);
         assert_eq!(classify(5), ProcKind::Other);
+        assert_eq!(classify(6), ProcKind::Other);
+        assert_eq!(classify(7), ProcKind::Other);
+        assert_eq!(classify(8), ProcKind::Other);
+        assert_eq!(classify(9), ProcKind::Other);
         assert_eq!(classify(99), ProcKind::Other);
         assert_eq!(classify(-1), ProcKind::Other);
     }
@@ -217,11 +246,18 @@ mod tests {
             recovery(ProcKind::BrowserExited, false, RECOVERY_BUDGET),
             ProcRecovery::LogOnly
         );
-        // Renderer kinds never escalate, chrome included:
-        // their controller is alive.
+        // A budget-spent chrome RENDERER exit escalates
+        // too: the controller is alive but the shell's
+        // page is an error page and the chrome has no
+        // manual reload — LogOnly there is the same
+        // silent dead shell.
         assert_eq!(
             recovery(ProcKind::RenderExited, true, RECOVERY_BUDGET),
-            ProcRecovery::LogOnly
+            ProcRecovery::EscalateChrome
+        );
+        assert_eq!(
+            recovery(ProcKind::FrameRenderExited, true, RECOVERY_BUDGET),
+            ProcRecovery::EscalateChrome
         );
     }
 
@@ -275,6 +311,42 @@ mod tests {
         assert!(consumes_budget(ProcKind::RenderExited));
         assert!(consumes_budget(ProcKind::FrameRenderExited));
         assert!(consumes_budget(ProcKind::RenderUnresponsive));
+    }
+
+    #[test]
+    fn chrome_still_unresponsive_after_the_reload_escalates() {
+        // Strikes 1-2 log, strike 3 reloads, a chrome
+        // still frozen after that escalates; a tab in
+        // the same state stays LogOnly (the user can
+        // close or reload it by hand).
+        assert_eq!(
+            recovery(ProcKind::RenderUnresponsive, true, RECOVERY_BUDGET),
+            ProcRecovery::ReloadView
+        );
+        assert_eq!(
+            recovery(ProcKind::RenderUnresponsive, true, RECOVERY_BUDGET + 1),
+            ProcRecovery::EscalateChrome
+        );
+        assert_eq!(
+            recovery(ProcKind::RenderUnresponsive, false, RECOVERY_BUDGET + 1),
+            ProcRecovery::LogOnly
+        );
+    }
+
+    #[test]
+    fn spare_survives_auto_recreated_process_exits() {
+        // GPU (6) / utility (4) exits are recreated by
+        // the runtime; the parked spare keeps its
+        // painted start page and is NOT discarded.
+        assert!(!spare_must_discard(classify(6)));
+        assert!(!spare_must_discard(classify(4)));
+        assert!(!spare_must_discard(ProcKind::Other));
+        // Browser/renderer death and a hung renderer do
+        // discard it — a dead spare is never adopted.
+        assert!(spare_must_discard(ProcKind::BrowserExited));
+        assert!(spare_must_discard(ProcKind::RenderExited));
+        assert!(spare_must_discard(ProcKind::FrameRenderExited));
+        assert!(spare_must_discard(ProcKind::RenderUnresponsive));
     }
 
     #[test]

@@ -81,6 +81,54 @@ fn is_valid_scheme(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
 }
 
+/// Is this segment JWT-shaped (`eyJ….….…`)? The same
+/// strict shape the secret screen uses.
+fn is_jwt_segment(seg: &str) -> bool {
+    let mut parts = seg.split('.');
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(h), Some(m), Some(sig), None) => {
+            h.starts_with("eyJ")
+                && h.len() >= 10
+                && m.len() >= 4
+                && (sig.is_empty() || sig.len() >= 8)
+                && [h, m, sig].iter().all(|p| {
+                    p.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                })
+        }
+        _ => false,
+    }
+}
+
+/// Long mixed-case/digit segment: token-shaped, not a slug.
+fn is_opaque_segment(seg: &str) -> bool {
+    seg.len() >= 16
+        && seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~'))
+        && seg.bytes().any(|b| b.is_ascii_digit())
+        && seg.bytes().any(|b| b.is_ascii_uppercase())
+        && seg.bytes().any(|b| b.is_ascii_lowercase())
+}
+
+const PATH_SECRET_KEYWORDS: &[&str] = &[
+    "reset",
+    "invite",
+    "invitation",
+    "token",
+    "verify",
+    "confirm",
+    "confirmation",
+    "activate",
+    "recover",
+    "recovery",
+    "auth",
+    "magic",
+    "magiclink",
+    "verifyemail",
+    "password",
+];
+
 /// Hide credential shapes that ride in a path: Pico's
 /// server root token (`/r/<token>/…` → `/r/…/…`) and
 /// matrix-parameter values (`;name=value` → `;name=…`).
@@ -99,7 +147,16 @@ fn scrub_path(path: &str) -> String {
         // the marker is a root token, never log material.
         let after_token_marker = prev_was_root_marker
             || (prev_prev_seg == "__pico" && matches!(prev_seg, "events" | "reload.js"));
+        let seg_name = seg.split(';').next().unwrap_or(seg);
+        let after_keyword = PATH_SECRET_KEYWORDS
+            .iter()
+            .any(|k| prev_seg.eq_ignore_ascii_case(k));
         if after_token_marker && !seg.is_empty() {
+            out.push('\u{2026}');
+        } else if is_jwt_segment(seg_name) || (after_keyword && is_opaque_segment(seg_name)) {
+            // A bearer token riding in the path itself
+            // (`/reset/<token>`, a bare JWT segment): the
+            // keyword stays for recognition, the value goes.
             out.push('\u{2026}');
         } else if let Some((name, _)) = seg.split_once(';') {
             out.push_str(name);
@@ -111,7 +168,21 @@ fn scrub_path(path: &str) -> String {
                         out.push_str(key);
                         out.push_str("=\u{2026}");
                     }
-                    None => out.push_str(param),
+                    None => {
+                        // `;jsessionid<value>` with no `=`:
+                        // the value is glued to the name.
+                        let lower = param.to_ascii_lowercase();
+                        match ["jsessionid", "phpsessid", "sessionid", "aspsessionid"]
+                            .iter()
+                            .find(|n| lower.starts_with(*n) && lower.len() > n.len())
+                        {
+                            Some(name) => {
+                                out.push_str(&param[..name.len()]);
+                                out.push_str("=\u{2026}");
+                            }
+                            None => out.push_str(param),
+                        }
+                    }
                 }
             }
         } else {
@@ -196,9 +267,79 @@ pub fn redact_url(url: &str) -> String {
 /// [`redact_url`]; the rest passes with control characters
 /// stripped and the whole line capped. A panic message must
 /// never carry a query string into the shareable log.
+/// A label whose following token is a credential
+/// (`token: x`, `password: x`).
+fn is_secret_label(label: &str) -> bool {
+    let norm: String = label
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    matches!(
+        norm.as_str(),
+        "token"
+            | "accesstoken"
+            | "refreshtoken"
+            | "secret"
+            | "password"
+            | "passwd"
+            | "apikey"
+            | "authorization"
+            | "cookie"
+            | "session"
+            | "csrf"
+            | "credential"
+            | "credentials"
+            | "privatekey"
+            | "jwt"
+            | "bearer"
+    )
+}
+
+/// `key=value` with a secret-shaped key: returns the key
+/// as written, so the caller keeps the name and hides the
+/// value. Benign pairs (`count=5`) return `None`.
+fn secret_key_value(token: &str) -> Option<&str> {
+    let (key, value) = token.split_once('=')?;
+    if value.is_empty() {
+        return None;
+    }
+    let key_clean = key.trim_start_matches(['"', '\'', '(', '[', '{']);
+    if is_secret_label(&key_clean.to_ascii_lowercase())
+        || key_clean
+            .to_ascii_lowercase()
+            .split(['-', '_'])
+            .any(|part| {
+                matches!(
+                    part,
+                    "token"
+                        | "secret"
+                        | "password"
+                        | "passwd"
+                        | "signature"
+                        | "credential"
+                        | "apikey"
+                        | "csrf"
+                        | "jwt"
+                        | "bearer"
+                        | "authorization"
+                        | "sessionid"
+                        | "private"
+                )
+            })
+    {
+        Some(key)
+    } else {
+        None
+    }
+}
+
 pub fn redact_free_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len().min(MAX_LOG_VALUE_CHARS));
     let mut hide_next = false;
+    // After a bare `Authorization:`/`Cookie:` label: the
+    // next token is the credential, unless it is the
+    // scheme word (`Bearer`), whose FOLLOWING token is.
+    let mut auth_pending = false;
     for (i, token) in text.split_whitespace().enumerate() {
         if i > 0 {
             out.push(' ');
@@ -208,16 +349,48 @@ pub fn redact_free_text(text: &str) -> String {
             hide_next = false;
             continue;
         }
+        if auth_pending {
+            auth_pending = false;
+            let scheme = token.to_ascii_lowercase();
+            if scheme == "bearer" || scheme == "basic" {
+                out.push_str(token);
+                hide_next = true;
+            } else {
+                out.push('\u{2026}');
+            }
+            continue;
+        }
         let lower = token.to_ascii_lowercase();
         // `Authorization: Bearer <token>` / `Cookie: a=b`:
         // the credential is the NEXT token (or the value
-        // after `=`), with no URL shape to catch it.
-        if lower == "bearer" || lower == "basic" {
+        // after `=`), with no URL shape to catch it. The
+        // attached spellings (`Authorization:Bearer x`,
+        // `Bearer: x`, `token: x`) hide the same way.
+        let label = lower.trim_end_matches([':', ',', ';']);
+        if matches!(
+            label,
+            "bearer" | "basic" | "authorization:bearer" | "authorization:basic"
+        ) || (lower.ends_with(':')
+            && is_secret_label(label)
+            && !matches!(label, "authorization" | "cookie"))
+        {
             out.push_str(token);
             hide_next = true;
-        } else if lower.starts_with("cookie:") || lower.starts_with("set-cookie:") {
+        } else if matches!(lower.as_str(), "cookie:" | "set-cookie:" | "authorization:") {
+            out.push_str(token);
+            auth_pending = true;
+        } else if lower.starts_with("cookie:")
+            || lower.starts_with("set-cookie:")
+            || lower.starts_with("authorization:")
+        {
             out.push_str(&token[..token.find(':').unwrap_or(token.len()) + 1]);
-            hide_next = true;
+            out.push('\u{2026}');
+        } else if is_jwt_segment(token.trim_matches(['"', '\'', ',', ';'])) {
+            out.push('\u{2026}');
+        } else if secret_key_value(token).is_some() {
+            let key = secret_key_value(token).unwrap_or("");
+            out.push_str(key);
+            out.push_str("=\u{2026}");
         } else if token.contains("://")
             || token.contains('?') && token.contains('=')
             // A bare token-bearing path in free text (an
@@ -356,6 +529,48 @@ mod tests {
         assert_eq!(
             redact_url("https://ex.test/events/2026/schedule"),
             "https://ex.test/events/2026/schedule"
+        );
+    }
+
+    #[test]
+    fn free_text_credential_forms_never_survive() {
+        for (text, secret) in [
+            ("Authorization:Bearer SECRETTOKEN failed", "SECRETTOKEN"),
+            ("Bearer: SECRETTOKEN failed", "SECRETTOKEN"),
+            ("api_key=SECRETVALUE retry", "SECRETVALUE"),
+            ("token: SECRETVALUE retry", "SECRETVALUE"),
+            ("password=SECRETVALUE retry", "SECRETVALUE"),
+            (
+                "jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.signaturepart seen",
+                "signaturepart",
+            ),
+        ] {
+            let out = redact_free_text(text);
+            assert!(!out.contains(secret), "{text} -> {out}");
+        }
+        // Benign key=value and labels keep their values.
+        let out = redact_free_text("count=5 name=report status: ok");
+        assert!(out.contains("count=5"), "{out}");
+        assert!(out.contains("status: ok"), "{out}");
+    }
+
+    #[test]
+    fn path_secret_segments_never_survive() {
+        let out = redact_url("https://ex.test/reset/aB3dF6hJ9kL2mN5pQ8rS");
+        assert!(!out.contains("aB3dF6hJ9kL2mN5pQ8rS"), "{out}");
+        let out =
+            redact_url("https://ex.test/auth/eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.signaturepart");
+        assert!(!out.contains("signaturepart"), "{out}");
+        let out = redact_url("https://ex.test/app;jsessionidSECRETVALUE/page");
+        assert!(!out.contains("SECRETVALUE"), "{out}");
+        // Ordinary paths keep every segment.
+        assert_eq!(
+            redact_url("https://ex.test/reset/how-to-reset-your-password"),
+            "https://ex.test/reset/how-to-reset-your-password"
+        );
+        assert_eq!(
+            redact_url("https://ex.test/articles/2026-roundup"),
+            "https://ex.test/articles/2026-roundup"
         );
     }
 

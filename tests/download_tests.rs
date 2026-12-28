@@ -50,6 +50,7 @@ fn task(total: Option<u64>, segments: Vec<Segment>) -> TaskState {
         retry_not_before: 0,
         retry_restart: false,
         error_hint: None,
+        progress_epoch: 0,
     }
 }
 

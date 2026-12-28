@@ -406,6 +406,18 @@ pub const LITE_GATE_RUNTIME: &str = r#"(function () {
         // gesture exists to read, and without this the next
         // video could never designate.
         var continuation = prevId !== null && newId !== null;
+        // Tell the host mirror before clearing: a stale
+        // chosen flag would exempt the new route's media.
+        // Sent before any early re-designation below, so
+        // the host never sees chosen-then-unchosen for the
+        // new route.
+        if (chosen || reported) {
+          try {
+            if (window.ipc && typeof window.ipc.postMessage === "function") {
+              window.ipc.postMessage(JSON.stringify({ kind: "lite_unchosen" }));
+            }
+          } catch (e) {}
+        }
         chosen = null;
         reported = false;
         lastReportAt = 0;
@@ -1236,6 +1248,25 @@ mod tests {
             Xhr,
         );
         assert_eq!(decide(&f, ON_ON, Some(&e)), Verdict::LiteBlock(Xhr));
+    }
+
+    #[test]
+    fn lite_route_change_reports_unchosen_before_redesignating() {
+        // onRoute clears the designation page-side; the
+        // host mirror must hear lite_unchosen BEFORE any
+        // early re-designation reports lite_chosen, or a
+        // stale chosen flag exempts the new route's media.
+        let start = LITE_GATE_RUNTIME
+            .find("function onRoute")
+            .expect("onRoute exists");
+        let body = &LITE_GATE_RUNTIME[start..start + 2600];
+        let unchosen = body
+            .find("lite_unchosen")
+            .expect("onRoute reports unchosen");
+        let early = body
+            .find("earlyDesignate()")
+            .expect("onRoute early-designates");
+        assert!(unchosen < early, "unchosen must precede re-designation");
     }
 
     #[test]

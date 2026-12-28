@@ -265,6 +265,36 @@ fn compile_sane(texts: &[String]) -> Option<ShieldEngine> {
 /// mtime suppresses the retry that would replace it for
 /// a whole TTL — partial coverage beats none only when
 /// the partial list is a real list.
+/// Cheap per-list sanity for a CACHED list, mirroring the
+/// [`compile_sane`] floors (1,000 lines, 500 network rules)
+/// without a full compile per list at launch: a cached
+/// shape-valid stub must not count as Ready/complete, or
+/// its fresh mtime suppresses the retry that would replace
+/// it for a whole TTL. Network-ish = a non-comment line
+/// that is not cosmetic/scriptlet family.
+fn cached_list_sane(text: &str) -> bool {
+    let mut lines = 0usize;
+    let mut network = 0usize;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        lines += 1;
+        if line.starts_with('!')
+            || line.starts_with('[')
+            || line.contains("##")
+            || line.contains("#@#")
+            || line.contains("#$#")
+            || line.contains("#?#")
+        {
+            continue;
+        }
+        network += 1;
+    }
+    lines >= 1_000 && network >= 500
+}
+
 fn replacement_sane(standing: &str, candidate: &str) -> bool {
     candidate.len().saturating_mul(4) >= standing.len()
         && compile_sane(&[candidate.to_string()]).is_some()
@@ -682,6 +712,7 @@ pub fn compile_from_cache(cache_dir: &Path) -> Option<(ShieldEngine, usize)> {
     let texts: Vec<String> = LIST_SOURCES
         .iter()
         .filter_map(|src| load_cached_one(cache_dir, src).map(|c| c.text))
+        .filter(|text| cached_list_sane(text))
         .collect();
     let have = texts.len();
     compile_sane(&texts).map(|engine| (engine, have))
@@ -703,12 +734,15 @@ fn acquire_lists_at(
     let mut needs_fetch: Vec<bool> = Vec::with_capacity(LIST_SOURCES.len());
     for src in LIST_SOURCES {
         match load_cached_one(cache_dir, src) {
-            Some(cached) => {
+            // A cached stub is absent, however fresh: it
+            // neither counts toward coverage nor suppresses
+            // the fetch that replaces it.
+            Some(cached) if cached_list_sane(&cached.text) => {
                 let ttl = parse_expires(&cached.text).unwrap_or(DEFAULT_EXPIRES);
                 needs_fetch.push(cache_is_stale(cached.modified, ttl, now));
                 present.push(Some(cached.text));
             }
-            None => {
+            _ => {
                 needs_fetch.push(true);
                 present.push(None);
             }
@@ -731,7 +765,7 @@ fn acquire_lists_at(
     let mut fetch_index = 0usize;
     let mut newly_cached = 0usize;
     // Smallest first: partial coverage installs early.
-    for &i in &FETCH_ORDER {
+    for (fetch_pos, &i) in FETCH_ORDER.iter().enumerate() {
         if !needs_fetch[i] {
             continue;
         }
@@ -788,14 +822,25 @@ fn acquire_lists_at(
                 present[i] = Some(expanded.text);
                 statuses[i].state = ListState::Ready;
                 // Install partial coverage the moment the
-                // present set compiles sane.
-                let texts: Vec<String> = present.iter().filter_map(|p| p.clone()).collect();
-                if let Some(engine) = compile_sane(&texts) {
-                    observer(AcquireEvent::Installed {
-                        engine: Box::new(engine),
-                        have: texts.len(),
-                        total: LIST_SOURCES.len(),
-                    });
+                // present set compiles sane — unless no
+                // fetch remains after this one: the final
+                // compile below then builds the identical
+                // set moments later, and a partial install
+                // here would compile (and, in the shell,
+                // rebuild the document script) twice for
+                // the same engine. Failed fetches after
+                // this one leave `present` untouched, so
+                // the final set is this set either way.
+                let fetch_remains = FETCH_ORDER[fetch_pos + 1..].iter().any(|&j| needs_fetch[j]);
+                if fetch_remains {
+                    let texts: Vec<String> = present.iter().filter_map(|p| p.clone()).collect();
+                    if let Some(engine) = compile_sane(&texts) {
+                        observer(AcquireEvent::Installed {
+                            engine: Box::new(engine),
+                            have: texts.len(),
+                            total: LIST_SOURCES.len(),
+                        });
+                    }
                 }
             }
             Err(why) => {
@@ -960,6 +1005,39 @@ mod tests {
     }
 
     #[test]
+    fn fresh_cached_stub_is_refetched_not_counted_complete() {
+        // A shape-valid stub that reached the cache (older
+        // build, planted file, torn store) must not count
+        // as Ready/complete: its fresh mtime would suppress
+        // the retry for a whole TTL while that list's
+        // coverage is effectively absent.
+        let dir = temp_dir("cached-stub");
+        let set = sane_set();
+        let mut cached = set.clone();
+        cached[3] = synthetic_list(150);
+        store_cache(&dir, &cached);
+        // Network down: partial serves, stub does not count.
+        let fetch =
+            |_: &str, _: usize| -> Result<Vec<u8>, String> { Err("network down".to_string()) };
+        let report = acquire_lists_reported(&dir, &fetch);
+        assert_eq!(report.have, 3, "{}", report.detail());
+        assert!(!report.complete());
+        assert!(matches!(report.outcome, AcquireOutcome::Ready(_)));
+        let (_, have) = compile_from_cache(&dir).expect("partial cache compiles");
+        assert_eq!(have, 3, "stub must not inflate cache coverage");
+        // Network up: only the stub list is fetched.
+        let calls = RefCell::new(Vec::new());
+        let fetch2 = |url: &str, _: usize| -> Result<Vec<u8>, String> {
+            calls.borrow_mut().push(url.to_string());
+            Ok(set[idx_of(url)].clone().into_bytes())
+        };
+        let report2 = acquire_lists_reported(&dir, &fetch2);
+        assert!(report2.complete(), "{}", report2.detail());
+        assert_eq!(calls.borrow().len(), 1, "only the stub list fetched");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn download_success_is_cached_for_next_time() {
         let dir = temp_dir("dl");
         let set = sane_set();
@@ -1109,6 +1187,11 @@ mod tests {
             Some(&1),
             "first (smallest) list installs alone"
         );
+        // No partial install for the LAST fetch: its set is
+        // the final set, compiled once for the outcome —
+        // a partial there would compile the identical
+        // engine twice.
+        assert_eq!(*installs.borrow(), vec![1, 2, 3]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -206,7 +206,9 @@ pub fn parse_version(s: &str) -> Option<(Vec<u64>, bool)> {
 }
 
 fn parse_version_full(s: &str) -> Option<(Vec<u64>, Option<Vec<String>>)> {
-    let s = s.trim().trim_start_matches(['v', 'V']);
+    // At most one leading v: "vv1.2.3" is not a version tag.
+    let s = s.trim();
+    let s = s.strip_prefix(['v', 'V']).unwrap_or(s);
     let s = s.split('+').next().unwrap_or(s);
     let (core, pre) = match s.split_once('-') {
         Some((c, suffix)) => {
@@ -304,7 +306,7 @@ pub fn update_url_allowed(url: &str) -> bool {
     let Some(rest) = url.strip_prefix("https://") else {
         return false;
     };
-    let authority = rest.split('/').next().unwrap_or("");
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     if authority.contains('@') || authority.ends_with('.') {
         return false;
     }
@@ -404,7 +406,11 @@ pub fn parse_release_json(text: &str) -> Result<Release, String> {
         .unwrap_or(RELEASES_PAGE)
         .to_string();
     Ok(Release {
-        version: tag.trim().trim_start_matches(['v', 'V']).to_string(),
+        version: tag
+            .trim()
+            .strip_prefix(['v', 'V'])
+            .unwrap_or(tag.trim())
+            .to_string(),
         notes,
         html_url,
         asset,
@@ -1110,4 +1116,27 @@ pub fn auto_check_due(now_ms: u64, last_check_ms: u64, interval_ms: u64) -> bool
         return true;
     }
     now_ms.saturating_sub(last_check_ms) >= interval_ms
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    #[test]
+    fn version_tag_strips_at_most_one_v() {
+        assert!(parse_version("v1.2.3").is_some());
+        assert!(parse_version("V1.2.3").is_some());
+        assert!(parse_version("vv1.2.3").is_none());
+        assert!(parse_version("v").is_none());
+    }
+
+    #[test]
+    fn update_url_authority_ends_at_query() {
+        assert!(update_url_allowed("https://github.com?x=1"));
+        assert!(update_url_allowed(
+            "https://github.com/iK4w4/Pico/releases/download/v1/Pico.exe?sig=a@b"
+        ));
+        assert!(!update_url_allowed("https://github.com@evil.example/x"));
+        assert!(!update_url_allowed("https://github.com.evil.example/x"));
+    }
 }

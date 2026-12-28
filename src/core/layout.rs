@@ -193,10 +193,18 @@ pub fn suggestions_h() -> f64 {
 /// Shell overlay geometry (find bar, tab search, site
 /// panel, permission prompt): cards hanging under the
 /// toolbar at top 80, priced like the suggestions claim.
-/// The CSS in assets/chrome.html shares these numbers.
+/// The CSS in assets/chrome.html shares these numbers
+/// (tab search also caps at 100vh - 90 there, so the card
+/// keeps a bottom margin at the minimum window height).
 pub const FIND_BAR_H: f64 = 44.0;
 pub const TAB_SEARCH_MAX_H: f64 = 420.0;
-pub const SITE_PANEL_H: f64 = 300.0;
+/// Site panel card cap: head 32 + six 40-DIP rows (Shield,
+/// Lite, zoom, international-name, Shield lists, Clear) +
+/// six 6-DIP gaps + 24 padding = 332 priced, capped at 340
+/// so the Clear row is never below the fold when both
+/// optional rows show. The CSS in assets/chrome.html
+/// (#sitepanel max-height) shares this number.
+pub const SITE_PANEL_H: f64 = 340.0;
 pub const PERMISSION_H: f64 = 160.0;
 /// Shortcuts help card (F1): same anchor as tab search;
 /// the list scrolls inside the card. Taller than tab
@@ -630,6 +638,16 @@ mod tests {
         // Update dialog: 80 + 520 + 10 − 86 = 524.
         assert_eq!(update_dialog_h(), 524.0);
         assert_eq!(UPDATE_DIALOG_MAX_H, 520.0);
+    }
+
+    #[test]
+    fn site_panel_h_prices_the_full_row_set() {
+        // 80 (anchor) + 340 (card cap) + 10 (shadow slack)
+        // - 86 = 344. The cap itself prices head 32 + six
+        // 40 rows + six 6 gaps + 24 padding = 332 <= 340.
+        assert_eq!(site_panel_h(), 344.0);
+        assert_eq!(SITE_PANEL_H, 340.0);
+        const { assert!(32.0 + 6.0 * 40.0 + 6.0 * 6.0 + 24.0 <= SITE_PANEL_H) };
     }
 
     #[test]

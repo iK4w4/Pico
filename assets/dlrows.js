@@ -287,42 +287,45 @@ var DlRows = (function () {
       buttons = "";
     } else if (st === "done") {
       buttons += '<button class="dl-icon-btn dl-open-file" data-dl-action="open-file" data-dl-id="' + task.id +
-        '" aria-label="Open file" title="Open file">' + ICON_OPEN + "</button>";
+        '" aria-label="Open file ' + escapeHtml(task.name) + '" title="Open file">' + ICON_OPEN + "</button>";
       buttons += '<button class="dl-icon-btn dl-folder" data-dl-action="open-folder" data-dl-id="' + task.id +
-        '" aria-label="Open folder" title="Open folder">' + ICON_FOLDER + "</button>";
+        '" aria-label="Open folder for ' + escapeHtml(task.name) + '" title="Open folder">' + ICON_FOLDER + "</button>";
     } else {
       buttons += '<button class="dl-icon-btn dl-act" data-dl-action="' + (resume ? "resume" : "pause") +
-        '" data-dl-id="' + task.id + '" aria-label="' + (resume ? "Resume" : "Pause") +
+        '" data-dl-id="' + task.id + '" aria-label="' + (resume ? "Resume " : "Pause ") +
+        escapeHtml(task.name) +
         '" title="' + (resume ? "Resume" : "Pause") + '">' + (resume ? ICON_PLAY : ICON_PAUSE) + "</button>";
     }
     var cancelVerb = st === "done" ? "remove" : "cancel";
     var cancelTitle = st === "done" ? "Remove from list" : "Cancel";
     if (!task.foreign) {
       buttons += '<button class="dl-icon-btn dl-cancel" data-dl-action="' + cancelVerb + '" data-dl-id="' + task.id +
-        '" aria-label="' + cancelTitle + '" title="' + cancelTitle + '">' + ICON_X + "</button>";
+        '" aria-label="' + cancelTitle + " " + escapeHtml(task.name) + '" title="' + cancelTitle + '">' + ICON_X + "</button>";
     }
     var prog = story.prog;
     var err = story.error
-      ? '<div class="dl-error">' + escapeHtml(story.error) + "</div>"
+      ? '<div class="dl-error" title="' + escapeHtml(story.error) + '">' + escapeHtml(story.error) + "</div>"
       : '<div class="dl-error" style="display:none"></div>';
     var retry = story.retry
-      ? '<div class="dl-retry">' + escapeHtml(story.retry) + "</div>"
+      ? '<div class="dl-retry" title="' + escapeHtml(story.retry) + '">' + escapeHtml(story.retry) + "</div>"
       : "";
     return '<div class="dl-row" data-dl-id="' + task.id + '" data-status="' + escapeHtml(st) + '"' +
       (task.foreign ? ' data-foreign="1"' : "") + ">" +
-      '<div class="dl-name-line"><span class="dl-name">' + escapeHtml(task.name) +
+      '<div class="dl-name-line"><span class="dl-name" title="' + escapeHtml(task.name) + '">' + escapeHtml(task.name) +
       '</span><span class="dl-status">' + escapeHtml(st) + (task.foreign ? " · another window" : "") + "</span>" + buttons + "</div>" +
       '<div class="dl-bar"' + barAttrs(task, story) + '>' + fill + "</div>" +
       '<div class="dl-prog"><span class="dl-prog-text">' + escapeHtml(prog) + "</span>" +
       '<select class="dl-conn" data-dl-action="set-connections" data-dl-id="' + task.id +
-      '" aria-label="Connections for this download"' + (st === "done" || task.foreign ? " disabled" : "") + ">" +
+      '" aria-label="Connections for ' + escapeHtml(task.name) + '"' + (st === "done" || task.foreign ? " disabled" : "") + ">" +
       connOptionsHtml(task) + "</select>" +
       "</div>" + err + retry + "</div>";
   }
 
-  function pageBtn(label, action, id, extraClass) {
+  function pageBtn(label, action, id, extraClass, name) {
     return '<button type="button" class="dl-btn' + (extraClass ? " " + extraClass : "") +
-      '" data-dl-action="' + action + '" data-dl-id="' + id + '">' + label + "</button>";
+      '" data-dl-action="' + action + '" data-dl-id="' + id + '"' +
+      (name ? ' aria-label="' + label + " " + escapeHtml(name) + '"' : "") +
+      ">" + label + "</button>";
   }
 
   function renderPageRow(task, tasks) {
@@ -335,7 +338,7 @@ var DlRows = (function () {
         : '<div class="dlp-fill" style="width:' + story.fillWidth + '%"></div>';
     var out = '<div class="dlp-row" data-dl-id="' + task.id + '" data-status="' + escapeHtml(st) + '"' +
       (task.foreign ? ' data-foreign="1"' : "") + ">" +
-      '<div class="dlp-name-line"><span class="dlp-name">' + escapeHtml(task.name) +
+      '<div class="dlp-name-line"><span class="dlp-name" title="' + escapeHtml(task.name) + '">' + escapeHtml(task.name) +
       '</span><span class="dlp-status">' + escapeHtml(st) + "</span></div>";
     var metaParts = [];
     if (task.host) metaParts.push(escapeHtml(task.host));
@@ -376,9 +379,12 @@ var DlRows = (function () {
     }
     if (note) out += '<div class="dlp-note">' + note + "</div>";
     if (st === "done" && task.sha256) {
-      out += '<div class="dlp-sha"><span>SHA-256</span><span class="sha-val" data-dl-sha="' +
-        escapeHtml(task.sha256) + '" title="Copy the SHA-256 hash">' +
-        escapeHtml(task.sha256) + "</span></div>";
+      /* A real button: the hash copy was mouse-only on a
+         span, unreachable by keyboard. */
+      out += '<div class="dlp-sha"><span>SHA-256</span><button type="button" class="sha-val" data-dl-sha="' +
+        escapeHtml(task.sha256) + '" title="Copy the SHA-256 hash" aria-label="Copy the SHA-256 hash for ' +
+        escapeHtml(task.name) + '">' +
+        escapeHtml(task.sha256) + "</button></div>";
     }
     var actions = "";
     if (task.foreign) {
@@ -387,43 +393,45 @@ var DlRows = (function () {
          client-side Copy link below. */
       actions += '<span class="dl-foreign">In another Pico window</span>';
     } else if (st === "downloading") {
-      actions += pageBtn("Pause", "pause", task.id);
+      actions += pageBtn("Pause", "pause", task.id, "", task.name);
     } else if (st === "queued") {
-      actions += pageBtn("Pause", "pause", task.id);
-      actions += pageBtn("Remove", "remove", task.id);
+      actions += pageBtn("Pause", "pause", task.id, "", task.name);
+      actions += pageBtn("Remove", "remove", task.id, "", task.name);
     } else if (st === "paused" || st === "failed") {
-      actions += pageBtn("Resume", "resume", task.id);
+      actions += pageBtn("Resume", "resume", task.id, "", task.name);
       var armed = ui.armedRestartId === task.id || ui.armedRestartId === String(task.id);
       actions += pageBtn(armed ? "Sure?" : "Restart", "restart", task.id,
-        "dl-restart" + (armed ? " armed" : ""));
+        "dl-restart" + (armed ? " armed" : ""), task.name);
       if (st === "failed") {
         actions += '<button type="button" class="dl-btn" data-dl-local="refresh-toggle" data-dl-id="' +
-          task.id + '">Refresh link…</button>';
+          task.id + '" aria-label="Refresh link for ' + escapeHtml(task.name) +
+          '">Refresh link…</button>';
       }
-      actions += pageBtn("Remove", "remove", task.id);
+      actions += pageBtn("Remove", "remove", task.id, "", task.name);
       var delArmed = ui.armedDeleteId === task.id || ui.armedDeleteId === String(task.id);
       actions += pageBtn(delArmed ? "Sure?" : "Delete file", "delete-file", task.id,
-        "dl-delete-file" + (delArmed ? " armed" : ""));
+        "dl-delete-file" + (delArmed ? " armed" : ""), task.name);
     } else if (st === "done") {
-      actions += pageBtn("Open file", "open-file", task.id);
-      actions += pageBtn("Open folder", "open-folder", task.id);
-      actions += pageBtn("Remove", "remove", task.id);
+      actions += pageBtn("Open file", "open-file", task.id, "", task.name);
+      actions += pageBtn("Open folder", "open-folder", task.id, "", task.name);
+      actions += pageBtn("Remove", "remove", task.id, "", task.name);
       var delArmedDone = ui.armedDeleteId === task.id || ui.armedDeleteId === String(task.id);
       actions += pageBtn(delArmedDone ? "Sure?" : "Delete file", "delete-file", task.id,
-        "dl-delete-file" + (delArmedDone ? " armed" : ""));
+        "dl-delete-file" + (delArmedDone ? " armed" : ""), task.name);
     }
     /* Copy link is client-only (the task URL to the
        clipboard) and rides every row, whatever its status. */
-    actions += pageBtn("Copy link", "copy-link", task.id, "dl-copy-link");
+    actions += pageBtn("Copy link", "copy-link", task.id, "dl-copy-link", task.name);
     out += '<div class="dlp-actions">' + actions + "</div>";
     if (ui.refreshOpenId === task.id || ui.refreshOpenId === String(task.id)) {
       out += '<div class="dlp-refresh"><input type="text" class="well dl-refresh-input" data-dl-id="' +
-        task.id + '" spellcheck="false" autocomplete="off" aria-label="New link for this download" value="' +
+        task.id + '" spellcheck="false" autocomplete="off" aria-label="New link for ' +
+        escapeHtml(task.name) + '" value="' +
         escapeHtml(ui.refreshDraft) + '">' +
         '<button type="button" class="dl-btn dl-refresh-apply" data-dl-action="refresh" data-dl-id="' +
-        task.id + '">Apply</button>' +
+        task.id + '" aria-label="Apply new link for ' + escapeHtml(task.name) + '">Apply</button>' +
         '<button type="button" class="dl-btn dl-refresh-cancel" data-dl-local="refresh-cancel" data-dl-id="' +
-        task.id + '">Cancel</button></div>';
+        task.id + '" aria-label="Cancel refreshing ' + escapeHtml(task.name) + '">Cancel</button></div>';
     }
     out += "</div>";
     return out;
@@ -463,10 +471,24 @@ var DlRows = (function () {
     if (ae && listEl.contains(ae) && ae.classList) {
       var rowEl = ae.closest ? ae.closest("[data-dl-id]") : null;
       if (rowEl) {
+        /* Any focused row control, not only the conn select
+           and refresh input: a progress push rebuilds the
+           row, and a focused Pause/Open/Remove button used
+           to drop focus to <body> on every push. Identity
+           is the verb (data-dl-action / data-dl-local / the
+           sha copy), with the control's index in the row as
+           the fallback when the verb itself changed (Pause
+           became Resume, or the row finished). */
+        var rowCtls = Array.prototype.slice.call(rowEl.querySelectorAll(
+          "button:not([disabled]), select:not([disabled]), input"));
         focusInfo = {
           id: rowEl.getAttribute("data-dl-id"),
           conn: ae.classList.contains("dl-conn"),
           refresh: ae.classList.contains("dl-refresh-input"),
+          action: ae.getAttribute ? ae.getAttribute("data-dl-action") : null,
+          local: ae.getAttribute ? ae.getAttribute("data-dl-local") : null,
+          sha: !!(ae.getAttribute && ae.getAttribute("data-dl-sha")),
+          index: rowCtls.indexOf(ae),
           value: ae.value,
           start: ae.selectionStart,
           end: ae.selectionEnd
@@ -511,10 +533,26 @@ var DlRows = (function () {
       Array.prototype.slice.call(listEl.children).forEach(function (el) {
         if (el.getAttribute && el.getAttribute("data-dl-id") === focusInfo.id) row = el;
       });
-      var ctl = row && row.querySelector(
-        focusInfo.conn ? "select.dl-conn" : ".dl-refresh-input");
+      var ctl = null;
+      if (row) {
+        if (focusInfo.conn) ctl = row.querySelector("select.dl-conn");
+        else if (focusInfo.refresh) ctl = row.querySelector(".dl-refresh-input");
+        else if (focusInfo.sha) ctl = row.querySelector("[data-dl-sha]");
+        else if (focusInfo.action) {
+          ctl = row.querySelector('[data-dl-action="' + focusInfo.action + '"]');
+        } else if (focusInfo.local) {
+          ctl = row.querySelector('[data-dl-local="' + focusInfo.local + '"]');
+        }
+        if (!ctl || ctl.disabled) {
+          var ctls = Array.prototype.slice.call(row.querySelectorAll(
+            "button:not([disabled]), select:not([disabled]), input"));
+          ctl = ctls.length
+            ? ctls[Math.min(Math.max(focusInfo.index, 0), ctls.length - 1)]
+            : null;
+        }
+      }
       if (ctl) {
-        if (focusInfo.conn) {
+        if (focusInfo.conn && ctl.classList.contains("dl-conn")) {
           ctl.value = focusInfo.value;
           /* The restored value now differs from the row's
              rendered HTML: mark the row dirty so the next

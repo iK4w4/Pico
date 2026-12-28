@@ -324,8 +324,12 @@ function renderNow() {
       ? "No history pages match your search."
       : fmtInt(viewEntries.length) +
         (viewEntries.length === 1 ? " history page" : " history pages") + " matching.");
+  if (allEntries.length === 0 && document.activeElement === clearEl) {
+    searchEl.focus();
+  }
   clearEl.hidden = allEntries.length === 0;
 
+  var capFocus = captureListFocus(listEl);
   listEl.textContent = "";
   var shown = viewEntries.slice(0, 300);
   var lastGroup = "";
@@ -346,6 +350,7 @@ function renderNow() {
     main.type = "button";
     main.setAttribute("data-hist-open", String(e.url || ""));
     main.setAttribute("aria-label", "Open " + String(e.title || e.url || ""));
+    main.title = String(e.url || "");
 
     var line = document.createElement("div");
     line.className = "hist-title-line";
@@ -379,7 +384,7 @@ function renderNow() {
     x.className = "hist-x";
     x.type = "button";
     x.textContent = "×";
-    x.setAttribute("aria-label", "Remove from history");
+    x.setAttribute("aria-label", "Remove " + String(e.title || e.url || "") + " from history");
     x.setAttribute("data-hist-remove", String(e.url || ""));
     var wrap = document.createElement("div");
     wrap.className = "hist-title-line";
@@ -400,6 +405,7 @@ function renderNow() {
   }
   emptyEl.hidden = allEntries.length !== 0;
   nomatchEl.hidden = !(allEntries.length > 0 && viewEntries.length === 0);
+  restoreListFocus(listEl, capFocus, searchEl);
 }
 
 listEl.addEventListener("click", function (ev) {

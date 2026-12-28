@@ -830,10 +830,20 @@ impl Pattern {
             return false;
         }
         let mut pos = start;
+        let mut wildcard_end = false;
         let n = self.segments.len();
         for (i, seg) in self.segments.iter().enumerate() {
             let last = i + 1 == n;
             if seg.is_empty() {
+                // A trailing `*` before the end anchor
+                // (`abc*|`): the wildcard absorbs the rest
+                // of the URL, so the anchor is satisfied
+                // wherever the preceding segment matched —
+                // including past a capped prefix.
+                if last && self.anchor_end && n > 1 {
+                    wildcard_end = true;
+                    pos = bytes.len();
+                }
                 continue;
             }
             if i == 0 && (self.anchor_start || exact_start) {
@@ -874,7 +884,7 @@ impl Pattern {
                 }
             }
         }
-        !self.anchor_end || (pos == bytes.len() && !truncated) || n == 0
+        !self.anchor_end || wildcard_end || (pos == bytes.len() && !truncated) || n == 0
     }
 
     /// Does the pattern body begin with a literal `/`?
@@ -912,13 +922,25 @@ impl Pattern {
 
 #[derive(Default)]
 struct AcNode {
+    /// Build-time transition map; emptied once `trans`
+    /// is derived from it at the end of `build`.
     next: HashMap<u8, u32>,
+    /// Scan-time transitions, sorted by byte. Most nodes
+    /// have a handful of children, so a short linear scan
+    /// beats hashing every URL byte (the old scan paid a
+    /// SipHash lookup per byte — ~19 ns/byte on long
+    /// URLs, the decide path's dominant cost there).
+    trans: Vec<(u8, u32)>,
     fail: u32,
     out: Vec<u32>,
 }
 
 struct AhoCorasick {
     nodes: Vec<AcNode>,
+    /// Dense root transitions: the root is where most
+    /// bytes of a benign URL resolve, so it gets a table
+    /// instead of a scan. 0 = stay at the root.
+    root: [u32; 256],
 }
 
 impl AhoCorasick {
@@ -976,7 +998,21 @@ impl AhoCorasick {
                 queue.push_back(child);
             }
         }
-        Self { nodes }
+        // Freeze the transitions into their scan shape:
+        // sorted vectors per node, a dense table for the
+        // root, and the build maps dropped.
+        let mut root = [0u32; 256];
+        for (node_idx, node) in nodes.iter_mut().enumerate() {
+            let mut trans: Vec<(u8, u32)> = std::mem::take(&mut node.next).into_iter().collect();
+            trans.sort_unstable();
+            if node_idx == 0 {
+                for (b, child) in &trans {
+                    root[*b as usize] = *child;
+                }
+            }
+            node.trans = trans;
+        }
+        Self { nodes, root }
     }
 
     /// Invoke `f(needle_id)` for every needle occurrence in
@@ -989,14 +1025,28 @@ impl AhoCorasick {
         let mut state = 0usize;
         for &b in text {
             loop {
-                if let Some(&t) = self.nodes[state].next.get(&b) {
-                    state = t as usize;
-                    break;
-                }
                 if state == 0 {
+                    state = self.root[b as usize] as usize;
                     break;
                 }
-                state = self.nodes[state].fail as usize;
+                let node = &self.nodes[state];
+                let mut found = None;
+                for (tb, child) in &node.trans {
+                    if *tb == b {
+                        found = Some(*child);
+                        break;
+                    }
+                    if *tb > b {
+                        break;
+                    }
+                }
+                match found {
+                    Some(t) => {
+                        state = t as usize;
+                        break;
+                    }
+                    None => state = node.fail as usize,
+                }
             }
             for &id in &self.nodes[state].out {
                 f(id);
@@ -1319,6 +1369,21 @@ pub struct ShieldEngine {
     generic_exceptions: HashMap<String, Vec<String>>,
     generic_scriptlets: Vec<ScriptletEntry>,
     specific_scriptlets: HashMap<String, Vec<ScriptletEntry>>,
+    /// Host/entity -> scriptlet entries suppressed on that
+    /// host: the exclude half of an exclude-only rule
+    /// (`~host##+js(...)`, whose entry itself is generic)
+    /// and scoped `#@#+js` exceptions whose entry reaches
+    /// the host through a parent-domain walk the compile
+    /// subtraction cannot see. Mirrors the cosmetic
+    /// generic-exception channel.
+    /// Each entry carries its scope's exclude list: an
+    /// exception `example.com,~sub.example.com#@#+js(...)`
+    /// suppresses on example.com and below EXCEPT the
+    /// excluded host, and an exclude-only exception
+    /// (`~sub.example.com#@#+js(...)`) is global-minus-one
+    /// and ships under the empty key the runtime always
+    /// collects.
+    generic_scriptlet_exceptions: HashMap<String, Vec<(ScriptletEntry, Vec<String>)>>,
     /// `$removeparam` rules, kept out of the
     /// block indexes: the corpus carries ~220, so the rewrite
     /// pass scans them linearly with the same option checks the
@@ -1327,6 +1392,18 @@ pub struct ShieldEngine {
     /// law and removeparam's whole point is documents.
     remove_rules: Vec<NetRule>,
     report: CompileReport,
+    /// The full (unbounded-budget) cosmetic script, built
+    /// once and reused: the install sequence derives the
+    /// budget from the full script's length and then
+    /// builds the script again under that budget, which
+    /// paid the whole generation twice. The fourth field
+    /// is the exact minimal budget that admits every
+    /// host, so a cached script is served only when the
+    /// caller's budget would have admitted them all —
+    /// byte-identical to building fresh. Scriptlet twin
+    /// below.
+    cosmetic_cache: std::sync::OnceLock<(String, usize, usize, usize)>,
+    scriptlet_cache: std::sync::OnceLock<(String, usize, usize, usize)>,
 }
 
 /// Options the parser understands exactly.
@@ -1468,16 +1545,27 @@ fn parse_options(tail: &str) -> OptParse {
             return OptParse::Unsupported;
         }
         match name {
-            "third-party" => {
-                out.party = Some(!neg);
+            "third-party" | "first-party" => {
+                if value.is_some() {
+                    return OptParse::Unsupported;
+                }
+                let third = name == "third-party";
+                out.party = Some(third != neg);
                 any_known = true;
             }
             "1p" | "strict1p" => {
-                out.party = Some(false);
+                if value.is_some() {
+                    return OptParse::Unsupported;
+                }
+                // `~1p` inverts like `~third-party` does.
+                out.party = Some(neg);
                 any_known = true;
             }
             "3p" | "strict3p" => {
-                out.party = Some(true);
+                if value.is_some() {
+                    return OptParse::Unsupported;
+                }
+                out.party = Some(!neg);
                 any_known = true;
             }
             // `$all`: every resource type, document
@@ -1487,6 +1575,9 @@ fn parse_options(tail: &str) -> OptParse {
             // document bit, and an anchored `$all` rule
             // is exactly such a rule.
             "all" => {
+                if value.is_some() {
+                    return OptParse::Unsupported;
+                }
                 const ALL_TYPES: u32 = (1 << 11) - 1;
                 if neg {
                     out.types_neg |= ALL_TYPES;
@@ -1496,7 +1587,13 @@ fn parse_options(tail: &str) -> OptParse {
                 any_known = true;
             }
             "important" => {
-                out.important = !neg;
+                // `~important` / `$important=x` are not
+                // list syntax: skip, never silently invert
+                // or ignore.
+                if neg || value.is_some() {
+                    return OptParse::Unsupported;
+                }
+                out.important = true;
                 any_known = true;
             }
             // `$removeparam=name` / `$removeparam=~name`:
@@ -1528,55 +1625,69 @@ fn parse_options(tail: &str) -> OptParse {
                 any_known = true;
             }
             "badfilter" => {
+                if neg || value.is_some() {
+                    return OptParse::Unsupported;
+                }
                 out.badfilter = true;
                 any_known = true;
             }
-            "domain" | "from" => {
+            "domain" | "from" | "to" => {
                 // `from=` is uBO's spelling of `domain=`.
+                // An empty value (`$domain=`, `$domain=~`)
+                // would widen to everywhere: skip.
                 if neg || value.is_none() {
                     return OptParse::Unsupported;
                 }
-                out.domains = Some(DomainSet::parse(value.unwrap_or("")));
-                any_known = true;
-            }
-            "to" => {
-                if neg || value.is_none() {
+                let set = DomainSet::parse(value.unwrap_or(""));
+                if set.include.is_empty() && set.exclude.is_empty() {
                     return OptParse::Unsupported;
                 }
-                out.to = Some(DomainSet::parse(value.unwrap_or("")));
+                if name == "to" {
+                    out.to = Some(set);
+                } else {
+                    out.domains = Some(set);
+                }
                 any_known = true;
             }
             "method" => {
                 if value.is_none() {
                     return OptParse::Unsupported;
                 }
-                let list = if neg {
-                    &mut out.methods_neg
-                } else {
-                    &mut out.methods_pos
-                };
                 for m in value.unwrap_or("").split('|') {
+                    // Real syntax negates inside the value:
+                    // `$method=~get`. `$~method=get` is the
+                    // same statement and stays accepted.
                     let m = m.trim().to_ascii_lowercase();
+                    let (entry_neg, m) = match m.strip_prefix('~') {
+                        Some(rest) => (true, rest.to_string()),
+                        None => (false, m),
+                    };
                     if m.is_empty() || !m.chars().all(|c| c.is_ascii_alphabetic() || c == '-') {
                         return OptParse::Unsupported;
                     }
-                    list.push(m);
+                    if neg != entry_neg {
+                        out.methods_neg.push(m);
+                    } else {
+                        out.methods_pos.push(m);
+                    }
                 }
                 any_known = true;
             }
-            "generichide" | "ghide" => {
-                out.page_flag = Some(PageFlag::Generichide);
-                any_known = true;
-            }
-            "genericblock" => {
-                out.page_flag = Some(PageFlag::Genericblock);
-                any_known = true;
-            }
-            "elemhide" => {
-                out.page_flag = Some(PageFlag::Elemhide);
+            "generichide" | "ghide" | "genericblock" | "elemhide" => {
+                if neg || value.is_some() {
+                    return OptParse::Unsupported;
+                }
+                out.page_flag = Some(match name {
+                    "genericblock" => PageFlag::Genericblock,
+                    "elemhide" => PageFlag::Elemhide,
+                    _ => PageFlag::Generichide,
+                });
                 any_known = true;
             }
             _ if TYPE_OPTION_NAMES.contains(&name) => {
+                if value.is_some() {
+                    return OptParse::Unsupported;
+                }
                 if let Some(bit) = type_bit_for_name(name) {
                     if neg {
                         out.types_neg |= bit;
@@ -2002,6 +2113,35 @@ fn strip_query_params(url: &str, specs: &[&RemoveParam]) -> Option<String> {
     let mut dropped_any = false;
     for param in query.split('&') {
         let name = param.split('=').next().unwrap_or("");
+        // Percent-encoded names are the same parameter
+        // (`utm%5Fsource` is `utm_source`).
+        let decoded;
+        let name = if name.contains('%') {
+            let bytes = name.as_bytes();
+            let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+            let mut i = 0;
+            while i < bytes.len() {
+                let hex = |b: u8| match b {
+                    b'0'..=b'9' => Some(b - b'0'),
+                    b'a'..=b'f' => Some(b - b'a' + 10),
+                    b'A'..=b'F' => Some(b - b'A' + 10),
+                    _ => None,
+                };
+                if bytes[i] == b'%' && i + 2 < bytes.len() {
+                    if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                        out.push(hi * 16 + lo);
+                        i += 3;
+                        continue;
+                    }
+                }
+                out.push(bytes[i]);
+                i += 1;
+            }
+            decoded = String::from_utf8_lossy(&out).into_owned();
+            decoded.as_str()
+        } else {
+            name
+        };
         let name_lower = name.to_ascii_lowercase();
         let mut drop = false;
         for spec in specs {
@@ -2062,7 +2202,7 @@ impl ShieldEngine {
             // to ONE list — a directive never spans lists, and
             // an unterminated frame dies with its list.
             let mut if_stack: Vec<IfFrame> = Vec::new();
-            for raw_line in list.lines() {
+            'lines: for raw_line in list.lines() {
                 let line = raw_line.trim();
                 if line.is_empty() {
                     continue;
@@ -2127,161 +2267,185 @@ impl ShieldEngine {
                     continue;
                 }
                 // --- cosmetic family -------------------------------
-                if line.contains("#?#") || line.contains("#@?#") {
-                    report.skipped_procedural += 1;
-                    continue;
-                }
-                // --- scriptlets --------------------------
-                // `host##+js(name, args...)` compiles into the
-                // per-host payload when the name is in the
-                // supported dispatch set; `#@#+js` lines are
-                // exceptions, subtracted after the pass. Any
-                // other scriptlet name is skipped-and-counted,
-                // never approximated.
-                if let Some(at) = line.find("#@#+js") {
-                    let (lhs, rhs) = (&line[..at], line[at + 6..].trim());
-                    match parse_scriptlet_call(rhs) {
-                        Some(entry) => {
-                            report.scriptlet_exceptions += 1;
-                            scriptlet_exceptions.push((DomainSet::parse_cosmetic(lhs), entry));
-                        }
-                        None => report.skipped_invalid += 1,
+                // Every cosmetic/scriptlet/page-flag marker
+                // contains '#': a line without one is a
+                // network rule, and the seven marker scans
+                // below are skipped whole (most lines in a
+                // list set are network rules).
+                'cosmetic: {
+                    if !line.contains('#') {
+                        break 'cosmetic;
                     }
-                    continue;
-                }
-                if let Some(at) = line.find("##+js") {
-                    let (lhs, rhs) = (&line[..at], line[at + 5..].trim());
-                    match parse_scriptlet_call(rhs) {
-                        Some(entry) if scriptlet_supported(&entry.name) => {
-                            report.scriptlet_rules += 1;
-                            let domains = DomainSet::parse_cosmetic(lhs);
-                            if domains.include.is_empty() {
-                                generic_scriptlets.push(entry);
-                            } else {
-                                for host in &domains.include {
-                                    specific_scriptlets
-                                        .entry(host.clone())
-                                        .or_default()
-                                        .push(entry.clone());
-                                }
-                                // Negative scope entries (`~host`)
-                                // become subtractions, the cosmetic
-                                // convention in this engine.
-                                if !domains.exclude.is_empty() {
-                                    scriptlet_exceptions.push((
-                                        DomainSet {
-                                            include: domains.exclude,
-                                            exclude: Vec::new(),
-                                        },
-                                        entry,
-                                    ));
+                    if line.contains("#?#") || line.contains("#@?#") {
+                        report.skipped_procedural += 1;
+                        continue 'lines;
+                    }
+                    // --- scriptlets --------------------------
+                    // `host##+js(name, args...)` compiles into the
+                    // per-host payload when the name is in the
+                    // supported dispatch set; `#@#+js` lines are
+                    // exceptions, subtracted after the pass. Any
+                    // other scriptlet name is skipped-and-counted,
+                    // never approximated.
+                    if let Some(at) = line.find("#@#+js") {
+                        let (lhs, rhs) = (&line[..at], line[at + 6..].trim());
+                        match parse_scriptlet_call(rhs) {
+                            Some(entry) => {
+                                report.scriptlet_exceptions += 1;
+                                scriptlet_exceptions.push((DomainSet::parse_cosmetic(lhs), entry));
+                            }
+                            None => report.skipped_invalid += 1,
+                        }
+                        continue 'lines;
+                    }
+                    if let Some(at) = line.find("##+js") {
+                        let (lhs, rhs) = (&line[..at], line[at + 5..].trim());
+                        match parse_scriptlet_call(rhs) {
+                            Some(entry) if scriptlet_supported(&entry.name) => {
+                                report.scriptlet_rules += 1;
+                                let domains = DomainSet::parse_cosmetic(lhs);
+                                if domains.include.is_empty() {
+                                    // Exclude-only scope: generic
+                                    // entry PLUS a scoped
+                                    // exception, or it would run
+                                    // on the excluded host too.
+                                    if !domains.exclude.is_empty() {
+                                        scriptlet_exceptions.push((
+                                            DomainSet {
+                                                include: domains.exclude,
+                                                exclude: Vec::new(),
+                                            },
+                                            entry.clone(),
+                                        ));
+                                    }
+                                    generic_scriptlets.push(entry);
+                                } else {
+                                    for host in &domains.include {
+                                        specific_scriptlets
+                                            .entry(host.clone())
+                                            .or_default()
+                                            .push(entry.clone());
+                                    }
+                                    // Negative scope entries (`~host`)
+                                    // become subtractions, the cosmetic
+                                    // convention in this engine.
+                                    if !domains.exclude.is_empty() {
+                                        scriptlet_exceptions.push((
+                                            DomainSet {
+                                                include: domains.exclude,
+                                                exclude: Vec::new(),
+                                            },
+                                            entry,
+                                        ));
+                                    }
                                 }
                             }
+                            Some(_) => report.skipped_scriptlet += 1,
+                            None => report.skipped_invalid += 1,
                         }
-                        Some(_) => report.skipped_scriptlet += 1,
-                        None => report.skipped_invalid += 1,
+                        continue 'lines;
                     }
-                    continue;
-                }
-                if line.contains("#$?#") {
-                    report.skipped_other += 1;
-                    continue;
-                }
-                // `host#$#generichide` (and genericblock/elemhide)
-                // are page-flag declarations, not style rules —
-                // the only `#$#` content this engine honors. Other
-                // `#$#` lines (style injections) are skipped.
-                if let Some(at) = line.find("#$#") {
-                    let (lhs, rhs) = (&line[..at], line[at + 3..].trim());
-                    let flag = match rhs {
-                        "generichide" => Some(PageFlag::Generichide),
-                        "genericblock" => Some(PageFlag::Genericblock),
-                        "elemhide" => Some(PageFlag::Elemhide),
-                        _ => None,
-                    };
-                    if let Some(flag) = flag {
-                        let domains = DomainSet::parse_cosmetic(lhs);
-                        let scope = if domains.include.is_empty() && domains.exclude.is_empty() {
-                            None
-                        } else {
-                            Some(domains)
-                        };
-                        page_flags.push(scope, flag);
-                        report.page_flag_rules += 1;
-                    } else {
+                    if line.contains("#$?#") {
                         report.skipped_other += 1;
+                        continue 'lines;
                     }
-                    continue;
-                }
-                if let Some(at) = line.find("#@#") {
-                    let (lhs, sel) = (&line[..at], line[at + 3..].trim());
-                    if !valid_selector(sel) {
-                        report.skipped_invalid += 1;
-                        continue;
-                    }
-                    report.cosmetic_exceptions += 1;
-                    let domains = DomainSet::parse_cosmetic(lhs);
-                    if domains.include.is_empty() && domains.exclude.is_empty() {
-                        cosmetic_exceptions_generic.insert(sel.to_string());
-                    } else {
-                        specific_exceptions.push((domains, sel.to_string()));
-                    }
-                    continue;
-                }
-                if let Some(at) = line.find("##") {
-                    let (lhs, sel) = (&line[..at], line[at + 2..].trim());
-                    if !valid_selector(sel) {
-                        report.skipped_invalid += 1;
-                        continue;
-                    }
-                    // UBO ships PROCEDURAL filters under `##` too
-                    // — `##^script:has-text(...)` html filters
-                    // and selectors built on extended
-                    // pseudo-classes (`:has-text`, `:upward`, …).
-                    // They are classified procedural and skipped,
-                    // like their `#?#` spellings.
-                    if is_procedural_selector(sel) {
-                        report.skipped_procedural += 1;
-                        continue;
-                    }
-                    report.cosmetic_lines += 1;
-                    let domains = DomainSet::parse_cosmetic(lhs);
-                    if domains.include.is_empty() {
-                        // They are now recorded as inverted
-                        // exceptions, exactly like the
-                        // include+exclude case below, and reach the
-                        // page through the generic- exception
-                        // channel.
-                        generic_cosmetic.insert(sel.to_string());
-                        if !domains.exclude.is_empty() {
-                            specific_exceptions.push((
-                                DomainSet {
-                                    include: domains.exclude,
-                                    exclude: Vec::new(),
-                                },
-                                sel.to_string(),
-                            ));
+                    // `host#$#generichide` (and genericblock/elemhide)
+                    // are page-flag declarations, not style rules —
+                    // the only `#$#` content this engine honors. Other
+                    // `#$#` lines (style injections) are skipped.
+                    if let Some(at) = line.find("#$#") {
+                        let (lhs, rhs) = (&line[..at], line[at + 3..].trim());
+                        let flag = match rhs {
+                            "generichide" => Some(PageFlag::Generichide),
+                            "genericblock" => Some(PageFlag::Genericblock),
+                            "elemhide" => Some(PageFlag::Elemhide),
+                            _ => None,
+                        };
+                        if let Some(flag) = flag {
+                            let domains = DomainSet::parse_cosmetic(lhs);
+                            let scope = if domains.include.is_empty() && domains.exclude.is_empty()
+                            {
+                                None
+                            } else {
+                                Some(domains)
+                            };
+                            page_flags.push(scope, flag);
+                            report.page_flag_rules += 1;
+                        } else {
+                            report.skipped_other += 1;
                         }
-                    } else {
-                        for host in &domains.include {
-                            specific
-                                .entry(host.clone())
-                                .or_default()
-                                .insert(sel.to_string());
-                        }
-                        // Exclusions are applied below against
-                        // concrete host keys.
-                        if !domains.exclude.is_empty() {
-                            specific_exceptions.push((
-                                DomainSet {
-                                    include: domains.exclude,
-                                    exclude: Vec::new(),
-                                },
-                                sel.to_string(),
-                            ));
-                        }
+                        continue 'lines;
                     }
-                    continue;
+                    if let Some(at) = line.find("#@#") {
+                        let (lhs, sel) = (&line[..at], line[at + 3..].trim());
+                        if !valid_selector(sel) {
+                            report.skipped_invalid += 1;
+                            continue 'lines;
+                        }
+                        report.cosmetic_exceptions += 1;
+                        let domains = DomainSet::parse_cosmetic(lhs);
+                        if domains.include.is_empty() && domains.exclude.is_empty() {
+                            cosmetic_exceptions_generic.insert(sel.to_string());
+                        } else {
+                            specific_exceptions.push((domains, sel.to_string()));
+                        }
+                        continue 'lines;
+                    }
+                    if let Some(at) = line.find("##") {
+                        let (lhs, sel) = (&line[..at], line[at + 2..].trim());
+                        if !valid_selector(sel) {
+                            report.skipped_invalid += 1;
+                            continue 'lines;
+                        }
+                        // UBO ships PROCEDURAL filters under `##` too
+                        // — `##^script:has-text(...)` html filters
+                        // and selectors built on extended
+                        // pseudo-classes (`:has-text`, `:upward`, …).
+                        // They are classified procedural and skipped,
+                        // like their `#?#` spellings.
+                        if is_procedural_selector(sel) {
+                            report.skipped_procedural += 1;
+                            continue 'lines;
+                        }
+                        report.cosmetic_lines += 1;
+                        let domains = DomainSet::parse_cosmetic(lhs);
+                        if domains.include.is_empty() {
+                            // They are now recorded as inverted
+                            // exceptions, exactly like the
+                            // include+exclude case below, and reach the
+                            // page through the generic- exception
+                            // channel.
+                            generic_cosmetic.insert(sel.to_string());
+                            if !domains.exclude.is_empty() {
+                                specific_exceptions.push((
+                                    DomainSet {
+                                        include: domains.exclude,
+                                        exclude: Vec::new(),
+                                    },
+                                    sel.to_string(),
+                                ));
+                            }
+                        } else {
+                            for host in &domains.include {
+                                specific
+                                    .entry(host.clone())
+                                    .or_default()
+                                    .insert(sel.to_string());
+                            }
+                            // Exclusions are applied below against
+                            // concrete host keys.
+                            if !domains.exclude.is_empty() {
+                                specific_exceptions.push((
+                                    DomainSet {
+                                        include: domains.exclude,
+                                        exclude: Vec::new(),
+                                    },
+                                    sel.to_string(),
+                                ));
+                            }
+                        }
+                        continue 'lines;
+                    }
                 }
                 // --- network family --------------------------------
                 let exception = line.starts_with("@@");
@@ -2290,11 +2454,14 @@ impl ShieldEngine {
                     report.skipped_invalid += 1;
                     continue;
                 }
-                if body_src.starts_with('/') && body_src.ends_with('/') && body_src.len() >= 3 {
+                let (body_raw, opts, skip) = split_options(body_src);
+                // `/regex/` and `/regex/$script` alike:
+                // regex rules are skipped-and-counted,
+                // never compiled as literal patterns.
+                if body_raw.starts_with('/') && body_raw.ends_with('/') && body_raw.len() >= 3 {
                     report.skipped_regex += 1;
                     continue;
                 }
-                let (body_raw, opts, skip) = split_options(body_src);
                 match skip {
                     OptSkip::Unsupported => {
                         report.skipped_unsupported_option += 1;
@@ -2489,12 +2656,12 @@ impl ShieldEngine {
             generic_cosmetic.remove(sel);
         }
         for (domains, sel) in &specific_exceptions {
-            let hosts: Vec<String> = specific.keys().cloned().collect();
-            for host in hosts {
-                if domains.matches(&host) {
-                    if let Some(set) = specific.get_mut(&host) {
-                        set.remove(sel);
-                    }
+            // In place: cloning every host key per
+            // exception was quadratic allocation churn at
+            // list scale (exceptions x specific hosts).
+            for (host, set) in specific.iter_mut() {
+                if domains.matches(host) {
+                    set.remove(sel);
                 }
             }
         }
@@ -2593,6 +2760,45 @@ impl ShieldEngine {
             let mut gseen: HashSet<ScriptletEntry> = HashSet::new();
             generic_scriptlets.retain(|e| gseen.insert(e.clone()));
         }
+        // The runtime suppression channel: every scoped
+        // exception ships keyed by host, so an entry
+        // collected through the generic set or a
+        // parent-domain walk is still suppressed on the
+        // excepted host (and below it). The exclude half
+        // ships WITH the entry — dropping exclude-bearing
+        // exceptions here left the generic entry running
+        // on the very host the exception named. An
+        // exclude-only exception has no include host: it
+        // is global-minus-one and ships under the empty
+        // key. A fully global exception needs no channel
+        // (the generic retain above already removed it).
+        let generic_scriptlet_exceptions: HashMap<String, Vec<(ScriptletEntry, Vec<String>)>> = {
+            let mut map: HashMap<String, Vec<(ScriptletEntry, Vec<String>)>> = HashMap::new();
+            for (domains, entry) in &scriptlet_exceptions {
+                if domains.include.is_empty() && domains.exclude.is_empty() {
+                    continue;
+                }
+                let hosts: &[String] = if domains.include.is_empty() {
+                    &[]
+                } else {
+                    &domains.include
+                };
+                let item = (entry.clone(), domains.exclude.clone());
+                if hosts.is_empty() {
+                    let list = map.entry(String::new()).or_default();
+                    if !list.contains(&item) {
+                        list.push(item.clone());
+                    }
+                }
+                for host in hosts {
+                    let list = map.entry(host.clone()).or_default();
+                    if !list.contains(&item) {
+                        list.push(item.clone());
+                    }
+                }
+            }
+            map
+        };
         report.scriptlet_generic = generic_scriptlets.len();
         report.scriptlet_hosts = specific_scriptlets.len();
         report.scriptlet_entries = specific_scriptlets
@@ -2651,8 +2857,11 @@ impl ShieldEngine {
             generic_exceptions,
             generic_scriptlets,
             specific_scriptlets,
+            generic_scriptlet_exceptions,
             remove_rules,
             report,
+            cosmetic_cache: std::sync::OnceLock::new(),
+            scriptlet_cache: std::sync::OnceLock::new(),
         }
     }
 
@@ -3039,6 +3248,24 @@ impl ShieldEngine {
     /// (safety law 2, cosmetic half) and cannot throw into the
     /// page.
     pub fn build_cosmetic_script(&self, byte_budget: usize) -> (String, usize, usize) {
+        if let Some((script, hosts, generic, threshold)) = self.cosmetic_cache.get() {
+            if byte_budget >= *threshold {
+                return (script.clone(), *hosts, *generic);
+            }
+        }
+        let (script, hosts, generic, threshold) = self.build_cosmetic_script_uncached(byte_budget);
+        if byte_budget == usize::MAX {
+            let _ = self
+                .cosmetic_cache
+                .set((script.clone(), hosts, generic, threshold));
+        }
+        (script, hosts, generic)
+    }
+
+    /// The generation itself; also returns the exact
+    /// minimal budget that admits every specific host
+    /// (the cache's admission threshold above).
+    fn build_cosmetic_script_uncached(&self, byte_budget: usize) -> (String, usize, usize, usize) {
         // Page-flag scopes ship as (include, exclude)
         // pairs, one per declaration: flattening the
         // includes alone dropped every exclude, so
@@ -3075,48 +3302,85 @@ impl ShieldEngine {
         // full.
         let generic_json =
             serde_json::to_string(&self.generic_cosmetic).unwrap_or_else(|_| "[]".to_string());
+        // Serialized once, read twice (budget accounting
+        // and the payload): the old code serialized each
+        // of these twice. The generic-exception channel
+        // ships in full (it is small: exceptions against
+        // the generic set, keyed by host/entity) and
+        // counts toward the same budget accounting.
+        let gh_json = serde_json::to_string(&gh_scopes).unwrap_or_else(|_| "[]".to_string());
+        let eh_json = serde_json::to_string(&eh_scopes).unwrap_or_else(|_| "[]".to_string());
+        let ge_json =
+            serde_json::to_string(&self.generic_exceptions).unwrap_or_else(|_| "{}".to_string());
         let mut ordered: Vec<(&String, &Vec<String>)> = self.specific_cosmetic.iter().collect();
         ordered.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then(a.0.cmp(b.0)));
-        let mut map = serde_json::Map::new();
+        // Borrowed rows into a BTreeMap: the same sorted
+        // host order the old serde_json::Map produced,
+        // without cloning every host and selector into a
+        // Value tree first.
+        let mut map: std::collections::BTreeMap<&str, &Vec<String>> =
+            std::collections::BTreeMap::new();
         let mut count = 0usize;
-        let mut len = COSMETIC_RUNTIME.len()
+        let len0 = COSMETIC_RUNTIME.len()
             + generic_json.len()
-            + serde_json::to_string(&gh_scopes).map_or(0, |s| s.len())
-            + serde_json::to_string(&eh_scopes).map_or(0, |s| s.len())
-            + serde_json::to_string(&self.generic_exceptions).map_or(0, |s| s.len())
+            + gh_json.len()
+            + eh_json.len()
+            + ge_json.len()
             + 256; // JSON braces/keys overhead allowance
+        let mut len = len0;
+        // The all-hosts threshold, tracked over the full
+        // ordered sequence whether or not this budget
+        // admits each host.
+        let mut full_len = len0;
+        let mut threshold = 0usize;
         for (host, sels) in ordered {
             let approx = host.len() + sels.iter().map(|s| s.len() + 3).sum::<usize>() + 8;
+            if count > 0 {
+                threshold = threshold.max(full_len + approx);
+            }
+            full_len += approx;
             if count > 0 && len + approx > byte_budget {
                 continue;
             }
             len += approx;
             count += 1;
-            map.insert(
-                host.clone(),
-                serde_json::Value::Array(
-                    sels.iter()
-                        .map(|s| serde_json::Value::String(s.clone()))
-                        .collect(),
-                ),
-            );
+            map.insert(host.as_str(), sels);
         }
-        let specific_json = serde_json::to_string(&serde_json::Value::Object(map))
-            .unwrap_or_else(|_| "{}".to_string());
-        let gh_json = serde_json::to_string(&gh_scopes).unwrap_or_else(|_| "[]".to_string());
-        let eh_json = serde_json::to_string(&eh_scopes).unwrap_or_else(|_| "[]".to_string());
-        // The generic-exception channel ships
-        // in full (it is small: exceptions against the generic
-        // set, keyed by host/entity) and counts toward the same
-        // budget accounting.
-        let ge_json =
-            serde_json::to_string(&self.generic_exceptions).unwrap_or_else(|_| "{}".to_string());
+        let specific_json = serde_json::to_string(&map).unwrap_or_else(|_| "{}".to_string());
         let data = format!(
             "{{\"g\":{generic_json},\"s\":{specific_json},\"ge\":{ge_json},\"gh\":{gh_json},\"ghAll\":{gh_all},\"eh\":{eh_json},\"ehAll\":{eh_all}}}"
         );
-        let data = data.replace("</", "<\\/");
-        let script = COSMETIC_RUNTIME.replace("__PICO_SHIELD_DATA__", &data);
-        (script, count, self.generic_cosmetic.len())
+        let data = neutralize_script_close(data);
+        let script = splice_runtime_data(COSMETIC_RUNTIME, "__PICO_SHIELD_DATA__", &data);
+        (script, count, self.generic_cosmetic.len(), threshold)
+    }
+}
+
+/// `</` inside the data JSON would close the host
+/// document's script element early; neutralize it —
+/// but only pay the full copy when it is present.
+fn neutralize_script_close(data: String) -> String {
+    if data.contains("</") {
+        data.replace("</", "<\\/")
+    } else {
+        data
+    }
+}
+
+/// Splice `data` into the runtime template at `token`
+/// in one allocation sized for the result (the old
+/// `str::replace` scanned and copied the same way, but
+/// without the capacity hint).
+fn splice_runtime_data(runtime: &str, token: &str, data: &str) -> String {
+    match runtime.find(token) {
+        Some(at) => {
+            let mut script = String::with_capacity(runtime.len() - token.len() + data.len());
+            script.push_str(&runtime[..at]);
+            script.push_str(data);
+            script.push_str(&runtime[at + token.len()..]);
+            script
+        }
+        None => runtime.to_string(),
     }
 }
 
@@ -3157,10 +3421,32 @@ const EXTENDED_PSEUDOS: &[&str] = &[
     ":matches-path(",
     ":remove-attr(",
     ":remove-class(",
+    ":if(",
+    ":if-not(",
+    ":matches-property",
+    ":set-attr(",
 ];
 
 fn is_procedural_selector(sel: &str) -> bool {
-    sel.starts_with('^') || EXTENDED_PSEUDOS.iter().any(|p| sel.contains(p))
+    if sel.starts_with('^') {
+        return true;
+    }
+    // Every extended pseudo contains ':' — a selector
+    // without one (the overwhelming majority) is plain
+    // CSS, no scan of the denylist needed.
+    if !sel.contains(':') {
+        return false;
+    }
+    // Pseudo-class names are case-insensitive in HTML:
+    // `:HAS-TEXT(` is the same procedural filter. The
+    // lowercase copy is only needed when an ASCII
+    // uppercase letter is actually present.
+    if sel.bytes().any(|b| b.is_ascii_uppercase()) {
+        let lower = sel.to_ascii_lowercase();
+        EXTENDED_PSEUDOS.iter().any(|p| lower.contains(p))
+    } else {
+        EXTENDED_PSEUDOS.iter().any(|p| sel.contains(p))
+    }
 }
 
 /// The cosmetic runtime (document-start). Deliberately boring:
@@ -3251,7 +3537,26 @@ const COSMETIC_RUNTIME: &str = r#"(function () {
           st.id = "pico-shield-style";
           (document.head || document.documentElement).appendChild(st);
         }
-        if (st.textContent !== css) st.textContent = css;
+        if (st.__picoApplied === css) return;
+        st.__picoApplied = css;
+        st.textContent = "";
+        var sheet = st.sheet;
+        if (!sheet) { st.textContent = css; return; }
+        // Chunked insertRule with per-selector fallback:
+        // one invalid selector in a joined list would
+        // otherwise invalidate the ENTIRE cosmetic set.
+        for (var ci = 0; ci < sels.length; ci += 256) {
+          var chunk = sels.slice(ci, ci + 256);
+          try {
+            sheet.insertRule(chunk.join(",\n") + " { display: none !important; }", sheet.cssRules.length);
+          } catch (e) {
+            for (var si = 0; si < chunk.length; si++) {
+              try {
+                sheet.insertRule(chunk[si] + " { display: none !important; }", sheet.cssRules.length);
+              } catch (e2) { /* invalid selector: skip it alone */ }
+            }
+          }
+        }
       } catch (e) { /* page without a usable root: stay silent */ }
     }
     apply();
@@ -3503,6 +3808,21 @@ impl ShieldEngine {
     /// exist — is always included first, regardless of volume
     /// order. Returns (script, hosts_included, entries_included).
     pub fn build_scriptlet_script(&self, byte_budget: usize) -> (String, usize, usize) {
+        if let Some((script, hosts, entries, threshold)) = self.scriptlet_cache.get() {
+            if byte_budget >= *threshold {
+                return (script.clone(), *hosts, *entries);
+            }
+        }
+        let (script, hosts, entries, threshold) = self.build_scriptlet_script_uncached(byte_budget);
+        if byte_budget == usize::MAX {
+            let _ = self
+                .scriptlet_cache
+                .set((script.clone(), hosts, entries, threshold));
+        }
+        (script, hosts, entries)
+    }
+
+    fn build_scriptlet_script_uncached(&self, byte_budget: usize) -> (String, usize, usize, usize) {
         const PRIORITY: &[&str] = &[
             "www.youtube.com",
             "youtube.com",
@@ -3512,23 +3832,35 @@ impl ShieldEngine {
             "youtubekids.com",
             "youtube-nocookie.com",
         ];
-        let entry_json = |e: &ScriptletEntry| -> serde_json::Value {
-            let mut m = serde_json::Map::new();
-            m.insert("n".to_string(), serde_json::Value::String(e.name.clone()));
-            m.insert(
-                "a".to_string(),
-                serde_json::Value::Array(
-                    e.args
-                        .iter()
-                        .map(|a| serde_json::Value::String(a.clone()))
-                        .collect(),
-                ),
-            );
-            serde_json::Value::Object(m)
-        };
-        let generic_json = serde_json::to_string(&serde_json::Value::Array(
-            self.generic_scriptlets.iter().map(entry_json).collect(),
-        ))
+        // Borrowed entry rows: field order a/n/x is the
+        // old serde_json::Map's sorted-key output, without
+        // cloning every name and argument into a Value
+        // tree. `x` (the exclude list) ships only when
+        // non-empty, as before.
+        #[derive(serde::Serialize)]
+        struct EntryJson<'a> {
+            a: &'a Vec<String>,
+            n: &'a str,
+            #[serde(skip_serializing_if = "slice_is_empty")]
+            x: &'a [String],
+        }
+        fn slice_is_empty(v: &&[String]) -> bool {
+            v.is_empty()
+        }
+        fn entry_json(e: &ScriptletEntry) -> EntryJson<'_> {
+            EntryJson {
+                a: &e.args,
+                n: &e.name,
+                x: &[],
+            }
+        }
+        let generic_json = serde_json::to_string(
+            &self
+                .generic_scriptlets
+                .iter()
+                .map(entry_json)
+                .collect::<Vec<_>>(),
+        )
         .unwrap_or_else(|_| "[]".to_string());
         let mut ordered: Vec<(&String, &Vec<ScriptletEntry>)> =
             self.specific_scriptlets.iter().collect();
@@ -3539,10 +3871,35 @@ impl ShieldEngine {
                 .then(b.1.len().cmp(&a.1.len()))
                 .then(a.0.cmp(b.0))
         });
-        let mut map = serde_json::Map::new();
+        // The suppression channel ships whole (a dropped
+        // exception un-suppresses its entry), so its bytes
+        // count against the budget before any specific
+        // host is admitted.
+        let xmap: std::collections::BTreeMap<&str, Vec<EntryJson<'_>>> = self
+            .generic_scriptlet_exceptions
+            .iter()
+            .map(|(host, list)| {
+                (
+                    host.as_str(),
+                    list.iter()
+                        .map(|(e, exclude)| EntryJson {
+                            a: &e.args,
+                            n: &e.name,
+                            x: exclude.as_slice(),
+                        })
+                        .collect(),
+                )
+            })
+            .collect();
+        let x_json = serde_json::to_string(&xmap).unwrap_or_else(|_| "{}".to_string());
+        let mut map: std::collections::BTreeMap<&str, Vec<EntryJson<'_>>> =
+            std::collections::BTreeMap::new();
         let mut hosts = 0usize;
         let mut entries = self.generic_scriptlets.len();
-        let mut len = generic_json.len() + 512;
+        let len0 = generic_json.len() + x_json.len() + 512;
+        let mut len = len0;
+        let mut full_len = len0;
+        let mut threshold = 0usize;
         for (host, list) in ordered {
             let approx = host.len()
                 + list
@@ -3550,23 +3907,23 @@ impl ShieldEngine {
                     .map(|e| e.name.len() + e.args.iter().map(|a| a.len() + 3).sum::<usize>() + 10)
                     .sum::<usize>()
                 + 8;
+            if hosts > 0 {
+                threshold = threshold.max(full_len + approx);
+            }
+            full_len += approx;
             if hosts > 0 && len + approx > byte_budget {
                 continue;
             }
             len += approx;
             hosts += 1;
             entries += list.len();
-            map.insert(
-                host.clone(),
-                serde_json::Value::Array(list.iter().map(entry_json).collect()),
-            );
+            map.insert(host.as_str(), list.iter().map(entry_json).collect());
         }
-        let specific_json = serde_json::to_string(&serde_json::Value::Object(map))
-            .unwrap_or_else(|_| "{}".to_string());
-        let data = format!("{{\"g\":{generic_json},\"s\":{specific_json}}}");
-        let data = data.replace("</", "<\\/");
-        let script = SCRIPTLET_RUNTIME.replace("__PICO_SCRIPTLET_DATA__", &data);
-        (script, hosts, entries)
+        let specific_json = serde_json::to_string(&map).unwrap_or_else(|_| "{}".to_string());
+        let data = format!("{{\"g\":{generic_json},\"s\":{specific_json},\"x\":{x_json}}}");
+        let data = neutralize_script_close(data);
+        let script = splice_runtime_data(SCRIPTLET_RUNTIME, "__PICO_SCRIPTLET_DATA__", &data);
+        (script, hosts, entries, threshold)
     }
 
     /// The ONE document-start script the app injects: scriptlet
@@ -3664,6 +4021,49 @@ const SCRIPTLET_RUNTIME: &str = r#"(function () {
       if (labels.length >= 3 && labels[labels.length - 1].length === 2 &&
           /^(co|com|org|net|ac|gov|edu|or|ne)$/.test(labels[labels.length - 2])) etake = 2;
       addAll(D.s[labels[labels.length - 1 - etake] + ".*"]);
+    }
+    if (D.x) {
+      var banned = [];
+      if (D.x[""]) banned = banned.concat(D.x[""]);
+      var xcur = host;
+      for (;;) {
+        if (D.x[xcur]) banned = banned.concat(D.x[xcur]);
+        var xi = xcur.indexOf(".");
+        if (xi < 0) break;
+        xcur = xcur.slice(xi + 1);
+      }
+      if (labels.length >= 2) {
+        var xek = labels[labels.length - 1 - etake] + ".*";
+        if (D.x[xek]) banned = banned.concat(D.x[xek]);
+      }
+      if (banned.length) {
+        var xek2 = labels.length >= 2
+          ? labels[labels.length - 1 - etake] + ".*" : "";
+        entries = entries.filter(function (e) {
+          for (var bi = 0; bi < banned.length; bi++) {
+            var b = banned[bi];
+            if (b.n !== e.n) continue;
+            // The exception's own exclude list: on an
+            // excluded host (or below it, or under its
+            // entity key) this ban does not apply.
+            var banExcluded = false;
+            if (b.x) {
+              for (var xi2 = 0; xi2 < b.x.length; xi2++) {
+                var ex = b.x[xi2];
+                if (host === ex || host.endsWith("." + ex) || ex === xek2) {
+                  banExcluded = true;
+                  break;
+                }
+              }
+            }
+            if (banExcluded) continue;
+            if (!b.a || !b.a.length) return false;
+            if (b.a.length === (e.a || []).length &&
+                b.a.join("\u0001") === (e.a || []).join("\u0001")) return false;
+          }
+          return true;
+        });
+      }
     }
     window.__picoShieldScriptlets = 1;
     if (!entries.length) return;
@@ -5002,6 +5402,163 @@ mod tests {
     }
 
     #[test]
+    fn exclude_only_scriptlet_does_not_apply_on_excluded_host() {
+        // `~host##+js(...)` is "everywhere except host":
+        // filing it as an unconditional generic entry ran
+        // the scriptlet on the excluded host too.
+        let e = engine("~example.com##+js(set, x, true)");
+        let (script, _, _) = e.build_scriptlet_script(usize::MAX);
+        assert!(
+            script.contains("\"example.com\""),
+            "exclusion must ship in the payload: {script}"
+        );
+        // The runtime must consult the exclusion channel.
+        assert!(script.contains("D.x"), "runtime reads exclusions");
+    }
+
+    #[test]
+    fn negated_party_aliases_invert_and_flag_misforms_skip() {
+        let page = "https://news.example/";
+        // ~3p = first-party only; ~1p = third-party only.
+        let e = engine("||ads.example^$~3p");
+        assert!(
+            e.decide(
+                "https://ads.example/a.js",
+                "https://ads.example/",
+                ResourceType::Script
+            )
+            .is_block(),
+            "~3p blocks first-party"
+        );
+        assert!(
+            !e.decide("https://ads.example/a.js", page, ResourceType::Script)
+                .is_block(),
+            "~3p must not block third-party"
+        );
+        let e = engine("||ads.example^$~1p");
+        assert!(e
+            .decide("https://ads.example/a.js", page, ResourceType::Script)
+            .is_block());
+        assert!(!e
+            .decide(
+                "https://ads.example/a.js",
+                "https://ads.example/",
+                ResourceType::Script
+            )
+            .is_block());
+        // Negated/value-bearing flag forms are not uBO
+        // syntax: skip-and-count, never misapply.
+        for list in [
+            "||ads.example^$~badfilter",
+            "@@||ads.example^$~generichide",
+            "@@||ads.example^$~elemhide",
+            "||ads.example^$important=foo",
+            "||ads.example^$script=foo",
+            "||ads.example^$third-party=x",
+        ] {
+            let e = engine(list);
+            assert_eq!(
+                e.report().skipped_unsupported_option,
+                1,
+                "{list} must skip as unsupported"
+            );
+            assert_eq!(e.report().network_rules, 0, "{list}");
+            assert_eq!(e.report().page_flag_rules, 0, "{list}");
+        }
+    }
+
+    #[test]
+    fn method_negated_value_form_is_honored() {
+        // Real uBO syntax is `$method=~get`, not `$~method=get`.
+        let e = engine("||ads.example^$method=~get");
+        let page = "https://news.example/";
+        assert_eq!(e.report().skipped_unsupported_option, 0);
+        assert!(e
+            .decide_with_method(
+                "https://ads.example/a",
+                page,
+                ResourceType::Other,
+                Some("POST")
+            )
+            .is_block());
+        assert!(!e
+            .decide_with_method(
+                "https://ads.example/a",
+                page,
+                ResourceType::Other,
+                Some("GET")
+            )
+            .is_block());
+    }
+
+    #[test]
+    fn regex_rule_with_options_is_skipped_as_regex() {
+        for list in ["/ads[0-9]+/$script", "@@/ads[0-9]+/$image"] {
+            let e = engine(list);
+            assert_eq!(e.report().skipped_regex, 1, "{list}");
+            assert_eq!(e.report().network_rules, 0, "{list}");
+            assert_eq!(e.report().network_exceptions, 0, "{list}");
+        }
+    }
+
+    #[test]
+    fn empty_domain_option_and_encoded_removeparam_name() {
+        // `$domain=` with no value must not widen to
+        // everywhere.
+        for list in [
+            "||ads.example^$domain=",
+            "||ads.example^$to=",
+            "||ads.example^$domain=~",
+        ] {
+            let e = engine(list);
+            assert_eq!(e.report().skipped_unsupported_option, 1, "{list}");
+        }
+        // Percent-encoded parameter names are the same
+        // parameter.
+        let e = engine("||tracker.example^$removeparam=utm_source");
+        assert_eq!(
+            e.rewritten_url(
+                "https://tracker.example/p?utm%5Fsource=x&id=7",
+                "https://news.example/",
+                ResourceType::Document,
+                Some("GET"),
+            ),
+            Some("https://tracker.example/p?id=7".to_string())
+        );
+    }
+
+    #[test]
+    fn procedural_pseudo_case_and_invalid_selector_isolation() {
+        // Uppercase extended pseudos are the same uBO
+        // procedural filters; shipping one as plain CSS
+        // invalidates the joined selector list.
+        let e = engine("example.com##.ad:HAS-TEXT(sponsored)\nexample.com##.ad:if(.x)");
+        assert_eq!(e.report().skipped_procedural, 2);
+        assert_eq!(e.report().cosmetic_lines, 0);
+        // The runtime inserts rules in chunks with a
+        // per-selector fallback, so one invalid selector
+        // cannot kill the whole cosmetic set.
+        let e = engine("##.generic-ad");
+        let (script, _, _) = e.build_cosmetic_script(usize::MAX);
+        assert!(script.contains("insertRule"), "{script}");
+    }
+
+    #[test]
+    fn trailing_wildcard_before_end_anchor_matches_rest() {
+        let page = "https://news.example/";
+        let e = engine("abc*|");
+        assert!(e
+            .decide("https://cdn.example/abcXYZ", page, ResourceType::Other)
+            .is_block());
+        assert!(e
+            .decide("https://cdn.example/abc", page, ResourceType::Other)
+            .is_block());
+        assert!(!e
+            .decide("https://cdn.example/abdXYZ", page, ResourceType::Other)
+            .is_block());
+    }
+
+    #[test]
     fn page_state_pending_liveness_follows_the_navigation() {
         // Lite's provisional watch fact rides this state:
         // a live pending watch target exempts before commit,
@@ -5400,5 +5957,77 @@ mod tests {
         assert!(script.contains("flagOn(D.gh, D.ghAll)"));
         assert!(script.contains("flagOn(D.eh, D.ehAll)"));
         assert!(script.contains("excluded = true"));
+    }
+
+    #[test]
+    fn ac_scan_matches_naive_needle_search() {
+        // Overlapping needles, suffix needles, needles
+        // sharing prefixes: the frozen transition shape
+        // (sorted vectors + dense root) must report the
+        // same occurrence multiset a naive search does.
+        let needles: Vec<String> = [
+            "ad", "ads", "banner", "ban", "x.js", ".js", "tracker", "track", "a",
+        ]
+        .iter()
+        .map(|n| n.to_string())
+        .collect();
+        let ac = AhoCorasick::build(&needles);
+        for text in [
+            "https://ads.example.com/banner.js",
+            "nothing here",
+            "adadads trackerx.js",
+            "aaaa",
+            "",
+        ] {
+            let mut got: Vec<u32> = Vec::new();
+            ac.scan(text.as_bytes(), |id| got.push(id));
+            got.sort_unstable();
+            let mut want: Vec<u32> = Vec::new();
+            for (id, needle) in needles.iter().enumerate() {
+                let mut from = 0usize;
+                while let Some(at) = text[from..].find(needle.as_str()) {
+                    want.push(id as u32);
+                    from += at + 1;
+                }
+            }
+            want.sort_unstable();
+            assert_eq!(got, want, "text={text}");
+        }
+    }
+
+    #[test]
+    fn cached_full_scripts_match_fresh_builds() {
+        // The install sequence (derive budget from the
+        // full script, then build under it) must produce
+        // byte-identical scripts to a fresh unbounded
+        // build, for both layers; and a small budget
+        // after the cache is warm must still trim hosts
+        // exactly as a cold small-budget build does.
+        let mut list = String::new();
+        for i in 0..60 {
+            list.push_str(&format!("host{i}.example.com##.ad-{i}\n"));
+            list.push_str(&format!(
+                "host{i}.example.com##+js(set, adblock{i}, true)\n"
+            ));
+        }
+        list.push_str("##.generic-ad\n##+js(set, generic, true)\n");
+        let e = engine(&list);
+        let (cold_small, cold_hosts, _) = e.build_cosmetic_script(1);
+        assert_eq!(cold_hosts, 1, "tiny budget admits the first host only");
+        let cosmetic_budget = e.derived_cosmetic_budget();
+        let scriptlet_budget = e.derived_scriptlet_budget();
+        let (via_cache, hosts, generic) = e.build_cosmetic_script(cosmetic_budget);
+        let (full, full_hosts, full_generic) = e.build_cosmetic_script(usize::MAX);
+        assert_eq!(via_cache, full);
+        assert_eq!((hosts, generic), (full_hosts, full_generic));
+        let (s_via_cache, s_hosts, s_entries) = e.build_scriptlet_script(scriptlet_budget);
+        let (s_full, s_full_hosts, s_full_entries) = e.build_scriptlet_script(usize::MAX);
+        assert_eq!(s_via_cache, s_full);
+        assert_eq!((s_hosts, s_entries), (s_full_hosts, s_full_entries));
+        // Warm cache, tiny budget: still trimmed, and
+        // identical to the cold tiny-budget build.
+        let (warm_small, warm_hosts, _) = e.build_cosmetic_script(1);
+        assert_eq!(warm_hosts, 1);
+        assert_eq!(warm_small, cold_small);
     }
 }

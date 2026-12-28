@@ -840,6 +840,14 @@ impl QueryScratch {
     /// most of the scan's cost.
     fn fill(&mut self, title: &str, url: &str) {
         fill_lower(&mut self.title_l, title);
+        self.fill_url(url);
+    }
+
+    /// The URL half of [`QueryScratch::fill`], split out so
+    /// the matcher below can skip it: at the caps the
+    /// keystroke scan lowercases 3,000 URLs, and a query
+    /// whose terms all land in the title never reads them.
+    fn fill_url(&mut self, url: &str) {
         fill_lower(&mut self.url_l, url);
         // For an ASCII http(s) URL with a plain host,
         // the host is an ASCII-lowercased substring of
@@ -899,6 +907,47 @@ fn matches_terms(terms: &[&str], s: &QueryScratch) -> bool {
     terms
         .iter()
         .all(|term| s.title_l.contains(term) || s.url_l.contains(term) || s.host.contains(term))
+}
+
+/// `matches_terms` over one entry, filling the scratch
+/// lazily: the title is lowercased first, and the URL/host
+/// half is filled only when some term missed the title
+/// (the only case the URL fields can change the verdict).
+/// An empty term list matches without touching either
+/// field. The verdict is exactly `matches_terms` after a
+/// full `fill` — pinned by the differential test below.
+fn matches_entry(terms: &[&str], scratch: &mut QueryScratch, title: &str, url: &str) -> bool {
+    if terms.is_empty() {
+        return true;
+    }
+    fill_lower(&mut scratch.title_l, title);
+    // Terms the title missed are the only ones the URL
+    // fields can still satisfy; checking just those
+    // avoids re-scanning the title in `matches_terms`.
+    // (More than eight terms — a pasted sentence, not a
+    // keystroke — takes the plain path.)
+    if terms.len() > 8 {
+        if terms.iter().all(|term| scratch.title_l.contains(term)) {
+            return true;
+        }
+        scratch.fill_url(url);
+        return matches_terms(terms, scratch);
+    }
+    let mut missed: [&str; 8] = [""; 8];
+    let mut missed_len = 0usize;
+    for term in terms {
+        if !scratch.title_l.contains(term) {
+            missed[missed_len] = term;
+            missed_len += 1;
+        }
+    }
+    if missed_len == 0 {
+        return true;
+    }
+    scratch.fill_url(url);
+    missed[..missed_len]
+        .iter()
+        .all(|term| scratch.url_l.contains(term) || scratch.host.contains(term))
 }
 
 /// ```text
@@ -1587,8 +1636,7 @@ impl NavStore {
         let mut scratch = query_scratch("", "");
         let mut out = Vec::new();
         for e in &self.history {
-            scratch.fill(&e.title, &e.url);
-            if matches_terms(&terms, &scratch) {
+            if matches_entry(&terms, &mut scratch, &e.title, &e.url) {
                 out.push(e.clone());
             }
         }
@@ -1614,8 +1662,7 @@ impl NavStore {
             if out.len() >= limit {
                 return out;
             }
-            scratch.fill(&b.title, &b.url);
-            if matches_terms(&terms, &scratch) {
+            if matches_entry(&terms, &mut scratch, &b.title, &b.url) {
                 out.push(Suggestion {
                     url: b.url.clone(),
                     title: b.title.clone(),
@@ -1635,31 +1682,47 @@ impl NavStore {
         // scores are then precomputed ONCE per surviving entry
         // and carried into the sort, instead of being
         // recomputed on both sides of every comparison.
-        let mut hist: Vec<(&HistoryEntry, u64)> = Vec::new();
-        for e in &self.history {
+        let mut hist: Vec<(&HistoryEntry, u64, usize)> = Vec::new();
+        for (idx, e) in self.history.iter().enumerate() {
             if e.unproven {
                 continue;
             }
-            scratch.fill(&e.title, &e.url);
-            if !matches_terms(&terms, &scratch) {
+            if !matches_entry(&terms, &mut scratch, &e.title, &e.url) {
                 continue;
             }
             if !bookmark_keys.is_empty() && bookmark_keys.contains(&canonical_nav_key(&e.url)) {
                 continue;
             }
-            hist.push((e, frecency_score(e, now_ms)));
+            hist.push((e, frecency_score(e, now_ms), idx));
         }
-        hist.sort_by(|(a, a_score), (b, b_score)| {
-            // The comparator principle —
-            // has-been-typed beats never-typed, ahead of
-            // the frecency order itself.
+        // The comparator principle — has-been-typed beats
+        // never-typed, ahead of the frecency order itself.
+        // The store index is the final tiebreak: it makes
+        // the order total and reproduces the old stable
+        // sort exactly, which is what lets the top-`need`
+        // selection below return the identical rows a full
+        // sort did (a broad query matches most of the
+        // 2,000-entry store; the dropdown shows `limit`).
+        let rank = |(a, a_score, a_idx): &(&HistoryEntry, u64, usize),
+                    (b, b_score, b_idx): &(&HistoryEntry, u64, usize)| {
             (b.typed_visits > 0)
                 .cmp(&(a.typed_visits > 0))
                 .then_with(|| b_score.cmp(a_score))
                 .then_with(|| b.last_visited.cmp(&a.last_visited))
                 .then_with(|| a.url.cmp(&b.url))
-        });
-        for (e, _score) in hist {
+                .then_with(|| a_idx.cmp(b_idx))
+        };
+        let need = limit.saturating_sub(out.len());
+        if need == 0 {
+            hist.clear();
+        } else if hist.len() > need.saturating_mul(4) {
+            hist.select_nth_unstable_by(need, rank);
+            hist.truncate(need);
+            hist.sort_by(rank);
+        } else {
+            hist.sort_by(rank);
+        }
+        for (e, _score, _idx) in hist {
             if out.len() >= limit {
                 break;
             }
@@ -1671,6 +1734,162 @@ impl NavStore {
         }
         out
     }
+}
+
+// ---------------------------------------------------------------------------
+// Page payloads (the JSON the start/history surfaces render)
+// ---------------------------------------------------------------------------
+//
+// Built by direct serialization of borrowed rows, never a
+// `serde_json::Value` tree: at the caps the tree cloned
+// every URL, title and icon URI into heap values before
+// serializing them back out — measured as most of the
+// push cost. Field order in each row struct is the old
+// `json!` output order (serde_json's map sorted keys), so
+// the history/recent bytes are unchanged; the equivalence
+// test pins them against the old shapes.
+
+/// One history row in a page payload.
+#[derive(Serialize)]
+struct HistoryPayloadRow<'a> {
+    #[serde(rename = "iconHost")]
+    icon_host: Option<String>,
+    #[serde(rename = "lastVisited")]
+    last_visited: u64,
+    title: &'a str,
+    url: &'a str,
+    visits: u32,
+}
+
+/// One bookmark row in a page payload.
+#[derive(Serialize)]
+struct BookmarkPayloadRow<'a> {
+    #[serde(rename = "addedAt")]
+    added_at: u64,
+    #[serde(rename = "iconHost")]
+    icon_host: Option<String>,
+    title: &'a str,
+    url: &'a str,
+}
+
+/// The version-2 payload envelope shared by the history
+/// and bookmarks surfaces: `{v:2, entries:[…],
+/// icons:{hostKey: dataUri, …}}`. The side map carries
+/// each host's URI exactly once; the page resolves
+/// `icons[entry.iconHost]` at render. Only hosts that
+/// actually have a cached icon appear in the map.
+#[derive(Serialize)]
+struct NavPayload<'a, Row> {
+    entries: Vec<Row>,
+    icons: std::collections::BTreeMap<&'a str, &'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    query: Option<&'a str>,
+    v: u32,
+}
+
+fn nav_payload<Row: Serialize>(
+    entries: Vec<Row>,
+    icons: std::collections::BTreeMap<&str, &str>,
+    query: Option<&str>,
+) -> String {
+    serde_json::to_string(&NavPayload {
+        entries,
+        icons,
+        query,
+        v: 2,
+    })
+    .unwrap_or_else(|_| "{\"entries\":[],\"icons\":{},\"v\":2}".to_string())
+}
+
+/// The History page's payload (see `NavPayload`).
+/// `query` tags a search answer so the page can drop a
+/// stale one; the full-list push passes `None`.
+pub fn history_payload_json(
+    entries: &[HistoryEntry],
+    icons: &std::collections::HashMap<String, String>,
+    query: Option<&str>,
+) -> String {
+    let mut side: std::collections::BTreeMap<&str, &str> = std::collections::BTreeMap::new();
+    let mut rows: Vec<HistoryPayloadRow<'_>> = Vec::with_capacity(entries.len());
+    for e in entries {
+        let key = super::icons::icon_host_key(&e.url);
+        if let Some(k) = &key {
+            if let Some((stored, uri)) = icons.get_key_value(k) {
+                side.entry(stored.as_str()).or_insert(uri.as_str());
+            }
+        }
+        rows.push(HistoryPayloadRow {
+            icon_host: key,
+            last_visited: e.last_visited,
+            title: &e.title,
+            url: &e.url,
+            visits: e.visits,
+        });
+    }
+    nav_payload(rows, side, query)
+}
+
+/// The bookmarks payload, same version-2 envelope as
+/// history. Bookmarks used to carry the icon URI inline
+/// per row: at the 1,000-bookmark cap over ~100 hosts
+/// that repeated each multi-KB data URI ~10 times —
+/// measured 8.1 MB of JSON per push with 8 KB URIs,
+/// against ~0.9 MB with the side map.
+pub fn bookmarks_payload_json(
+    bookmarks: &[Bookmark],
+    icons: &std::collections::HashMap<String, String>,
+) -> String {
+    let mut side: std::collections::BTreeMap<&str, &str> = std::collections::BTreeMap::new();
+    let mut rows: Vec<BookmarkPayloadRow<'_>> = Vec::with_capacity(bookmarks.len());
+    for b in bookmarks {
+        let key = super::icons::icon_host_key(&b.url);
+        if let Some(k) = &key {
+            if let Some((stored, uri)) = icons.get_key_value(k) {
+                side.entry(stored.as_str()).or_insert(uri.as_str());
+            }
+        }
+        rows.push(BookmarkPayloadRow {
+            added_at: b.added_at,
+            icon_host: key,
+            title: &b.title,
+            url: &b.url,
+        });
+    }
+    nav_payload(rows, side, None)
+}
+
+/// One recent-history row (the start page's tiles): the
+/// icon rides inline — the list is a handful of rows, so
+/// a side map would save nothing.
+#[derive(Serialize)]
+struct RecentPayloadRow<'a> {
+    icon: Option<&'a str>,
+    #[serde(rename = "lastVisited")]
+    last_visited: u64,
+    title: &'a str,
+    url: &'a str,
+    visits: u32,
+}
+
+/// The start page's recent-history payload: a bare array
+/// of rows, icon inline or JSON null.
+pub fn recent_payload_json(
+    entries: &[HistoryEntry],
+    icons: &std::collections::HashMap<String, String>,
+) -> String {
+    let rows: Vec<RecentPayloadRow<'_>> = entries
+        .iter()
+        .map(|e| RecentPayloadRow {
+            icon: super::icons::icon_host_key(&e.url)
+                .and_then(|key| icons.get(&key))
+                .map(String::as_str),
+            last_visited: e.last_visited,
+            title: &e.title,
+            url: &e.url,
+            visits: e.visits,
+        })
+        .collect();
+    serde_json::to_string(&rows).unwrap_or_else(|_| "[]".to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -2694,6 +2913,11 @@ mod tests {
             ("  alpha   page  ", "Alpha Page", "https://example.com/a"),
             ("   ", "anything", "https://example.com/"),
         ];
+        // One scratch reused across every case, exactly as
+        // the keystroke scan reuses it: the lazy matcher
+        // must never let a previous entry's URL fields leak
+        // into the next entry's verdict.
+        let mut lazy = query_scratch("", "");
         for (q, title, url) in cases {
             let scratch = query_scratch(title, url);
             assert_eq!(
@@ -2701,7 +2925,165 @@ mod tests {
                 matches_scratch(q, &scratch),
                 "q={q} title={title} url={url}"
             );
+            let ql = q.trim().to_lowercase();
+            let terms: Vec<&str> = ql.split_whitespace().collect();
+            assert_eq!(
+                matches_query(q, title, url),
+                matches_entry(&terms, &mut lazy, title, url),
+                "lazy q={q} title={title} url={url}"
+            );
         }
+    }
+
+    #[test]
+    fn suggestions_top_k_matches_full_sort_order() {
+        // 200 matches for one query, heavy ties (same typed
+        // flag, score and last-visited inside each group):
+        // the top-8 selection must return the identical rows
+        // in the identical order a full stable sort did —
+        // typed first, then URL, then store order.
+        let mut s = NavStore::default();
+        for i in 0..200u64 {
+            s.history.push(HistoryEntry {
+                url: format!("https://h{:03}.example.com/", (i * 37) % 200),
+                title: "match page".to_string(),
+                last_visited: NOW - 1000,
+                visits: 3,
+                recent_visits: vec![NOW - 1000],
+                typed_visits: if i % 10 == 0 { 1 } else { 0 },
+                unproven: false,
+            });
+        }
+        let got: Vec<String> = s
+            .suggestions("match", NOW, 8)
+            .iter()
+            .map(|r| r.url.clone())
+            .collect();
+        // Brute-force reference: the pre-optimization order.
+        let mut all: Vec<&HistoryEntry> = s.history.iter().collect();
+        all.sort_by(|a, b| {
+            (b.typed_visits > 0)
+                .cmp(&(a.typed_visits > 0))
+                .then_with(|| frecency_score(b, NOW).cmp(&frecency_score(a, NOW)))
+                .then_with(|| b.last_visited.cmp(&a.last_visited))
+                .then_with(|| a.url.cmp(&b.url))
+        });
+        let want: Vec<String> = all.iter().take(8).map(|e| e.url.clone()).collect();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn page_payloads_match_old_shapes_and_resolve_icons() {
+        let entries = vec![
+            HistoryEntry {
+                url: "https://a.example/x".to_string(),
+                title: "A \"quoted\"".to_string(),
+                last_visited: 42,
+                visits: 3,
+                recent_visits: Vec::new(),
+                typed_visits: 0,
+                unproven: false,
+            },
+            HistoryEntry {
+                url: "https://b.example/y".to_string(),
+                title: "B".to_string(),
+                last_visited: 7,
+                visits: 1,
+                recent_visits: Vec::new(),
+                typed_visits: 0,
+                unproven: false,
+            },
+        ];
+        let marks = vec![
+            Bookmark {
+                url: "https://a.example/x".to_string(),
+                title: "A".to_string(),
+                added_at: 9,
+            },
+            Bookmark {
+                url: "https://a.example/z".to_string(),
+                title: "A2".to_string(),
+                added_at: 8,
+            },
+            Bookmark {
+                url: "https://b.example/y".to_string(),
+                title: "B".to_string(),
+                added_at: 7,
+            },
+        ];
+        let mut icons = std::collections::HashMap::new();
+        icons.insert(
+            "https://a.example".to_string(),
+            "data:image/png;base64,AAA".to_string(),
+        );
+        // History + recent: byte-identical to the old
+        // Value-tree builders (keys sorted by serde_json's
+        // map, which the row structs mirror).
+        let old_history = serde_json::json!({
+            "v": 2,
+            "entries": [
+                {"url": entries[0].url, "title": entries[0].title,
+                 "lastVisited": 42, "visits": 3,
+                 "iconHost": "https://a.example"},
+                {"url": entries[1].url, "title": entries[1].title,
+                 "lastVisited": 7, "visits": 1,
+                 "iconHost": "https://b.example"},
+            ],
+            "icons": {"https://a.example": "data:image/png;base64,AAA"},
+        })
+        .to_string();
+        assert_eq!(history_payload_json(&entries, &icons, None), old_history);
+        let mut old_query: serde_json::Value =
+            serde_json::from_str(&old_history).expect("old payload parses");
+        old_query
+            .as_object_mut()
+            .expect("object")
+            .insert("query".to_string(), serde_json::json!("a"));
+        assert_eq!(
+            history_payload_json(&entries, &icons, Some("a")),
+            old_query.to_string()
+        );
+        let old_recent = serde_json::json!([
+            {"url": entries[0].url, "title": entries[0].title,
+             "lastVisited": 42, "visits": 3,
+             "icon": "data:image/png;base64,AAA"},
+            {"url": entries[1].url, "title": entries[1].title,
+             "lastVisited": 7, "visits": 1, "icon": null},
+        ])
+        .to_string();
+        assert_eq!(recent_payload_json(&entries, &icons), old_recent);
+        // Bookmarks: the v2 envelope resolves to the same
+        // per-row icon the inline shape carried, with the
+        // shared host's URI present exactly once.
+        let payload: serde_json::Value =
+            serde_json::from_str(&bookmarks_payload_json(&marks, &icons))
+                .expect("bookmarks payload parses");
+        assert_eq!(payload["v"], 2);
+        let rows = payload["entries"].as_array().expect("entries array");
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0]["addedAt"], 9);
+        let resolved: Vec<Option<&str>> = rows
+            .iter()
+            .map(|r| {
+                r["iconHost"]
+                    .as_str()
+                    .and_then(|host| payload["icons"].get(host))
+                    .and_then(serde_json::Value::as_str)
+            })
+            .collect();
+        assert_eq!(
+            resolved,
+            vec![
+                Some("data:image/png;base64,AAA"),
+                Some("data:image/png;base64,AAA"),
+                None
+            ]
+        );
+        assert_eq!(
+            payload["icons"].as_object().expect("icons object").len(),
+            1,
+            "one URI for the shared host, not one per row"
+        );
     }
 
     #[test]

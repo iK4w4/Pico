@@ -48,8 +48,12 @@ body { min-height: 100vh; }
 .chip:hover { transform: translateY(-1px); }
 .chip:active { box-shadow: var(--neu-pressed); transform: translateY(0); }
 .chip svg { width: 15px; height: 15px; color: var(--faint); transition: color 120ms ease; }
-.chip:hover svg.tg { color: #229ED9; }
-.chip:hover svg.yt { color: #FF0033; }
+/* Brand hues were hard-coded and failed the 3:1 non-text
+   floor on most surfaces (Telegram blue 1.56:1 worst, in
+   17 of 32 themes; YouTube red 2.04:1 worst, in 7). The
+   accent token holds AA on every surface, and keyboard
+   focus warms the glyph exactly like hover. */
+.chip:hover svg, .chip:focus-visible svg { color: var(--accent); }
 
 .stats-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 @media (max-width: 560px) { .stats-grid { grid-template-columns: 1fr; } }
@@ -214,7 +218,9 @@ body { min-height: 100vh; }
 .bm-x:hover { color: var(--danger); }
 .bm-x:active { box-shadow: var(--neu-pressed); }
 .bm-x:focus-visible { opacity: 1; box-shadow: var(--neu-raised-sm), var(--neu-focus-ring) !important; }
-@media (hover: none) { .bm-x, .recent-x { opacity: 0.55; } }
+/* 0.85 holds the muted glyph above 3:1 in all 32 themes
+   (0.55 composited to ~2.2:1). */
+@media (hover: none) { .bm-x, .recent-x { opacity: 0.85; } }
 .recent .tile {
   width: 28px; height: 28px; flex: none; display: grid; place-items: center;
   border-radius: var(--r-md); font-size: 13px; font-weight: 700;
@@ -416,6 +422,7 @@ var recentsVis = document.getElementById("recents-vis");
 var recentsClear = document.getElementById("recents-clear");
 
 function renderServices(list) {
+  var capFocus = captureListFocus(servicesEl);
   while (servicesEl.firstChild) servicesEl.removeChild(servicesEl.firstChild);
   var n = 0;
   (list || []).forEach(function (s) {
@@ -423,6 +430,7 @@ function renderServices(list) {
     var a = document.createElement("a");
     a.className = "card";
     a.href = s.url;
+    a.title = s.url;
     var top = document.createElement("div"); top.className = "top";
     var port = document.createElement("span"); port.className = "port";
     port.textContent = ":" + s.port;
@@ -441,6 +449,7 @@ function renderServices(list) {
     servicesEl.appendChild(a);
   });
   emptyEl.style.display = n === 0 ? "" : "none";
+  restoreListFocus(servicesEl, capFocus, document.getElementById("bookmarks-search"));
 }
 
 function baseName(p) {
@@ -454,6 +463,7 @@ var recentsHidden = !!INIT.recentsHidden;
 function renderRecents(list) {
   if (Array.isArray(list)) currentRecents = list;
   var n = currentRecents.length;
+  var capFocus = captureListFocus(recentsEl);
   while (recentsEl.firstChild) recentsEl.removeChild(recentsEl.firstChild);
   currentRecents.forEach(function (p, i) {
     var row = document.createElement("div");
@@ -461,6 +471,7 @@ function renderRecents(list) {
     var a = document.createElement("a");
     a.className = "recent-main";
     a.href = "pico://recent/" + i;
+    a.title = p;
     var ic = document.createElement("span");
     ic.innerHTML = '<svg viewBox="0 0 24 24" class="ic"><path d="M6 2h9l5 5v15H6z"/><path d="M14 2v6h6"/></svg>'; /* constant markup only */
     var texts = document.createElement("span");
@@ -493,6 +504,7 @@ function renderRecents(list) {
     recentsHidden ? "pico://recents-visibility/show" : "pico://recents-visibility/hide");
   recentsClear.style.display = recentsHidden || n === 0 ? "none" : "";
   recentsEl.style.display = recentsHidden ? "none" : "";
+  restoreListFocus(recentsEl, capFocus, document.getElementById("bookmarks-search"));
 }
 
 function setRecentsHidden(h) {
@@ -513,10 +525,28 @@ var bookmarksEl = document.getElementById("bookmarks");
 var bookmarksHead = document.getElementById("bookmarks-head");
 var bookmarksCount = document.getElementById("bookmarks-count");
 var allBookmarks = [];
+var bookmarkIcons = {};
 var bookmarkQuery = "";
 var bookmarkSortAZ = false;
-function renderBookmarks(list) {
-  allBookmarks = Array.isArray(list) ? list : [];
+function bookmarkIcon(b) {
+  if (b && typeof b.iconHost === "string" && bookmarkIcons) {
+    var mapped = bookmarkIcons[b.iconHost];
+    if (typeof mapped === "string") return mapped;
+  }
+  return b ? b.icon : null;
+}
+function renderBookmarks(payload) {
+  /* Version-2 envelope {v:2, entries, icons}: each host's
+     icon URI rides once in the side map, not inline per
+     bookmark. A bare array (the old shape) still renders. */
+  if (payload && !Array.isArray(payload) && Array.isArray(payload.entries)) {
+    bookmarkIcons = (payload.icons && typeof payload.icons === "object")
+      ? payload.icons : {};
+    allBookmarks = payload.entries;
+  } else {
+    bookmarkIcons = {};
+    allBookmarks = Array.isArray(payload) ? payload : [];
+  }
   var terms = searchFold(bookmarkQuery).split(/\s+/).filter(Boolean);
   var filtered = allBookmarks.filter(function (b) {
     var title = searchFold(b.title);
@@ -535,6 +565,7 @@ function renderBookmarks(list) {
     });
   }
   var items = filtered.slice(0, 200);
+  var capFocus = captureListFocus(bookmarksEl);
   while (bookmarksEl.firstChild) bookmarksEl.removeChild(bookmarksEl.firstChild);
   items.forEach(function (b) {
     var wrap = document.createElement("div");
@@ -542,10 +573,11 @@ function renderBookmarks(list) {
     var a = document.createElement("a");
     a.className = "card";
     a.href = b.url;
+    a.title = b.url;
     var top = document.createElement("div"); top.className = "top";
     var tile = document.createElement("span"); tile.className = "port favtile";
     tile.textContent = (String(b.title || navHost(b.url) || "?").charAt(0) || "?").toUpperCase();
-    attachIcon(tile, b.icon);
+    attachIcon(tile, bookmarkIcon(b));
     var sc = navScheme(String(b.url || ""));
     var scheme = document.createElement("span");
     scheme.className = "scheme" + sc[1];
@@ -595,6 +627,7 @@ function renderBookmarks(list) {
         allBookmarks.length === 0;
     }
   }
+  restoreListFocus(bookmarksEl, capFocus, document.getElementById("bookmarks-search"));
   var bmNote = document.getElementById("bookmarks-note");
   if (bmNote) {
     bmNote.hidden = filtered.length <= items.length;
@@ -630,6 +663,7 @@ document.getElementById("bookmarks-export").addEventListener("click", function (
 var recentEl = document.getElementById("recent");
 function renderRecentHistory(list) {
   var items = Array.isArray(list) ? list : [];
+  var capFocus = captureListFocus(recentEl);
   while (recentEl.firstChild) recentEl.removeChild(recentEl.firstChild);
   items.forEach(function (e) {
     var row = document.createElement("div");
@@ -637,6 +671,7 @@ function renderRecentHistory(list) {
     var a = document.createElement("a");
     a.className = "recent-main";
     a.href = e.url;
+    a.title = e.url;
     var tile = document.createElement("span");
     tile.className = "tile favtile";
     tile.textContent = (String(e.title || navHost(e.url) || "?").charAt(0) || "?").toUpperCase();
@@ -656,6 +691,7 @@ function renderRecentHistory(list) {
   recentEl.style.display = items.length === 0 ? "none" : "";
   var recentEmpty = document.getElementById("recent-empty");
   if (recentEmpty) recentEmpty.hidden = items.length !== 0;
+  restoreListFocus(recentEl, capFocus, document.getElementById("bookmarks-search"));
 }
 
 /* Listeners that are not dev servers get ONE muted aggregate

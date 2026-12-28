@@ -269,14 +269,14 @@ pub fn render(d: &Diagnostics) -> String {
          Rendering: {}\n\
          Tabs: {} ({} pinned) · Bookmarks: {} · History entries: {} · Downloads active: {}\n\
          Updates: auto-check {} · state {} · pending attempts {} · install {}\n",
-        d.version,
+        clean_token(Some(&d.version)),
         clean_token(d.webview_runtime.as_deref()),
         clean_token(Some(&d.arch)),
         logical(d.window_width),
         logical(d.window_height),
         scale,
-        d.theme_mode,
-        d.palette,
+        clean_token(Some(&d.theme_mode)),
+        clean_token(Some(&d.palette)),
         on_off(d.shield_on),
         shield_note,
         lists_state(&d.shield_lists_state),
@@ -485,6 +485,21 @@ mod tests {
         let text = render(&d);
         assert!(text.contains("pending attempts 0 · install managed"));
         assert!(!text.contains("WinGet\\Packages"));
+    }
+
+    #[test]
+    fn version_theme_and_palette_cannot_inject_report_lines() {
+        // Same closed-shape discipline as runtime/arch:
+        // these three strings arrive from state/assembly
+        // and must not break the report's line shape.
+        let mut d = sample(String::new());
+        d.version = "0.45.2\nInjected: line".to_string();
+        d.theme_mode = "dark\nInjected: line".to_string();
+        d.palette = "royal\u{202e}evil".to_string();
+        let text = render(&d);
+        assert!(!text.contains("\nInjected"), "{text}");
+        assert!(!text.contains('\u{202e}'));
+        assert!(text.starts_with("Pico 0.45.2Injected line diagnostics\n"));
     }
 
     #[test]

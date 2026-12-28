@@ -14,7 +14,7 @@
   <a href="https://github.com/iK4w4/Pico/releases"><img src="https://img.shields.io/github/v/release/iK4w4/Pico" alt="Release"></a>
   <img src="https://img.shields.io/badge/platform-Windows_10_%2F_11-333" alt="Platform">
   <img src="https://img.shields.io/badge/built_with-Rust-007ec6" alt="Built with">
-  <img src="https://img.shields.io/badge/download_size-~2.7_MB-brightgreen" alt="Download size">
+  <img src="https://img.shields.io/badge/download_size-~2.8_MB-brightgreen" alt="Download size">
   <img src="https://img.shields.io/badge/license-MIT-333" alt="License">
   <a href="https://github.com/iK4w4/Pico/actions/workflows/ci.yml"><img src="https://github.com/iK4w4/Pico/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
 </p>
@@ -63,7 +63,7 @@ connections, and the exe's SHA-256 in its notes.
 | **Screenshot, print, reader** | Ctrl+Shift+S saves the page as a PNG; Ctrl+P prints; Ctrl+Shift+R lifts the article into a clean column |
 | **Site panel & permissions** | Per-site Shield and Lite switches, zoom, and clearing a site's cookies, storage and permission answers from the address bar, with international (`xn--…`) names called out so a look-alike spelling is easy to spot; camera, microphone, location, notifications, clipboard reading and multiple automatic downloads ask first |
 | **The Shield** | Three-layer ad and tracker blocking on the real EasyList, EasyPrivacy and uBlock lists — downloaded in the background and kept fresh, never bundled; protects with the lists it has while the rest retry; fails open, loopback never blocked |
-| **Lite mode** | A page diet for heavy sites: exactly one video per page may play — the one you chose, and opening a watch page counts as choosing |
+| **Lite mode** | A page diet for heavy sites: images, fonts and previews are blocked on public pages (local pages are never touched), and exactly one video per page may play — the one you chose, and opening a watch page counts as choosing |
 | **16 themes** | Palette themes in light and dark that recolor everything live, internal pages included; or follow the Windows theme |
 | **Own right-click menu** | A menu in Pico's style for links, images, media and selections; the browser's built-in menu is off, and links carrying tracking parameters offer a clean copy with the trackers stripped |
 | **Shortcuts help** | F1 lists every keyboard shortcut, grouped and searchable by name or keys, with address-bar tips; its footer copies a short diagnostics report for support |
@@ -85,9 +85,9 @@ An install only goes ahead when the downloaded exe matches the
 SHA-256 published with the release. A missing or mismatched hash
 stops the update — there is no way past that check. If the new
 version fails, Pico rolls back to the exe you had, and that
-version is not offered automatically again; a manual check can
-still show it, and installing it again is then your explicit
-choice.
+version is not installed again: it is not offered automatically,
+and a manual check may still show it, but installing it is
+refused on every path.
 
 Your data is untouched by an update: settings, bookmarks, history,
 tabs and downloads live in Pico's data folder (below), and the
@@ -100,7 +100,9 @@ managed: Pico still checks and tells you when a new version is
 out, but it never downloads or replaces itself — the update
 dialog shows the command to run instead:
 `winget upgrade --id iK4w4.Pico --exact`. Close Pico first.
-Your data folder is the same either way.
+A Program Files copy can also just be replaced with the newer
+exe from the Releases page. Your data folder is the same
+either way.
 
 ## Where your data lives
 
@@ -149,8 +151,9 @@ or moved, and data already in the new home always wins.
   downloads page and use **Refresh link** on that row.
 - **The Shield seems off on first run** — the filter lists download
   in the background, list by list; the site panel shows each list's
-  state and offers Retry, and `pico.log` (in `%LOCALAPPDATA%\Pico\`)
-  says `shield: lists compiled` when they land.
+  state and offers Retry when a list is missing, and `pico.log`
+  (in `%LOCALAPPDATA%\Pico\`) says `shield: lists compiled` when
+  they land.
 - **A site looks broken** — turn the Shield or Lite off for a moment
   (toolbar toggles); both fail open by design.
 - **Reporting a problem** — make it happen once more, then press
@@ -167,9 +170,10 @@ or moved, and data already in the new home always wins.
 Pico stores no passwords and sends nothing anywhere except the
 requests your browsing makes, the downloads you start, a Google
 search when you type non-URL text into the address bar, the
-filter-list downloads, and the update check (a single request
+filter-list downloads, the update check (a single request
 asking for the latest release; the new exe itself is downloaded
-only when you click to install).
+only when you click to install), and loopback probes that look
+for your running dev servers on this machine.
 Cookies are scoped per download task and never logged, file names
 are made safe, the local server sits behind a host wall, and Pico's
 internal pages cannot be opened or driven by web content.

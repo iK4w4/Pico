@@ -219,3 +219,45 @@ function announceCount(el, message) {
     el.textContent = _announceBump ? message : message + "\u00a0";
   }, 1000);
 }
+
+/* List rebuilds (a push re-renders services/bookmarks/
+   history rows wholesale) must not drop keyboard focus to
+   <body> when the focused row is replaced. Capture the
+   focused control's identity inside a container before the
+   rebuild — its aria-label or href, plus its index among
+   the container's focusable controls — and restore after:
+   the same control when it still exists (a scan push), else
+   the control now at that index (the row just removed),
+   else the caller's fallback. Focus outside the container
+   (the search box, a toolbar button) captures nothing and
+   is never touched. */
+function listFocusables(container) {
+  return Array.prototype.slice.call(container.querySelectorAll(
+    "a[href], button:not([disabled]), input, select, [tabindex]"));
+}
+function captureListFocus(container) {
+  var ae = document.activeElement;
+  if (!ae || !container.contains(ae)) return null;
+  return {
+    label: ae.getAttribute ? ae.getAttribute("aria-label") : null,
+    href: ae.getAttribute ? ae.getAttribute("href") : null,
+    index: listFocusables(container).indexOf(ae)
+  };
+}
+function restoreListFocus(container, cap, fallbackEl) {
+  if (!cap) return;
+  var ae = document.activeElement;
+  if (ae && ae !== document.body && container.contains(ae)) return;
+  var ctls = listFocusables(container);
+  var target = null;
+  ctls.forEach(function (el) {
+    if (target) return;
+    if (cap.label && el.getAttribute("aria-label") === cap.label) target = el;
+    else if (!cap.label && cap.href && el.getAttribute("href") === cap.href) target = el;
+  });
+  if (!target && ctls.length) {
+    target = ctls[Math.min(Math.max(cap.index, 0), ctls.length - 1)];
+  }
+  if (!target) target = fallbackEl || null;
+  if (target) { try { target.focus(); } catch (e) {} }
+}

@@ -1256,9 +1256,16 @@ fn removal_is_withheld_when_the_log_cannot_be_carried() {
     let root = tmp("legacy-f7");
     let legacy = seed_appdata(&root);
     let home = root.join("local").join("Pico");
-    // Both carry destinations squatted by directories.
+    // Every carry destination squatted by a directory:
+    // pico.log, the sidecar, and every numbered fallback
+    // (carry_legacy_log's first-free-name walk) — only
+    // then can the log truly not be carried.
     fs::create_dir_all(home.join("pico.log")).expect("squat log");
     fs::create_dir_all(home.join("pico-legacy.log")).expect("squat sidecar");
+    for n in 2..=100 {
+        fs::create_dir_all(home.join(format!("pico-legacy-{n}.log")))
+            .expect("squat numbered sidecar");
+    }
     let outcome = migrate_legacy_home(&legacy, &home, true);
     assert!(outcome.attempted, "{outcome:?}");
     assert!(outcome.verified, "{outcome:?}");
@@ -1461,6 +1468,7 @@ fn save_task_releases_its_lock() {
         retry_not_before: 0,
         retry_restart: false,
         error_hint: None,
+        progress_epoch: 0,
     };
     save_task(&dir, &task).expect("save under lock");
     assert!(dir.join("7.json").is_file());
@@ -1507,6 +1515,7 @@ fn save_task_breaks_a_stale_lock() {
         retry_not_before: 0,
         retry_restart: false,
         error_hint: None,
+        progress_epoch: 0,
     };
     save_task(&dir, &task).expect("stale lock must not block the save");
     assert!(dir.join("9.json").is_file());
@@ -1541,6 +1550,7 @@ fn save_task_never_breaks_a_fresh_unmoved_lock() {
         retry_not_before: 0,
         retry_restart: false,
         error_hint: None,
+        progress_epoch: 0,
     };
     save_task(&dir, &task).expect("the save proceeds");
     assert!(dir.join("11.json").is_file());

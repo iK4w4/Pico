@@ -142,6 +142,21 @@ pub(super) fn attach_downloads_shortcut(view: &WebView, proxy: EventLoopProxy<Us
                             let _ = proxy.send_event(UserEvent::HelpShortcut);
                             return Ok(());
                         }
+                        // F5 reloads, Ctrl or not (the chrome
+                        // guard's exact shape: Shift/Alt veto).
+                        // Forwarded instead of left to the
+                        // native accelerator so the modal
+                        // guard can hold it and a failed tab
+                        // retries creation.
+                        if vk == 0x74
+                            && GetKeyState(i32::from(VK_SHIFT)) >= 0
+                            && GetKeyState(i32::from(VK_MENU)) >= 0
+                        {
+                            args.SetHandled(true)
+                                .map_err(|e| format!("SetHandled(): {e}"))?;
+                            let _ = proxy.send_event(UserEvent::ReloadShortcut);
+                            return Ok(());
+                        }
                         // Alt+Shift+D duplicates the active tab.
                         // Exact like the Ctrl chords: Alt and
                         // Shift both down, Ctrl up — Alt+D alone
@@ -198,6 +213,7 @@ pub(super) fn attach_downloads_shortcut(view: &WebView, proxy: EventLoopProxy<Us
                             0x4F if shift_down => UserEvent::BookmarksShortcut, // Ctrl+Shift+O
                             0x4F if !shift_down => UserEvent::OpenFileShortcut, // VK_O
                             0x52 if shift_down => UserEvent::ReaderShortcut,  // Ctrl+Shift+R
+                            0x52 => UserEvent::ReloadShortcut,                // Ctrl+R
                             // VK_OEM_PLUS accepts Shift: on a US
                             // layout Ctrl+Plus IS Ctrl+Shift+=,
                             // and vetoing Shift let WebView2's
@@ -744,7 +760,9 @@ pub(super) fn attach_favicon(view: &WebView, tab: u64, proxy: EventLoopProxy<Use
                                             if read == 0 {
                                                 break;
                                             }
-                                            out.extend_from_slice(&buf[..read as usize]);
+                                            out.extend_from_slice(
+                                                &buf[..(read as usize).min(buf.len())],
+                                            );
                                             if out.len() > icons::MAX_ICON_BYTES {
                                                 out.clear();
                                                 break;

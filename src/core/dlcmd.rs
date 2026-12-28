@@ -412,6 +412,13 @@ pub fn looks_like_dl_body(body: &str) -> bool {
 /// `"unknown"` otherwise. Mirrors dlaction's
 /// `action_label`.
 pub fn action_label(body: &str) -> &'static str {
+    // Same cap as the parser: the label is derived for the
+    // log line even on denied bodies, and a hostile page
+    // must not make the app JSON-parse an unbounded body
+    // just to name it.
+    if body.len() > MAX_DL_BODY_BYTES {
+        return "unknown";
+    }
     let Ok(v) = serde_json::from_str::<serde_json::Value>(body) else {
         return "unknown";
     };
@@ -899,6 +906,19 @@ mod tests {
         assert_eq!(
             action_label(r#"{"kind":"dl","action":"explode"}"#),
             "unknown"
+        );
+    }
+
+    #[test]
+    fn action_label_refuses_oversized_body() {
+        let body = format!(
+            "{{\"kind\":\"dl\",\"action\":\"pause\",\"id\":1,\"pad\":\"{}\"}}",
+            "x".repeat(MAX_DL_BODY_BYTES)
+        );
+        assert_eq!(action_label(&body), "unknown");
+        assert_eq!(
+            action_label("{\"kind\":\"dl\",\"action\":\"pause\",\"id\":1}"),
+            "pause"
         );
     }
 

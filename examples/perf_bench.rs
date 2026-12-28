@@ -670,6 +670,7 @@ fn bench_downloads_load() {
             retry_not_before: 0,
             retry_restart: false,
             error_hint: None,
+            progress_epoch: 0,
         };
         save_task(&dir, &t).unwrap();
     }

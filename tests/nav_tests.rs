@@ -934,7 +934,7 @@ fn start_push_early_outs_before_json_when_no_start_tab() {
         .find("!self.tabs.iter().any(|t| t.is_start)")
         .expect("early-out check");
     let json_build = body
-        .find("bookmarks_json(&self.nav.bookmarks")
+        .find("bookmarks_payload_json(&self.nav.bookmarks")
         .expect("bookmarks json build");
     assert!(
         early < json_build,

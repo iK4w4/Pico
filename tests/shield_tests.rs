@@ -1278,6 +1278,35 @@ fn scriptlet_exceptions_subtract_matching_entries() {
 }
 
 #[test]
+fn scriptlet_exception_with_exclude_ships_in_suppression_channel() {
+    // A generic entry plus an exception scoped to one
+    // host except a subdomain: the exception must reach
+    // the runtime suppression channel WITH its exclusion,
+    // or the generic entry runs on the excepted host.
+    let e = engine(
+        "##+js(set, a.b, undefined)\nexample.com,~sub.example.com#@#+js(set, a.b, undefined)",
+    );
+    let (script, _, _) = e.build_scriptlet_script(220_000);
+    assert!(
+        script.contains("\"example.com\""),
+        "excepted host must ship in the suppression channel: {script:.400}"
+    );
+    assert!(
+        script.contains("sub.example.com"),
+        "the exclusion must ship with it"
+    );
+    // An exclude-only exception is global-minus-one-host:
+    // it ships under the always-collected empty key with
+    // its exclusion, never nowhere.
+    let e = engine("##+js(set, a.b, undefined)\n~sub.example.com#@#+js(set, a.b, undefined)");
+    let (script, _, _) = e.build_scriptlet_script(220_000);
+    assert!(
+        script.contains("\"\"") && script.contains("sub.example.com"),
+        "exclude-only exception must ship globally with its exclusion"
+    );
+}
+
+#[test]
 fn scriptlet_payload_ships_whole() {
     let e = full_engine();
     let (script, hosts, entries) = e.build_scriptlet_script(220_000);

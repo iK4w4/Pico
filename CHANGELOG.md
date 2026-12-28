@@ -3,6 +3,39 @@
 All notable changes to Pico are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## What's different since 0.45.2
+
+### Changed
+
+- **Address-bar suggestions are faster** — typing suggestions are gathered with less repeated work, so the list answers sooner on large histories.
+- **Shield starts faster** — filter lists compile about a third faster, the last list no longer compiles twice, and checking long addresses against Shield is much quicker.
+- **Page scripts are built once** — the document script Shield and Lite inject is generated once and reused instead of being rebuilt for every page.
+- **History and bookmarks load lighter** — their pages receive their data directly, and each site's icon is carried once per host instead of once per bookmark.
+- **Built-in pages assemble in one pass** — the start, downloads and history pages are put together in a single pass instead of several rewrites.
+- **README rollback wording corrected** — the README and security notes now describe update rollback exactly as it behaves.
+
+### Fixed
+
+- **Download progress only counts saved bytes** — progress and resume points now follow what has actually reached disk, and a truncated partial file is never finalized as complete.
+- **Download names and claims are exact** — name claims are deduplicated, claim records are read within bounds, and the update staging sweep never removes Pico's own staged update file.
+- **Rejected and resumed downloads behave** — a download the server rejects can resume correctly, open-ended range requests are handled, and a partial answer to a size check no longer truncates the file.
+- **Download records cannot quarantine themselves** — record size caps no longer reject Pico's own records, addresses pass a stricter gate before a download starts, and connection state is read as one consistent snapshot.
+- **Download retries and counters are honest** — redirect refusals are retried in the right class, the unseen-failed counter counts only failures you have not seen, a server's wait time is echoed plainly, and a stale download snapshot can no longer overwrite newer state.
+- **Cookies and referers stay in bounds** — cookies for an IP address no longer leak to look-alike suffix hosts, and an https page no longer sends its full address as referer to an http download.
+- **Shield scriptlets respect exclusions** — scriptlet rules honor excluded hosts and exception rules, and a cached stub list is never treated as a complete list.
+- **Shield options and rules parse as written** — rule options are applied to the right rules, regex rules stay literal where they should, and one bad cosmetic selector no longer kills the whole set.
+- **Lite exemptions stay current** — a stale Lite exemption no longer lingers across single-page-app navigation.
+- **Local server denies more, safely** — backups and other browsers' profile stores are denied, hardlink aliases to credential files are recognized with their context and limits, and the file checked is the file opened even if it is swapped in between.
+- **Logs and diagnostics keep secrets out** — log redaction leaks are closed, secret screening catches its bypasses, and log and diagnostics text cannot be injected with fake lines.
+- **Session and state merge cleanly** — page titles cannot smuggle direction-changing characters into the session, merged state keeps its newest stamp, and migration markers and the migration log carry over correctly.
+- **Modals hold focus and input** — keyboard chords and mouse clicks no longer leak through an open modal, the permission prompt traps and restores focus, Esc closes one layer at a time, and closing a modal never orphans focus.
+- **Panels and lists keep your place** — panels take initial focus and give it back on close, download and list rows no longer lose focus when they refresh, and tab search answers the arrow keys.
+- **Page focus keeps its keys** — shortcuts no longer leak while a page has focus, and F5 reload is forwarded correctly.
+- **Small controls read and act right** — the send-to-phone Copy button no longer folds away, the site panel Clear button is not clipped, brand and close glyphs meet contrast, and focus rings are neither clipped nor doubled.
+- **Screen-reader names are complete** — controls carry proper names, live regions do not repeat themselves, the maximize button announces Maximize or Restore correctly, and the SHA-256 copy control works from the keyboard.
+- **Graphics choice survives path changes** — an explicit power-saving choice carries over when Pico's path changes, without registry churn, and the preference list stays capped.
+- **Dead chrome and fallback recover** — a dead chrome surface escalates without stacking dialogs, software rendering fallback retries instead of giving up, and the spare tab pool no longer churns.
+
 ## What's different since 0.45.1
 
 ### Added

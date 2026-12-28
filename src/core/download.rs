@@ -283,6 +283,19 @@ pub struct TaskState {
     /// error line on the downloads page.
     #[serde(default)]
     pub error_hint: Option<String>,
+    /// Runtime-only progress epoch: bumped every time the
+    /// segment map is reset (restart, rebind-restart, a
+    /// supervisor restart decision) and the `.part` bytes
+    /// it claimed are discarded. A snapshot carries the
+    /// epoch it was taken under; the manager refuses to
+    /// persist a snapshot from an older epoch, so a
+    /// persist whose fsync straddled a restart cannot
+    /// resurrect the pre-restart segment map over the
+    /// fresh record — those bytes no longer exist.
+    /// Never serialized: a loaded record starts at 0,
+    /// matching its runtime.
+    #[serde(skip)]
+    pub progress_epoch: u64,
 }
 
 impl TaskState {
@@ -560,7 +573,8 @@ pub fn coalesce_segments_capped(segments: &[Segment]) -> Vec<Segment> {
 fn sanitize_cookie(mut c: CookiePair) -> Option<CookiePair> {
     c.name = strip_controls(&c.name);
     c.value = strip_controls(&c.value);
-    c.domain = strip_controls(&c.domain).to_lowercase();
+    c.domain = strip_controls(&c.domain).trim().to_lowercase();
+    c.path = strip_controls(&c.path);
     if let Some(stripped) = c.domain.strip_prefix('.') {
         c.domain = stripped.to_string();
     }
@@ -570,7 +584,11 @@ fn sanitize_cookie(mut c: CookiePair) -> Option<CookiePair> {
     while c.domain.ends_with('.') {
         c.domain.pop();
     }
-    if c.name.is_empty() || c.name.contains([';', '=']) || c.value.contains(';') {
+    if c.name.is_empty()
+        || c.name.contains([';', '='])
+        || c.name.chars().any(char::is_whitespace)
+        || c.value.contains(';')
+    {
         return None;
     }
     if let Some(exp) = c.expires_unix_ms {
@@ -584,12 +602,23 @@ fn sanitize_cookie(mut c: CookiePair) -> Option<CookiePair> {
 }
 
 /// Clean a whole captured cookie list (the sanitizer above, plus the per-task count cap).
+/// The cumulative byte cap matters as much as the count:
+/// 64 cookies at the per-part cap serialize past the task
+/// loader's 1 MiB file cap, and the record would quarantine
+/// itself on the next launch.
 pub fn sanitize_cookies(cookies: Vec<CookiePair>) -> Vec<CookiePair> {
-    cookies
-        .into_iter()
-        .filter_map(sanitize_cookie)
-        .take(MAX_COOKIES)
-        .collect()
+    const MAX_COOKIE_TOTAL_BYTES: usize = 256 * 1024;
+    let mut total = 0usize;
+    let mut out = Vec::new();
+    for cookie in cookies.into_iter().filter_map(sanitize_cookie) {
+        let size = cookie.name.len() + cookie.value.len() + cookie.domain.len() + cookie.path.len();
+        if out.len() >= MAX_COOKIES || total.saturating_add(size) > MAX_COOKIE_TOTAL_BYTES {
+            continue;
+        }
+        total += size;
+        out.push(cookie);
+    }
+    out
 }
 
 fn strip_controls(s: &str) -> String {
@@ -1539,11 +1568,60 @@ pub fn url_host(url: &str) -> Option<String> {
 /// Downloads ride plain HTTP(S) only — no file:, no ftp:,
 /// no script schemes, and a host must be present.
 pub fn is_downloadable_url(url: &str) -> bool {
-    let Some((scheme, _)) = url.split_once("://") else {
+    // The transport refuses raw controls/spaces outright and
+    // cannot connect to a non-numeric or out-of-range port;
+    // accepting such a URL here only queued a task that was
+    // guaranteed to fail as "unsupported URL" (and overwrote
+    // the honest rejection reason). A backslash in the
+    // authority is refused too: browsers read it as a path
+    // separator, this parser reads it as authority text, and
+    // the two readings name different hosts.
+    if url.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return false;
+    }
+    let Some((scheme, rest)) = url.split_once("://") else {
         return false;
     };
     if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
         return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.contains('\\') {
+        return false;
+    }
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    if let Some(bracketed) = host_port.strip_prefix('[') {
+        // Bracketed literal: optional :port after the ']',
+        // numeric and in range when present.
+        let Some((host, after)) = bracketed.split_once(']') else {
+            return false;
+        };
+        if host.is_empty() {
+            return false;
+        }
+        match after.strip_prefix(':') {
+            Some(port) => {
+                if port.is_empty()
+                    || !port.bytes().all(|b| b.is_ascii_digit())
+                    || port.parse::<u16>().is_err()
+                {
+                    return false;
+                }
+            }
+            None if !after.is_empty() => return false,
+            None => {}
+        }
+    } else if host_port.matches(':').count() == 1 {
+        let Some((host, port)) = host_port.rsplit_once(':') else {
+            return false;
+        };
+        if host.is_empty()
+            || port.is_empty()
+            || !port.bytes().all(|b| b.is_ascii_digit())
+            || port.parse::<u16>().is_err()
+        {
+            return false;
+        }
     }
     url_host(url).is_some()
 }
@@ -1857,6 +1935,19 @@ pub fn cookie_header(cookies: &[CookiePair], url: &str) -> Option<String> {
     let now = unix_now_ms();
     let mut pairs: Vec<String> = Vec::new();
     for c in cookies {
+        // Defense in depth for a list that never passed the
+        // sanitizer: a name/value that could mint extra
+        // pairs or split the header never rides.
+        if c.name.is_empty()
+            || c.name.contains([';', '='])
+            || c.name
+                .chars()
+                .any(|ch| ch.is_control() || ch.is_whitespace())
+            || c.value.contains(';')
+            || c.value.chars().any(char::is_control)
+        {
+            continue;
+        }
         if c.secure && !is_https {
             continue;
         }
@@ -1878,7 +1969,12 @@ pub fn cookie_header(cookies: &[CookiePair], url: &str) -> Option<String> {
         if domain.is_empty() {
             continue;
         }
-        let applies = if c.host_only {
+        // Domain-match suffix rules apply to domain names
+        // only (RFC 6265 §5.1.3): an IP host matches a cookie
+        // domain exactly or not at all — `1.2.3.4` must not
+        // receive a cookie scoped to `2.3.4`.
+        let host_is_ip = host.parse::<std::net::IpAddr>().is_ok();
+        let applies = if c.host_only || host_is_ip {
             host == domain
         } else {
             host == domain || host.ends_with(&format!(".{domain}"))
@@ -1901,9 +1997,16 @@ pub fn cookie_capture_allowed(page_url: &str, download_url: &str) -> bool {
     let (Some(page_host), Some(dl_host)) = (url_host(page_url), url_host(download_url)) else {
         return false;
     };
-    page_host == dl_host
-        || dl_host.ends_with(&format!(".{page_host}"))
-        || page_host.ends_with(&format!(".{dl_host}"))
+    if page_host == dl_host {
+        return true;
+    }
+    // Suffix kinship is a domain-name notion; IP hosts are
+    // kin only when identical (handled above).
+    if page_host.parse::<std::net::IpAddr>().is_ok() || dl_host.parse::<std::net::IpAddr>().is_ok()
+    {
+        return false;
+    }
+    dl_host.ends_with(&format!(".{page_host}")) || page_host.ends_with(&format!(".{dl_host}"))
 }
 
 /// Remove any `user[:pass]@` userinfo from a URL's
@@ -2106,7 +2209,16 @@ pub fn classify_failure(message: &str) -> FailureClass {
     if message.contains("size mismatch") || message.contains("checksum mismatch") {
         return FailureClass::Changed;
     }
-    if message.contains("unsupported URL") || message.contains("transport unavailable") {
+    if message.contains("unsupported URL")
+        || message.contains("transport unavailable")
+        // Permanent redirect refusals: retrying the same
+        // URL re-walks the same chain to the same refusal.
+        || message.contains("redirect from https to http refused")
+        || message.contains("redirect from a public address")
+        || message.contains("unfollowable redirect")
+        || message.contains("too many redirects")
+        || message.contains("invalid request header")
+    {
         return FailureClass::Other;
     }
     FailureClass::Network
@@ -2997,7 +3109,19 @@ pub fn save_lock_token() -> String {
 /// guard's Drop applies the same comparison before removing the
 /// file. A missing or unreadable file holds nothing.
 pub fn save_lock_holds_token(path: &Path, token: &str) -> bool {
-    std::fs::read_to_string(path).is_ok_and(|contents| contents.trim() == token)
+    read_small_text(path).is_some_and(|contents| contents.trim() == token)
+}
+
+/// Read a small coordination file (lock/claim token) with a
+/// hard cap: these files are a few dozen bytes by design,
+/// and an unbounded `read_to_string` on a planted multi-GB
+/// lock file would OOM the process on a heartbeat beat.
+pub fn read_small_text(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(8192).read_to_end(&mut bytes).ok()?;
+    String::from_utf8(bytes).ok()
 }
 
 /// The wait budget ran out — break the lock and retry, or
@@ -3124,9 +3248,7 @@ impl SaveLock {
                     // this holder's wait clock. The token
                     // is the identity; mtime alone can
                     // repeat across fast handovers.
-                    let token = std::fs::read_to_string(&path)
-                        .map(|contents| contents.trim().to_string())
-                        .ok();
+                    let token = read_small_text(&path).map(|contents| contents.trim().to_string());
                     if seen_token.is_some() && token != seen_token {
                         start = std::time::Instant::now();
                         first_mtime = mtime;
@@ -3204,7 +3326,7 @@ impl Drop for SaveLock {
             // unreadable; leaving it is safe either way
             // (the stale horizon reaps a true leftover).
             if let Some(token) = &self.token {
-                if let Ok(contents) = std::fs::read_to_string(&self.path) {
+                if let Some(contents) = read_small_text(&self.path) {
                     if contents.trim() == token.as_str() {
                         let _ = std::fs::remove_file(&self.path);
                     }
@@ -3345,6 +3467,112 @@ pub fn resolve_task_part_file(
 // ---------------------------------------------------------------------------
 // load_tasks evidence discipline.
 // ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod audit_batch2_tests {
+    use super::*;
+
+    fn cookie(domain: &str, host_only: bool) -> CookiePair {
+        CookiePair {
+            name: "s".into(),
+            value: "v".into(),
+            domain: domain.into(),
+            host_only,
+            secure: false,
+            path: "/".into(),
+            expires_unix_ms: None,
+        }
+    }
+
+    #[test]
+    fn ip_host_cookie_domain_matches_exactly_only() {
+        let cookies = vec![cookie("2.3.4", false)];
+        assert_eq!(cookie_header(&cookies, "http://1.2.3.4/f"), None);
+        let exact = vec![cookie("1.2.3.4", false)];
+        assert!(cookie_header(&exact, "http://1.2.3.4/f").is_some());
+        assert!(!cookie_capture_allowed("http://1.2.3.4/", "http://2.3.4/f"));
+        assert!(cookie_capture_allowed(
+            "http://1.2.3.4/",
+            "http://1.2.3.4/f"
+        ));
+        assert!(cookie_capture_allowed(
+            "https://sub.example.com/",
+            "https://example.com/f"
+        ));
+    }
+
+    #[test]
+    fn cookie_header_never_mints_pairs() {
+        let mut bad = cookie("example.com", false);
+        bad.name = "a; injected".into();
+        assert_eq!(cookie_header(&[bad], "https://example.com/f"), None);
+        let mut spaced = cookie(" example.com ", false);
+        spaced.path = "/\r\nX: y".into();
+        let cleaned = sanitize_cookies(vec![spaced]);
+        assert_eq!(cleaned.len(), 1);
+        assert_eq!(cleaned[0].domain, "example.com");
+        assert!(!cleaned[0].path.contains('\r'));
+    }
+
+    #[test]
+    fn permanent_redirect_refusals_do_not_auto_retry() {
+        for msg in [
+            "redirect from https to http refused",
+            "redirect from a public address to a local or private address refused",
+            "unfollowable redirect (HTTP 302)",
+            "too many redirects",
+        ] {
+            assert_eq!(classify_failure(msg), FailureClass::Other, "{msg}");
+            assert_eq!(retry_policy(FailureClass::Other, 0), RetryPolicy::FailNow);
+        }
+        assert_eq!(
+            classify_failure("connection stalled"),
+            FailureClass::Network
+        );
+    }
+
+    #[test]
+    fn sanitize_cookies_caps_cumulative_bytes() {
+        let big = CookiePair {
+            name: "n".into(),
+            value: "v".repeat(8192),
+            domain: "example.com".into(),
+            host_only: true,
+            secure: true,
+            path: "/".into(),
+            expires_unix_ms: None,
+        };
+        let cleaned = sanitize_cookies(vec![big; 64]);
+        let total: usize = cleaned.iter().map(|c| c.value.len()).sum();
+        assert!(total <= 256 * 1024, "cumulative cap: {total}");
+        assert!(!cleaned.is_empty());
+    }
+
+    #[test]
+    fn downloadable_url_refuses_what_transport_refuses() {
+        for bad in [
+            "https://exa mple.com/f",
+            "https://example.com/a b",
+            "https://example.com:99999/f",
+            "https://example.com:abc/f",
+            "https://example.com:/f",
+            "https://example.com\\@evil.example/f",
+            "https://[::1:99999/f",
+            "https://[::1]x/f",
+        ] {
+            assert!(!is_downloadable_url(bad), "refuse {bad}");
+        }
+        for ok in [
+            "https://example.com/f",
+            "https://example.com:8443/f",
+            "http://127.0.0.1:8080/f",
+            "https://[::1]:8443/f",
+            "https://user@example.com/f",
+        ] {
+            assert!(is_downloadable_url(ok), "allow {ok}");
+        }
+    }
+}
 
 #[cfg(test)]
 mod remaster_load_tests {
@@ -3616,6 +3844,7 @@ mod integrity_tests {
             retry_not_before: 0,
             retry_restart: false,
             error_hint: None,
+            progress_epoch: 0,
         }
     }
 

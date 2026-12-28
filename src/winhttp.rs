@@ -763,6 +763,18 @@ fn origin_form(secure: bool, host: &str, port: u16) -> String {
 /// omitted, never sent raw.
 fn scoped_referer(referer: &str, hop_url: &str) -> Option<String> {
     let (r_secure, r_host, r_port, _) = split_url(referer)?;
+    // An https page's address is never sent to an http hop
+    // (the strict-origin-when-cross-origin downgrade rule):
+    // the redirect follower already refuses https->http
+    // hops, but an http download captured from an https
+    // page reaches this directly.
+    if r_secure {
+        if let Some((hop_secure, _, _, _)) = split_url(hop_url) {
+            if !hop_secure {
+                return None;
+            }
+        }
+    }
     match split_url(hop_url) {
         Some((secure, host, port, _))
             if secure == r_secure && port == r_port && host.eq_ignore_ascii_case(&r_host) =>
@@ -1021,8 +1033,13 @@ pub fn probe(
             // GET. The ranged probe cross-checks: a truly
             // empty file answers it consistently (200 with
             // length 0, or 416).
+            // A 206 answer to a HEAD that sent no Range is a
+            // broken server: its Content-Length is a partial
+            // length, and trusting it as the total would
+            // truncate the download. The ranged GET measures
+            // the real total.
             let head_unusable =
-                matches!(status, 405 | 501) || !has_length || facts.total == Some(0);
+                matches!(status, 405 | 501 | 206) || !has_length || facts.total == Some(0);
             if head_is_final || !head_unusable {
                 return Ok(ProbeResult {
                     disposition_name: disposition_of(&headers),
@@ -1086,7 +1103,19 @@ fn body_may_stream(
                 .and_then(|(_, v)| parse_content_range(v));
             match content_range {
                 Some((cs, ce, ct)) => {
-                    cs == start && ce == end && expected_total.is_none_or(|t| ct == t)
+                    // An open-ended request (`end == u64::MAX`,
+                    // `bytes=start-`) is answered with the
+                    // resource's real last byte, never MAX:
+                    // requiring ce == end refused every such
+                    // body. The answer must still start at the
+                    // requested byte and end at the total's
+                    // last byte.
+                    let end_ok = if end == u64::MAX {
+                        ce.checked_add(1) == Some(ct)
+                    } else {
+                        ce == end
+                    };
+                    cs == start && end_ok && expected_total.is_none_or(|t| ct == t)
                 }
                 None => false,
             }
@@ -1327,8 +1356,8 @@ pub fn fetch_range_ex(
 #[cfg(test)]
 mod tests {
     use super::{
-        origin_form, resolve_redirect, scoped_referer, split_url, validate_allowed_hop,
-        validate_extra_headers,
+        body_may_stream, origin_form, resolve_redirect, scoped_referer, split_url,
+        validate_allowed_hop, validate_extra_headers,
     };
 
     #[test]
@@ -1405,10 +1434,9 @@ mod tests {
             scoped_referer(page, "https://soft98.ir:8443/x.zip").as_deref(),
             Some("https://soft98.ir/")
         );
-        assert_eq!(
-            scoped_referer(page, "http://soft98.ir/x.zip").as_deref(),
-            Some("https://soft98.ir/")
-        );
+        // https page -> http hop: no referer at all.
+        assert_eq!(scoped_referer(page, "http://soft98.ir/x.zip"), None);
+        assert_eq!(scoped_referer(page, "http://cdn.example.net/x.zip"), None);
         // An unparseable referer is omitted, never sent raw.
         assert_eq!(scoped_referer("not a url", "https://x.test/"), None);
     }
@@ -1444,6 +1472,37 @@ mod tests {
         }
         // An empty allowlist allows nothing.
         assert!(validate_allowed_hop("https://api.example.com/x", &[]).is_err());
+    }
+
+    #[test]
+    fn open_ended_range_body_may_stream() {
+        let headers = vec![(
+            "Content-Range".to_string(),
+            "bytes 100-999/1000".to_string(),
+        )];
+        assert!(body_may_stream(
+            206,
+            &headers,
+            Some((100, u64::MAX)),
+            Some(1000)
+        ));
+        assert!(body_may_stream(206, &headers, Some((100, 999)), Some(1000)));
+        assert!(!body_may_stream(
+            206,
+            &headers,
+            Some((0, u64::MAX)),
+            Some(1000)
+        ));
+        let short = vec![(
+            "Content-Range".to_string(),
+            "bytes 100-500/1000".to_string(),
+        )];
+        assert!(!body_may_stream(
+            206,
+            &short,
+            Some((100, u64::MAX)),
+            Some(1000)
+        ));
     }
 
     #[test]

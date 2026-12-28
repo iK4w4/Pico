@@ -34,14 +34,14 @@ use pico_core::core::download::{
     atomic_replace_text, classify_failure, cookie_header, dedupe_file_name, delete_task_file,
     eta_seconds, eta_text, failure_hint, file_name_from_url, is_downloadable_url, load_tasks,
     name_key, name_taken_in_dirs, parse_retry_after_ms, percent, plan_segments_capped,
-    redacted_rejected_uri, refresh_decision, refresh_validators_unverified, reload_task_record,
-    resolve_task_file, resolve_task_part_file, resume_decision, retry_policy_with_retry_after,
-    sanitize_cookies, sanitize_file_name, save_lock_token, save_task, speed_text, straggler_abort,
-    strip_url_userinfo, strong_etag, url_host, Claim, CookiePair, FailureClass, GenerationGate,
-    Planner, RefreshDecision, ResumeDecision, RetryPolicy, SaveLock, Segment, SpeedMeter,
-    TaskRecordReload, TaskState, TaskStatus, TokenBucket, AUTO_RETRY_BACKOFF_MS, AUTO_RETRY_MAX,
-    DEFAULT_CONNECTIONS, MAX_ACTIVE_TASKS, MAX_CONNECTIONS, MIN_CONNECTIONS, STRAGGLER_WINDOW_MS,
-    TASK_FILE_VERSION,
+    read_small_text, redacted_rejected_uri, refresh_decision, refresh_validators_unverified,
+    reload_task_record, resolve_task_file, resolve_task_part_file, resume_decision,
+    retry_policy_with_retry_after, sanitize_cookies, sanitize_file_name, save_lock_token,
+    save_task, speed_text, straggler_abort, strip_url_userinfo, strong_etag, url_host, Claim,
+    CookiePair, FailureClass, GenerationGate, Planner, RefreshDecision, ResumeDecision,
+    RetryPolicy, SaveLock, Segment, SpeedMeter, TaskRecordReload, TaskState, TaskStatus,
+    TokenBucket, AUTO_RETRY_BACKOFF_MS, AUTO_RETRY_MAX, DEFAULT_CONNECTIONS, MAX_ACTIVE_TASKS,
+    MAX_CONNECTIONS, MIN_CONNECTIONS, STRAGGLER_WINDOW_MS, TASK_FILE_VERSION,
 };
 use pico_core::core::sha256::{sha256_hex, Sha256};
 use pico_core::core::stats::humanize_bytes;
@@ -143,6 +143,11 @@ const CLAIM_HEARTBEAT_MS: u64 = 1_000;
 /// absorbs ordinary clock skew between the heartbeat write
 /// and the reader.
 const CLAIM_CLOCK_SKEW_MS: u64 = 60_000;
+/// Longest task URL the manager accepts. The persisted
+/// record must stay under the loader's 1 MiB file cap or
+/// it quarantines itself on the next launch; 64 KiB is far
+/// past any real signed link and far under that cap.
+const MAX_TASK_URL_CHARS: usize = 65_536;
 
 use pico_core::core::now_ms;
 
@@ -602,7 +607,7 @@ impl DownloadManager {
         connections: u32,
         referer: Option<String>,
     ) -> Option<u64> {
-        if !is_downloadable_url(url) {
+        if !is_downloadable_url(url) || url.chars().count() > MAX_TASK_URL_CHARS {
             crate::log::info("download refused: not an http(s) URL");
             return None;
         }
@@ -709,6 +714,7 @@ impl DownloadManager {
             retry_not_before: 0,
             retry_restart: false,
             error_hint: None,
+            progress_epoch: 0,
         };
         inner.tasks.insert(
             id,
@@ -839,13 +845,14 @@ impl DownloadManager {
             added_ms: now_ms(),
             segments: Vec::new(),
             cookies: Vec::new(),
-            error: Some(reason.to_string()),
+            error: Some(reason.chars().take(300).collect()),
             referer: None,
             sha256: None,
             auto_retries: 0,
             retry_not_before: 0,
             retry_restart: false,
             error_hint: None,
+            progress_epoch: 0,
         };
         inner.tasks.insert(
             id,
@@ -974,7 +981,14 @@ impl DownloadManager {
                     set_runtime_retry(rt, 0, false);
                     rt.live_downloaded = rt.state.downloaded();
                     reconciled = Some(rt.state.clone());
-                } else if matches!(rt.state.status, TaskStatus::Paused | TaskStatus::Failed) {
+                } else if matches!(rt.state.status, TaskStatus::Paused | TaskStatus::Failed)
+                    && is_downloadable_url(&rt.state.url)
+                {
+                    // A rejected record (redacted non-http(s)
+                    // URI) is Failed for display only: queueing
+                    // it would fetch the redacted form, fail as
+                    // "unsupported URL", and overwrite the real
+                    // rejection reason. Refresh link is its way back.
                     rt.state.status = TaskStatus::Queued;
                     rt.state.error = None;
                     // A manual resume is a fresh start
@@ -1032,13 +1046,15 @@ impl DownloadManager {
                 if matches!(
                     rt.state.status,
                     TaskStatus::Queued | TaskStatus::Paused | TaskStatus::Failed
-                ) {
+                ) && is_downloadable_url(&rt.state.url)
+                {
                     let part = part_path_resolved(
                         &downloads_dir,
                         legacy_dir.as_deref(),
                         &rt.state.file_name,
                     );
                     rt.state.segments.clear();
+                    rt.state.progress_epoch = rt.state.progress_epoch.wrapping_add(1);
                     rt.synced_downloaded = 0;
                     rt.state.total = None;
                     rt.state.etag = None;
@@ -1077,7 +1093,7 @@ impl DownloadManager {
     /// disposition rename only happens pre-first-start inside
     /// `run_task`.
     pub fn refresh_link(&self, id: u64, new_url: &str) {
-        if !is_downloadable_url(new_url) {
+        if !is_downloadable_url(new_url) || new_url.chars().count() > MAX_TASK_URL_CHARS {
             crate::log::info("download refresh refused: not an http(s) URL");
             return;
         }
@@ -1326,6 +1342,8 @@ impl DownloadManager {
     /// kbps of 0 at construction) is off. The bucket's rate
     /// is bytes/sec (kbps × 1024).
     pub fn set_speed_limit(&self, kbps: Option<u64>) {
+        // Some(0) is off, spelled None like construction.
+        let kbps = kbps.filter(|k| *k > 0);
         let changed = {
             let mut inner = lock(&self.shared.inner);
             let changed = inner.speed_limit_kbps != kbps;
@@ -1434,8 +1452,15 @@ impl DownloadManager {
                     rt.state.connections = n;
                     if matches!(rt.state.status, TaskStatus::Downloading) {
                         rt.replan_request = Some(n);
+                        // No persist here: rt.state is the
+                        // phase-start snapshot, and persisting
+                        // it would regress the mid-phase
+                        // progress record. The supervisor's
+                        // next snapshot carries the new count
+                        // (preserve_live_connections).
+                    } else {
+                        persist = Some(rt.state.clone());
                     }
-                    persist = Some(rt.state.clone());
                 }
             }
         }
@@ -1791,10 +1816,13 @@ fn sync_part_before_persist(shared: &Arc<Shared>, id: u64, state: &TaskState, pa
     }
     let advanced = {
         let inner = lock(&shared.inner);
-        inner
-            .tasks
-            .get(&id)
-            .is_some_and(|rt| rt.synced_downloaded < downloaded)
+        inner.tasks.get(&id).is_some_and(|rt| {
+            // A snapshot from before a progress reset
+            // syncs nothing and raises no watermark: the
+            // bytes it claims were discarded with the old
+            // `.part`.
+            rt.state.progress_epoch == state.progress_epoch && rt.synced_downloaded < downloaded
+        })
     };
     if !advanced || !part.exists() {
         return;
@@ -1807,7 +1835,12 @@ fn sync_part_before_persist(shared: &Arc<Shared>, id: u64, state: &TaskState, pa
     }
     let mut inner = lock(&shared.inner);
     if let Some(rt) = inner.tasks.get_mut(&id) {
-        rt.synced_downloaded = rt.synced_downloaded.max(downloaded);
+        // The reset may have landed during the fsync:
+        // raising the watermark now would vouch for the
+        // fresh run's unsynced bytes.
+        if rt.state.progress_epoch == state.progress_epoch {
+            rt.synced_downloaded = rt.synced_downloaded.max(downloaded);
+        }
     }
 }
 
@@ -2094,9 +2127,9 @@ fn parse_claim(text: &str) -> Option<ClaimInfo> {
 }
 
 fn read_claim(path: &Path) -> Option<ClaimInfo> {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|t| parse_claim(&t))
+    // Bounded: a claim is four short lines; a planted huge
+    // claim file must not OOM every heartbeat beat.
+    read_small_text(path).and_then(|t| parse_claim(&t))
 }
 
 /// Is a heartbeat stale at `now`: older than the stale
@@ -2313,7 +2346,7 @@ type ClaimJob = (u64, String, TaskStatus);
 
 /// The claim heartbeat: while the manager lives, refresh
 /// every owned task's claim (and name reservation) so a
-/// live owner never goes stale. Holds only a Weak<Shared>,
+/// live owner never goes stale. Holds only a `Weak<Shared>`,
 /// so the thread exits when the manager is dropped; it
 /// also exits once shutdown begins, because from that
 /// point no claim may be written again (see
@@ -2579,6 +2612,11 @@ fn claim_heartbeat_beat(shared: &Arc<Shared>) {
                     // The adopted record already claims
                     // these bytes (see load).
                     rt.synced_downloaded = disk.downloaded();
+                    // A new progress epoch: no snapshot
+                    // from the foreign era may persist over
+                    // the adopted record.
+                    let mut disk = disk;
+                    disk.progress_epoch = rt.state.progress_epoch.wrapping_add(1);
                     rt.state = disk;
                     rt.retry_not_before = 0;
                     rt.retry_restart = false;
@@ -2694,6 +2732,14 @@ fn claim_new_task_identity(
         candidate = dedupe_file_name(&candidate, |c| {
             attempted.contains(&name_key(c)) || exists(c)
         });
+        // Dedupe exhaustion returns a still-taken name;
+        // claiming it would reserve a name whose file or
+        // `.part` already exists (and preallocation would
+        // truncate that `.part`). Refuse instead, like the
+        // finalize claim path does.
+        if attempted.contains(&name_key(&candidate)) || exists(&candidate) {
+            break;
+        }
         if try_claim(
             state_dir,
             &name_claim_path(state_dir, &candidate),
@@ -2740,7 +2786,7 @@ fn promote_if_final_present(
     let Ok(meta) = std::fs::metadata(&final_path) else {
         return false;
     };
-    if meta.len() != total {
+    if !meta.is_file() || meta.len() != total {
         return false;
     }
     let part_path = resolve_task_part_file(downloads_dir, legacy_dir, &state.file_name);
@@ -2840,23 +2886,24 @@ fn restore_persisted_retry(rt: &mut TaskRuntime) -> Option<(u64, u32, u64)> {
     }
 }
 
-/// Cap a snapshot's segment progress to `cap` total bytes
-/// for persisting: segments keep progress in order until
-/// the cap is spent, the rest claim zero. Under-claiming
-/// is always safe (the tail is simply re-fetched); the
-/// runtime state keeps its full progress.
-fn cap_state_progress(state: &mut TaskState, cap: u64) {
-    let mut budget = cap;
+/// Clear a snapshot's segment progress for persisting
+/// when the `.part` fsync failed. The sync watermark is a
+/// single total, but progress is per-segment: capping the
+/// total in segment order could claim bytes in an early
+/// segment that were never synced while discarding synced
+/// bytes in a later one — exactly the zero-filled splice
+/// the fsync law exists to prevent. Claiming nothing is
+/// the only safe cap; the runtime state keeps its full
+/// progress and the next successful sync re-persists it.
+fn clear_state_progress(state: &mut TaskState) {
     for segment in &mut state.segments {
-        let keep = segment.done.min(budget);
-        segment.done = keep;
-        budget = budget.saturating_sub(keep);
+        segment.done = 0;
     }
 }
 
 /// Persist one task snapshot. Three gates, in order:
 ///
-/// 1. EXISTENCE + OWNERSHIP: an absent task (deleted,
+/// 1. EXISTENCE + OWNERSHIP + EPOCH: an absent task (deleted,
 ///    cancelled, cleared, dropped by reclaim) must not be
 ///    resurrected by a stale snapshot, and a foreign task's
 ///    record is never written from this process. The final
@@ -2868,7 +2915,7 @@ fn cap_state_progress(state: &mut TaskState, cap: u64) {
 /// 2. DURABILITY: a non-Complete snapshot claiming more
 ///    bytes than the fsync watermark syncs the `.part`
 ///    first (outside the lock). If that sync fails, the
-///    persisted copy is capped to the watermark — the
+///    persisted copy claims no progress at all — the
 ///    record never claims bytes a power loss can take
 ///    back. Status changes still persist; only the
 ///    progress claim shrinks. Complete snapshots skip
@@ -2879,7 +2926,11 @@ fn persist_task(shared: &Arc<Shared>, state: &TaskState) {
     let (downloads_dir, legacy_dir, synced) = {
         let inner = lock(&shared.inner);
         match inner.tasks.get(&state.id) {
-            Some(rt) if !rt.foreign => (
+            // A snapshot from before a progress reset
+            // (restart / rebind / supervisor restart
+            // decision) claims bytes the reset discarded:
+            // it persists nothing, however it arrives.
+            Some(rt) if !rt.foreign && rt.state.progress_epoch == state.progress_epoch => (
                 inner.downloads_dir.clone(),
                 inner.legacy_downloads_dir.clone(),
                 rt.synced_downloaded,
@@ -2895,7 +2946,7 @@ fn persist_task(shared: &Arc<Shared>, state: &TaskState) {
             durable = true;
             let mut inner = lock(&shared.inner);
             if let Some(rt) = inner.tasks.get_mut(&state.id) {
-                if !rt.foreign {
+                if !rt.foreign && rt.state.progress_epoch == state.progress_epoch {
                     rt.synced_downloaded = rt.synced_downloaded.max(downloaded);
                 }
             }
@@ -2908,14 +2959,14 @@ fn persist_task(shared: &Arc<Shared>, state: &TaskState) {
     let result = {
         let inner = lock(&shared.inner);
         match inner.tasks.get(&state.id) {
-            Some(rt) if !rt.foreign => {
+            Some(rt) if !rt.foreign && rt.state.progress_epoch == state.progress_epoch => {
                 let capped;
                 let to_save = if durable {
                     state
                 } else {
                     capped = {
                         let mut copy = state.clone();
-                        cap_state_progress(&mut copy, rt.synced_downloaded);
+                        clear_state_progress(&mut copy);
                         copy
                     };
                     &capped
@@ -3272,6 +3323,18 @@ fn fail_task_with_class(
         let part = part_path_resolved(&downloads_dir, legacy_dir.as_deref(), &state.file_name);
         sync_part_before_persist(shared, id, &state, &part);
     }
+    // The sync above is slow: a restart that landed
+    // inside it reset the task, and this failure snapshot
+    // belongs to the discarded run. (A mere pause does
+    // not bump the epoch — the failure still finalizes
+    // over it, as the fold-back comment documents.)
+    {
+        let inner = lock(&shared.inner);
+        match inner.tasks.get(&id) {
+            Some(rt) if rt.state.progress_epoch == state.progress_epoch => {}
+            _ => return,
+        }
+    }
     let class = class_override.unwrap_or_else(|| classify_failure(&error));
     let policy = retry_policy_with_retry_after(class, state.auto_retries, retry_after_ms);
     match policy {
@@ -3395,6 +3458,7 @@ fn promote_retry(shared: &Arc<Shared>, id: u64, expected: u32) {
                         &rt.state.file_name,
                     );
                     rt.state.segments.clear();
+                    rt.state.progress_epoch = rt.state.progress_epoch.wrapping_add(1);
                     rt.synced_downloaded = 0;
                     rt.state.total = None;
                     rt.state.etag = None;
@@ -3520,6 +3584,7 @@ fn refresh_link_thread(
                 }
                 let part = if matches!(decision, RefreshDecision::RebindRestart) {
                     rt.state.segments.clear();
+                    rt.state.progress_epoch = rt.state.progress_epoch.wrapping_add(1);
                     rt.synced_downloaded = 0;
                     Some(part_path_resolved(
                         &downloads_dir,
@@ -3895,11 +3960,20 @@ fn run_task(shared: Arc<Shared>, id: u64, tok: u64) {
     {
         let mut inner = lock(&shared.inner);
         if let Some(rt) = inner.tasks.get_mut(&id) {
+            // A restart decision zeroed the map: bump the
+            // progress epoch so a snapshot from before the
+            // reset cannot persist over this state, and the
+            // sync watermark follows it down, or the next
+            // progress persist would skip its fsync. The
+            // local state adopts the new epoch before its
+            // own persist below.
+            if state.downloaded() < rt.state.downloaded() {
+                state.progress_epoch = rt.state.progress_epoch.wrapping_add(1);
+            } else {
+                state.progress_epoch = rt.state.progress_epoch;
+            }
             rt.state = state.clone();
             rt.live_downloaded = state.downloaded();
-            // A restart decision zeroed the map: the sync
-            // watermark follows it down, or the next
-            // progress persist would skip its fsync.
             rt.synced_downloaded = rt.synced_downloaded.min(state.downloaded());
         }
     }
@@ -3996,6 +4070,10 @@ fn run_task(shared: Arc<Shared>, id: u64, tok: u64) {
                 {
                     let mut inner = lock(&shared.inner);
                     if let Some(rt) = inner.tasks.get_mut(&id) {
+                        // Truncated and zeroed: a new
+                        // progress epoch (see the restart
+                        // decision above).
+                        state.progress_epoch = rt.state.progress_epoch.wrapping_add(1);
                         rt.state = state.clone();
                         rt.live_downloaded = 0;
                         rt.synced_downloaded = 0;
@@ -4130,6 +4208,7 @@ fn run_phase(
                 last_mid_downloaded = downloaded;
                 let mut snapshot = state.clone();
                 lock(&planner).sync_into(&mut snapshot);
+                preserve_live_connections(shared, id, &mut snapshot);
                 // Bytes durable before the record claiming
                 // them: a power loss must not leave the
                 // persisted map vouching for zero-filled
@@ -4319,11 +4398,25 @@ fn wind_down_stopped(
             state.status = TaskStatus::Paused;
             {
                 let mut inner = lock(&shared.inner);
-                if let Some(rt) = inner.tasks.get_mut(&id) {
-                    rt.state = state.clone();
-                    rt.live_planner = None;
-                    rt.live_downloaded = state.downloaded();
-                    rt.supervisor = None;
+                match inner.tasks.get_mut(&id) {
+                    Some(rt) if rt.state.progress_epoch == state.progress_epoch => {
+                        // A zeroed plan (range death under a
+                        // pause) discards the phase's bytes:
+                        // new epoch, watermark follows down,
+                        // and the snapshot adopts the epoch
+                        // before its persist below.
+                        if state.downloaded() < rt.state.downloaded() {
+                            state.progress_epoch = rt.state.progress_epoch.wrapping_add(1);
+                            rt.synced_downloaded = rt.synced_downloaded.min(state.downloaded());
+                        }
+                        rt.state = state.clone();
+                        rt.live_planner = None;
+                        rt.live_downloaded = state.downloaded();
+                        rt.supervisor = None;
+                    }
+                    // Reset under us: the newer run owns
+                    // the task; write nothing.
+                    _ => return,
                 }
             }
             sync_part_before_persist(
@@ -4643,6 +4736,17 @@ fn finalize_complete(shared: &Arc<Shared>, id: u64, mut state: TaskState, part: 
     // full length, so its length cannot reveal zero-filled
     // holes. The record of completion must never become
     // durable before the data it describes.
+    // The `.part` on disk must be the file the segment map
+    // describes: a truncated/extended part (or a directory
+    // planted at its path) must not rename into a Complete
+    // record claiming `downloaded` bytes.
+    match std::fs::metadata(part) {
+        Ok(meta) if meta.is_file() && meta.len() == downloaded => {}
+        _ => {
+            fail_task(shared, id, state, "size mismatch".to_string(), tok);
+            return;
+        }
+    }
     if !sync_part_file(part) {
         fail_task(
             shared,
@@ -5456,6 +5560,7 @@ mod tests {
             retry_not_before: 0,
             retry_restart: false,
             error_hint: None,
+            progress_epoch: 0,
         }
     }
 
@@ -6971,7 +7076,8 @@ mod tests {
             }
             other => panic!("expected Present, got {other:?}"),
         }
-        // The cap helper itself: order-preserving, exact.
+        // The clear helper itself: no segment claims bytes
+        // after a failed fsync, whatever the watermark was.
         let mut state = bare_state(7, "x.bin", TaskStatus::Paused);
         state.segments = vec![
             Segment {
@@ -6985,9 +7091,54 @@ mod tests {
                 done: 60,
             },
         ];
-        cap_state_progress(&mut state, 100);
-        assert_eq!(state.downloaded(), 100);
-        assert_eq!(state.segments[1].done, 20);
+        clear_state_progress(&mut state);
+        assert_eq!(state.downloaded(), 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stale_snapshot_after_restart_cannot_claim_old_bytes() {
+        // A snapshot taken before a restart (the pause /
+        // progress persist whose fsync straddled the
+        // restart click) must not land after it: the
+        // restart deleted the `.part`, so the old segment
+        // map claims bytes that no longer exist — the
+        // zero-filled splice the fsync law exists to
+        // prevent. Nor may it raise the sync watermark
+        // over the fresh run's unsynced bytes.
+        let (root, downloads_dir, state_dir) = test_dirs("stalepersist");
+        let mut seeded = bare_state(9, "stale.bin", TaskStatus::Paused);
+        seeded.url = "https://127.0.0.1:9/stale.bin".to_string();
+        seeded.segments = vec![Segment {
+            start: 0,
+            end: 100,
+            done: 50,
+        }];
+        save_task(&state_dir, &seeded).expect("seed");
+        std::fs::write(downloads_dir.join("stale.bin.part"), vec![7u8; 100]).expect("part");
+        let mgr = test_manager(downloads_dir, state_dir.clone(), 3);
+        let stale = seeded.clone();
+        mgr.restart(9);
+        persist_task(&mgr.shared, &stale);
+        match reload_task_record(&state_dir, 9) {
+            TaskRecordReload::Present(task) => {
+                assert_eq!(
+                    task.downloaded(),
+                    0,
+                    "stale snapshot must not resurrect pre-restart progress"
+                );
+            }
+            other => panic!("expected Present, got {other:?}"),
+        }
+        let watermark = {
+            let inner = lock(&mgr.shared.inner);
+            inner
+                .tasks
+                .get(&9)
+                .map(|rt| rt.synced_downloaded)
+                .unwrap_or(u64::MAX)
+        };
+        assert_eq!(watermark, 0, "stale snapshot must not raise the watermark");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -7061,6 +7212,79 @@ mod tests {
         assert_eq!(loaded.len(), 1, "own rejected record reloads");
         assert_eq!(loaded[0].status, TaskStatus::Failed);
         assert!(!state_dir.join(format!("{id}.json.corrupt")).exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn finalize_refuses_a_short_part() {
+        let (root, downloads_dir, state_dir) = test_dirs("finshort");
+        let mgr = test_manager(downloads_dir.clone(), state_dir, 3);
+        let mut state = bare_state(35, "short.bin", TaskStatus::Downloading);
+        state.total = Some(4);
+        state.segments = vec![Segment {
+            start: 0,
+            end: 4,
+            done: 4,
+        }];
+        let part = downloads_dir.join("short.bin.part");
+        std::fs::write(&part, b"da").expect("short part");
+        insert_runtime(&mgr, state.clone(), false);
+        let tok = {
+            let mut inner = lock(&mgr.shared.inner);
+            let rt = inner.tasks.get_mut(&35).expect("task");
+            let tok = rt.gate.begin();
+            rt.live_gen.store(tok, Ordering::SeqCst);
+            tok
+        };
+        finalize_complete(&mgr.shared, 35, state, &part, tok);
+        assert_ne!(status_of(&mgr, 35), TaskStatus::Complete);
+        assert!(part.exists(), "short part is kept, not renamed");
+        assert!(!downloads_dir.join("short.bin").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rejected_record_resume_and_restart_are_noops() {
+        let (root, downloads_dir, state_dir) = test_dirs("rejectedresume");
+        let mgr = test_manager(downloads_dir, state_dir, 3);
+        let id = mgr
+            .add_failed("blob:https://example.com/x", Some("x.bin"), "reason kept")
+            .expect("rejected record");
+        mgr.resume(id);
+        assert_eq!(status_of(&mgr, id), TaskStatus::Failed);
+        assert_eq!(error_of(&mgr, id).as_deref(), Some("reason kept"));
+        mgr.restart(id);
+        assert_eq!(status_of(&mgr, id), TaskStatus::Failed);
+        assert_eq!(error_of(&mgr, id).as_deref(), Some("reason kept"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn promote_never_promotes_a_directory() {
+        let (root, downloads_dir, _state_dir) = test_dirs("promotedir");
+        let mut state = bare_state(34, "dir.bin", TaskStatus::Paused);
+        state.total = Some(0);
+        state.segments = vec![Segment {
+            start: 0,
+            end: 0,
+            done: 0,
+        }];
+        std::fs::create_dir_all(downloads_dir.join("dir.bin")).expect("final dir");
+        // A directory's metadata length is platform-defined;
+        // force the length arm to pass where it is 0 and rely
+        // on is_file everywhere else: either way no promotion.
+        assert!(!promote_if_final_present(&mut state, &downloads_dir, None));
+        assert_eq!(state.status, TaskStatus::Paused);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn claim_new_identity_refuses_dedupe_exhaustion() {
+        let (root, _downloads_dir, state_dir) = test_dirs("claimexhaust");
+        // Every candidate taken: dedupe exhausts and returns a
+        // taken name, which must not be claimed.
+        let got = claim_new_task_identity(&state_dir, "tok", 1, "x.bin", |_| true);
+        assert!(got.is_none());
         let _ = std::fs::remove_dir_all(&root);
     }
 

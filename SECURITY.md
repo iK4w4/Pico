@@ -30,9 +30,14 @@ certutil -hashfile Pico.exe SHA256
   cookies the page's site set, scoped as described); the
   **update check** (below — one request for the latest
   release, and the release asset itself only when you
-  click to install); and a **Google search** when you type
-  non-URL text into the address bar. Everything else is
-  the page traffic you asked for, carried by WebView2.
+  click to install); a **Google search** when you type
+  non-URL text into the address bar; and **localhost
+  probes** that look for your running dev servers
+  (a minimal HTTP request, and a TLS greeting where
+  that fails, to loopback ports only — they identify
+  as `Pico` and carry nothing about you). Everything
+  else is the page traffic you asked for, carried by
+  WebView2.
 - The WebView2 rendering engine is Microsoft's: its
   security patches arrive through Edge / Windows Update,
   not from this project. Pico's own updates are described
@@ -55,7 +60,12 @@ Precisely:
   downloads the approved release asset named in that
   response. Nothing else is requested: no telemetry, no
   account, no token, no identifier for you or your PC.
-  The requests carry no cookies and no credentials, and
+  The requests carry no cookies and no credentials;
+  their only headers beyond the transport's own are
+  `User-Agent: Pico/<version>`, `Accept:
+  application/vnd.github+json` and
+  `X-GitHub-Api-Version: 2022-11-28` (the same three on
+  the asset download, redirects included), and
   every hop of both fetches, redirects included, must
   stay on HTTPS port 443 on an allowlisted host or the
   fetch is refused before that hop is requested.
@@ -103,11 +113,10 @@ Precisely:
   left exactly as it is.
 - **Rollback blocks the version.** If the new version
   fails and Pico rolls back to the previous exe, that
-  version is blocked from automatic offers: the startup
-  check does not offer it again. A manual check can
-  still show it, and installing it again is then an
-  explicit choice, never an automatic one. A later
-  release is unaffected.
+  version is blocked from installing again: the startup
+  check does not offer it, and a manual check may still
+  show it, but installing it is refused on every path.
+  A later release is unaffected.
 - **No Mark-of-the-Web on the swapped exe.** A browser
   download is stamped as coming from the internet; the
   exe Pico swaps in during an update carries no such
@@ -134,7 +143,13 @@ that choice is kept, never overwritten, and the force
 switch is dropped for that launch so the choice holds.
 Moving `Pico.exe` registers the preference for its new
 path on the next start; the value for the old path stays
-until you remove it. This registry value, and an update's
+until you remove it. One exception to registering high
+performance at a new path: if an older `Pico.exe` path
+in the same key carries your explicit power-saving
+choice, that choice is carried to the new path
+(`GpuPreference=1;` written there, force switch
+withheld) instead of being undone by the move or by an
+upgrade landing in a new folder. This registry value, and an update's
 staging files beside the exe, are the only things Pico
 writes outside its data folder (below).
 
@@ -292,8 +307,10 @@ machine:
   sublists a list itself includes), from the sources
   SOURCES.md names, and nothing else.
 - The download is HTTPS-only, follows at most five
-  https-to-https redirects, sends no cookies and no
-  custom headers, and enforces per-file size caps
+  https-to-https redirects, sends no cookies (its only
+  headers are `User-Agent: Pico/<version>` and the
+  transport's `Accept-Encoding` for gzip/deflate), and
+  enforces per-file size caps
   while streaming. Downloaded bytes are untrusted
   input: each list is validated on its own (size,
   encoding, list shape, and a sanity floor — a stub
@@ -353,12 +370,16 @@ anything the Shield blocked.
 ## Your data
 
 - Everything Pico keeps lives in **`%LOCALAPPDATA%\Pico`**,
-  with two exceptions named below: settings/state,
-  `pico.log`, the filter lists, the bookmarks/history
-  store (`nav.json`), the open-tab session
-  (`session.json`), download task records, the site-icon
-  cache (`icons/`) and the WebView2 browser profile (in
-  the `WebView2` subfolder). The exceptions: an update's
+  with two exceptions named below: settings/state
+  (`state.json`), `pico.log`, the filter lists
+  (`lists/`), the bookmarks/history store (`nav.json`),
+  the open-tab session (`session.json`), the pending
+  update record (`update.json`, when an update is
+  staged or a version is blocked), download task
+  records (`downloads/`), the site-icon cache
+  (`icons/`) and the WebView2 browser profile (in the
+  `WebView2` subfolder). A transient `migration.lock`
+  may appear there while a first-run migration runs. The exceptions: an update's
   staging files and previous-exe backup sit beside the
   exe while an install or rollback runs (see
   Auto-update), and the graphics preference is one
@@ -434,7 +455,8 @@ Google's — reject or degrade the Edge token; this is
 a compatibility choice, disclosed here rather than
 hidden. Pico's own requests (the filter-list download,
 the download engine and the update check) identify as
-`Pico/<version>`.
+`Pico/<version>`; the localhost dev-server probe
+identifies as plain `Pico`.
 
 ## Phone Teleport
 

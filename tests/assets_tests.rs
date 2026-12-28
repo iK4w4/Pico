@@ -1033,6 +1033,18 @@ fn shell_overlay_audit_pins() {
     assert!(chrome.contains("zi.setAttribute(\"aria-label\", zi.title)"));
     assert!(chrome.contains("badge.setAttribute(\"aria-label\", badge.title)"));
     assert!(chrome.contains("failBadge.setAttribute(\"aria-label\""));
+    // The maximize/restore control names the action the
+    // snapshot's maximized state implies, never one static
+    // label for both states.
+    assert!(chrome.contains("s.maximized ? \"Restore\" : \"Maximize\""));
+    assert!(!chrome.contains("Maximize or restore"));
+    // Focus restore verifies the landing: a return target
+    // inside a surface that closed first (help under a
+    // permission prompt) is hidden, focus() on it is a
+    // no-op, and the fallback chain must catch that
+    // instead of stranding focus on <body>.
+    assert!(chrome.contains("document.activeElement === cand"));
+    assert!(chrome.contains("preInertFocus"));
 }
 
 #[test]
@@ -2258,13 +2270,16 @@ fn hover_revealed_buttons_stay_visible_without_hover() {
     // hover; a touch screen has no hover to reveal them, so
     // under (hover: none) each stays quietly visible instead
     // of being an invisible tap target.
+    // 0.85, not 0.55: at 0.55 the glyph composites below
+    // the 3:1 non-text floor in most themes; 0.85 holds
+    // >=3.47:1 in all 32 palette x mode derivations.
     assert!(
-        assemble_chrome_html().contains("@media (hover: none) { .tab .x { opacity: 0.55; } }"),
+        assemble_chrome_html().contains("@media (hover: none) { .tab .x { opacity: 0.85; } }"),
         "tab close button must stay visible without hover"
     );
     assert!(
         assemble_start_html("{}")
-            .contains("@media (hover: none) { .bm-x, .recent-x { opacity: 0.55; } }"),
+            .contains("@media (hover: none) { .bm-x, .recent-x { opacity: 0.85; } }"),
         "bookmark and recent remove buttons must stay visible without hover"
     );
 }

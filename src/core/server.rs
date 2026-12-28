@@ -1831,6 +1831,8 @@ const STRONG_SENSITIVE_DIRS: &[&str] = &[
     "User Data",
     "EBWebView",
     ".password-store",
+    // GNOME keyring store (`~/.local/share/keyrings`).
+    "keyrings",
 ];
 
 pub fn is_sensitive_path(segments: &[String]) -> bool {
@@ -1887,6 +1889,29 @@ fn is_sensitive_path_ctx(segments: &[String], root_context: &[String]) -> bool {
         "login data",
         "login data for account",
         "local state",
+        // Chromium autofill/cards + browsing history,
+        // Firefox history/session/form stores: profile
+        // data a served page must never read.
+        "web data",
+        "history",
+        "top sites",
+        "places.sqlite",
+        "sessionstore.jsonlz4",
+        "formhistory.sqlite",
+        "webappsstore.sqlite",
+        ".credentials",
+        "credentials.yml",
+        "credentials.yaml",
+        "secrets.yml",
+        "secrets.yaml",
+        "secrets.toml",
+        "secret.json",
+        "tokens.json",
+        "token.json",
+        "service-account.json",
+        "service_account.json",
+        ".token",
+        "wallet.dat",
         "logins.json",
         "logins-backup.json",
         "key4.db",
@@ -1899,8 +1924,28 @@ fn is_sensitive_path_ctx(segments: &[String], root_context: &[String]) -> bool {
         "id_dsa",
     ];
     const DENIED_EXTS: &[&str] = &[
-        "crt", "pem", "key", "p12", "pfx", "cer", "der", "ppk", "kdbx", "ovpn", "env", "tfstate",
-        "jks", "keystore",
+        "crt",
+        "pem",
+        "key",
+        "p12",
+        "pfx",
+        "cer",
+        "der",
+        "ppk",
+        "kdbx",
+        "ovpn",
+        "env",
+        "tfstate",
+        "jks",
+        "keystore",
+        "gpg",
+        "keytab",
+        "p8",
+        "mobileprovision",
+        "truststore",
+        "jceks",
+        "pkcs12",
+        "keyring",
     ];
     for seg in segments {
         if DENIED_COMPONENTS
@@ -1914,7 +1959,21 @@ fn is_sensitive_path_ctx(segments: &[String], root_context: &[String]) -> bool {
         return false;
     };
     let lower = name.to_ascii_lowercase();
-    if lower == ".env" || lower.starts_with(".env.") || DENIED_BASENAMES.contains(&lower.as_str()) {
+    // Backup/editor copies of a denied name carry the
+    // same contents (`credentials.json.bak`,
+    // `wp-config.php.old`, `.npmrc~`): judge the name
+    // with backup suffixes stripped, repeatedly.
+    let mut judged = lower.as_str();
+    loop {
+        let stripped = [".bak", ".old", ".orig", ".save", ".swp", ".tmp", "~"]
+            .iter()
+            .find_map(|suffix| judged.strip_suffix(suffix));
+        match stripped {
+            Some(rest) if !rest.is_empty() => judged = rest,
+            _ => break,
+        }
+    }
+    if judged == ".env" || judged.starts_with(".env.") || DENIED_BASENAMES.contains(&judged) {
         return true;
     }
     // Chromium journal siblings of the login store carry
@@ -2100,6 +2159,98 @@ pub fn open_error_status(e: &std::io::Error, path_exists: bool) -> u16 {
 /// The plain retryable body for a busy/locked file.
 pub const BUSY_BODY: &[u8] = b"503 Service Unavailable - file is busy; retry shortly";
 
+/// File identity + link count for hardlink-alias
+/// detection, where the platform exposes them.
+fn file_identity_and_links(path: &Path) -> Option<((u64, u64), u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::metadata(path).ok()?;
+        Some(((meta.dev(), meta.ino()), meta.nlink()))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        };
+        let file = std::fs::File::open(path).ok()?;
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: the handle is a live file handle owned by
+        // `file` for the call's duration, and `info` is a
+        // valid out-pointer of the documented struct.
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) };
+        if ok == 0 {
+            return None;
+        }
+        let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+        Some((
+            (u64::from(info.dwVolumeSerialNumber), index),
+            u64::from(info.nNumberOfLinks),
+        ))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// A hardlink canonicalizes to its innocent name, so the
+/// deny list cannot see `innocent.txt` -> `.env`. When the
+/// target is multi-link, compare its identity against
+/// denied-name siblings in the same directory; a match is
+/// the alias. Ordinary multi-link assets (package-manager
+/// stores) have no denied sibling and serve. A hardlink
+/// to a secret in a DIFFERENT directory stays invisible —
+/// denying every multi-link file would break legitimate
+/// hardlinked asset trees, so that residual is accepted.
+fn hardlink_alias_to_sensitive(canon: &Path) -> bool {
+    let Some((identity, links)) = file_identity_and_links(canon) else {
+        return false;
+    };
+    if links <= 1 {
+        return false;
+    }
+    let Some(parent) = canon.parent() else {
+        return false;
+    };
+    // The sibling is judged with the FULL ancestor
+    // context, exactly as a direct request for it is:
+    // context-bound names (`Cookies` under AppData/User
+    // Data ancestors, `hosts.yml` under `gh`) are only
+    // sensitive with their ancestors present, and the
+    // parent folder's bare name does not carry them when
+    // the store sits in the profile root itself.
+    let ancestors: Vec<String> = parent
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return false;
+    };
+    // No entry cap: a cap is a bypass with a filler
+    // count (plant enough innocent files and the denied
+    // sibling falls past it). The name check is in-memory
+    // and only sensitive-named siblings pay an identity
+    // open, so the scan stays cheap where it matters.
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if entry.path() == canon {
+            continue;
+        }
+        if !is_sensitive_path_ctx(std::slice::from_ref(&name), &ancestors) {
+            continue;
+        }
+        if let Some((sibling_identity, _)) = file_identity_and_links(&entry.path()) {
+            if sibling_identity == identity {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn resolve_file(
     path: &str,
     roots: &RwLock<HashMap<u64, RootEntry>>,
@@ -2141,13 +2292,21 @@ fn resolve_file(
     if canonical_is_sensitive(&root, &canon) {
         return Err(404);
     }
+    if canon.is_file() && hardlink_alias_to_sensitive(&canon) {
+        return Err(404);
+    }
     if canon.is_dir() {
         let index = canon.join("index.html");
         match index.canonicalize() {
             // The index target gets the same canonical
             // sensitive check: `index.html` aliased to a
             // denied name is refused, not served as the page.
-            Ok(c) if c.starts_with(&root) && c.is_file() && !canonical_is_sensitive(&root, &c) => {
+            Ok(c)
+                if c.starts_with(&root)
+                    && c.is_file()
+                    && !canonical_is_sensitive(&root, &c)
+                    && !hardlink_alias_to_sensitive(&c) =>
+            {
                 Ok((c, id))
             }
             _ => Err(404),
@@ -2306,6 +2465,15 @@ fn read_bounded(path: &Path, cap: u64) -> std::io::Result<Vec<u8>> {
 /// state: streamed bodies were already evaluated by the
 /// caller; the injected-HTML branch evaluates here, over the
 /// exact injected bytes.
+/// The resolved path was canonical when `resolve_file`
+/// judged it. If it no longer canonicalizes to itself,
+/// the file was swapped (symlink/junction) between
+/// resolution and open — refuse rather than serve
+/// whatever now sits there.
+fn still_canonical(file_path: &Path) -> bool {
+    file_path.canonicalize().is_ok_and(|c| c == file_path)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn respond_file(
     stream: &mut TcpStream,
@@ -2328,6 +2496,16 @@ fn respond_file(
         // streamed path below, uninjected.
         match read_bounded(file_path, MAX_INJECT_HTML_BYTES) {
             Ok(bytes) if bytes.len() as u64 <= MAX_INJECT_HTML_BYTES => {
+                if !still_canonical(file_path) {
+                    return respond_bytes(
+                        stream,
+                        404,
+                        "text/plain; charset=utf-8",
+                        b"404 Not Found",
+                        send_body,
+                        close_after,
+                    );
+                }
                 let body = inject_reload_script(&bytes, root_id);
                 // The validator covers the INJECTED bytes
                 // (strong ETag = their SHA-256), so a
@@ -2408,6 +2586,16 @@ fn respond_file(
     // past the shrunken end degrades to a full 200 of what
     // exists now. Both are honest answers; a short body on a
     // reusable connection is not (see the read loop).
+    if !still_canonical(file_path) {
+        return respond_bytes(
+            stream,
+            404,
+            "text/plain; charset=utf-8",
+            b"404 Not Found",
+            send_body,
+            close_after,
+        );
+    }
     let handle_meta = file.metadata().ok();
     let len = handle_meta.as_ref().map_or(len, std::fs::Metadata::len);
     // Validators from the OPENED handle, like the length
@@ -2937,6 +3125,115 @@ mod tests {
         );
         assert!(resolve_file("/r/7/config.yml", &roots_with(&gh_canon)).is_ok());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hardlink_alias_to_sensitive_sibling_is_denied() {
+        // A hardlink canonicalizes to its innocent name:
+        // only file identity against a denied sibling in
+        // the same directory can see it. A multi-link
+        // ordinary asset (package-manager store shape)
+        // must still serve.
+        let root = temp_root("hardlink");
+        std::fs::write(root.join(".env"), "SECRET").expect("write .env");
+        if std::fs::hard_link(root.join(".env"), root.join("innocent.txt")).is_err() {
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+        std::fs::write(root.join("asset.js"), "code").expect("write asset");
+        std::fs::hard_link(root.join("asset.js"), root.join("asset-copy.js"))
+            .expect("hardlink asset");
+        let roots = roots_with(&root);
+        assert_eq!(resolve_file("/r/7/innocent.txt", &roots), Err(404));
+        assert!(resolve_file("/r/7/asset.js", &roots).is_ok());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hardlink_alias_judges_context_bound_siblings() {
+        // `Cookies` is denied only in profile context
+        // (AppData/User Data ancestors). A hardlink alias
+        // beside it must be judged with those ancestors,
+        // exactly as a direct request for `Cookies` is —
+        // the parent folder name alone does not carry the
+        // context when the store sits in the profile root.
+        let root = temp_root("hardlink-ctx");
+        let profile = root.join("AppData").join("User Data").join("Default");
+        std::fs::create_dir_all(&profile).expect("mkdir profile");
+        std::fs::write(profile.join("Cookies"), "SECRET").expect("write Cookies");
+        if std::fs::hard_link(profile.join("Cookies"), profile.join("innocent.txt")).is_err() {
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+        let roots = roots_with(&root);
+        assert_eq!(
+            resolve_file("/r/7/AppData/User%20Data/Default/Cookies", &roots),
+            Err(404),
+            "direct Cookies request is denied in profile context"
+        );
+        assert_eq!(
+            resolve_file("/r/7/AppData/User%20Data/Default/innocent.txt", &roots),
+            Err(404),
+            "hardlink alias to Cookies is denied with the same context"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hardlink_alias_scan_has_no_entry_cap() {
+        // The sibling scan must not stop at an entry cap:
+        // a denied sibling past the cap would let the
+        // alias serve. Fill the directory past the old
+        // 8192 cap, then plant the alias pair.
+        let root = temp_root("hardlink-cap");
+        for i in 0..8300 {
+            std::fs::write(root.join(format!("filler-{i}.txt")), "x").expect("filler");
+        }
+        std::fs::write(root.join(".env"), "SECRET").expect("write .env");
+        if std::fs::hard_link(root.join(".env"), root.join("innocent.txt")).is_err() {
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+        let roots = roots_with(&root);
+        assert_eq!(resolve_file("/r/7/innocent.txt", &roots), Err(404));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn credential_backups_and_more_stores_denied() {
+        fn segs(path: &str) -> Vec<String> {
+            path.split('/').map(str::to_string).collect()
+        }
+        for denied in [
+            "site/credentials.json.bak",
+            "site/secrets.json.old",
+            "site/wp-config.php.bak",
+            "site/.npmrc.bak",
+            "site/kubeconfig.orig",
+            "profile/Web Data",
+            "profile/History",
+            "abc.default/places.sqlite",
+            "abc.default/sessionstore.jsonlz4",
+            "abc.default/formhistory.sqlite",
+            "site/service-account.json",
+            "site/credentials.yml",
+            "site/secrets.toml",
+            "site/token.json",
+            "keys/auth.p8",
+            "keys/login.keyring",
+            "keys/backup.gpg",
+            "home/.local/share/keyrings/login.keyring",
+        ] {
+            assert!(is_sensitive_path(&segs(denied)), "denied: {denied}");
+        }
+        for allowed in [
+            "site/credentials.json.txt",
+            "site/history.html",
+            "site/token-guide.md",
+            "site/backup-notes.txt",
+        ] {
+            assert!(!is_sensitive_path(&segs(allowed)), "allowed: {allowed}");
+        }
     }
 
     #[test]

@@ -8,7 +8,9 @@
 
 use std::path::{Path, PathBuf};
 
-use super::state::{recover_from_temp, verbatim_form, PersistState, MAX_STATE_BYTES};
+use super::state::{
+    read_state_text, recover_from_temp, verbatim_form, PersistState, MAX_STATE_BYTES,
+};
 
 /// The form of `path` migration file operations should
 /// use: the extended-length form when the path is long
@@ -504,12 +506,30 @@ fn carry_legacy_log(from: &Path, to: &Path) -> bool {
     if !src.is_file() {
         return false;
     }
-    let dst = if to.join("pico.log").exists() {
-        to.join("pico-legacy.log")
-    } else {
-        to.join("pico.log")
-    };
-    std::fs::copy(&src, &dst).is_ok()
+    // Never overwrite an earlier carry: the first free
+    // name wins, so a repeated migration keeps every
+    // generation of the log.
+    let mut dst = to.join("pico.log");
+    if dst.exists() {
+        dst = to.join("pico-legacy.log");
+        let mut n = 2usize;
+        while dst.exists() && n <= 100 {
+            dst = to.join(format!("pico-legacy-{n}.log"));
+            n += 1;
+        }
+        if dst.exists() {
+            return false;
+        }
+    }
+    if std::fs::copy(&src, &dst).is_err() {
+        return false;
+    }
+    // Verify the copy before it can authorize source
+    // removal: same length, same bytes.
+    match (std::fs::read(&src), std::fs::read(&dst)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -581,7 +601,7 @@ pub fn classify_destination(path: &Path) -> DestState {
             };
         }
     }
-    match std::fs::read_to_string(path) {
+    match read_state_text(path) {
         Ok(text) => match serde_json::from_str::<PersistState>(&text) {
             Ok(_) => DestState::Live,
             Err(_) => {
@@ -902,7 +922,10 @@ pub fn migrate_beside_exe_webview(exe_dir: &Path, dest_home: &Path) -> (bool, Mi
         attempted = true;
         copy_tree_rooted(&src, &dst, exe_dir, &mut report, false);
     }
-    if attempted && report.failed == 0 {
+    // Pure skips (uncopied entries) are an incomplete
+    // copy: the done marker waits, so the next launch
+    // retries instead of suppressing it forever.
+    if attempted && report.failed == 0 && report.uncopied == 0 {
         let _ = std::fs::write(&done_marker, b"pico webview migration complete\n");
         let _ = std::fs::remove_file(&pending_marker);
     }
@@ -1163,6 +1186,52 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("mkdir: {e}"));
         dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn webview_done_marker_withheld_when_entries_uncopied() {
+        // Pure skips (a symlink in the profile) copy
+        // nothing for that entry: writing the done marker
+        // would suppress every retry forever.
+        let dir = scratch("wv-uncopied");
+        let exe = dir.join("exe");
+        let dest = dir.join("dest");
+        let profile = exe.join("Pico.exe.WebView2");
+        std::fs::create_dir_all(&profile).unwrap_or_else(|e| panic!("mkdir: {e}"));
+        std::fs::write(profile.join("ok.txt"), "ok").unwrap_or_else(|e| panic!("write: {e}"));
+        let real = dir.join("real");
+        std::fs::create_dir_all(&real).unwrap_or_else(|e| panic!("mkdir real: {e}"));
+        std::os::unix::fs::symlink(&real, profile.join("link"))
+            .unwrap_or_else(|e| panic!("symlink: {e}"));
+        let (attempted, report) = migrate_beside_exe_webview(&exe, &dest);
+        assert!(attempted);
+        assert!(report.uncopied > 0, "{report:?}");
+        assert!(
+            !dest.join(WEBVIEW_MIGRATION_DONE_NAME).exists(),
+            "done marker must wait for a complete copy"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn carry_legacy_log_never_overwrites_previous_carry() {
+        let dir = scratch("logcarry");
+        let from = dir.join("from");
+        let to = dir.join("to");
+        std::fs::create_dir_all(&from).unwrap_or_else(|e| panic!("mkdir: {e}"));
+        std::fs::create_dir_all(&to).unwrap_or_else(|e| panic!("mkdir: {e}"));
+        std::fs::write(from.join("pico.log"), "new log").unwrap_or_else(|e| panic!("write: {e}"));
+        std::fs::write(to.join("pico.log"), "current").unwrap_or_else(|e| panic!("write: {e}"));
+        std::fs::write(to.join("pico-legacy.log"), "previous carry")
+            .unwrap_or_else(|e| panic!("write: {e}"));
+        assert!(carry_legacy_log(&from, &to));
+        assert_eq!(
+            std::fs::read_to_string(to.join("pico-legacy.log")).unwrap_or_default(),
+            "previous carry",
+            "the earlier carried log survives"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

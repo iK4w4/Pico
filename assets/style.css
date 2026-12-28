@@ -12,6 +12,10 @@
   --neu-pressed: inset 3px 3px 8px var(--shadow-dark), inset -3px -3px 8px var(--shadow-light);
   --neu-focus: 0 0 8px 0 var(--focus-glow);
   --neu-focus-ring: 0 0 0 2px var(--focus-outline);
+  /* Inset twin for controls flush with a clipping edge
+     (tabs, caption buttons), where the outer ring would
+     be cut off by the strip/window edge. */
+  --neu-focus-ring-inset: inset 0 0 0 2px var(--focus-outline);
   /* Palette-dot ring (chrome picker): a subtle neutral inset
      ring so pale dots on pale cards and deep dots on deep
      cards stay visible in every derivation. Theme-independent
@@ -215,6 +219,16 @@ svg.ic {
     border: 1px solid ButtonBorder;
   }
   #update-progress-bar {
+    border: 1px solid Highlight;
+    background: Highlight;
+  }
+  /* Same for the download progress bars (popover and page):
+     track border, highlight fill, so progress stays visible
+     when the accent fill is forced away. */
+  .dl-bar, .dlp-bar {
+    border: 1px solid ButtonBorder;
+  }
+  .dl-fill, .dlp-fill {
     border: 1px solid Highlight;
     background: Highlight;
   }

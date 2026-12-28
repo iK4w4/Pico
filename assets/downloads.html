@@ -181,13 +181,14 @@ body { min-height: 100vh; }
   font-size: 10.5px; font-weight: 700; letter-spacing: 0.06em; color: var(--muted);
 }
 .dlp-sha .sha-val {
-  flex: 1; min-width: 0;
+  flex: 1; min-width: 0; text-align: left; padding: 2px 4px;
+  border-radius: var(--r-sm);
   font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
   font-size: 11px; color: var(--muted); cursor: pointer; word-break: break-all;
   font-variant-numeric: tabular-nums;
   transition: color 120ms ease;
 }
-.dlp-sha .sha-val:hover { color: var(--accent); }
+.dlp-sha .sha-val:hover, .dlp-sha .sha-val:focus-visible { color: var(--accent); }
 .dlp-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
 /* Read-only ownership reads as a pressed pill, not loose text. */
 .dl-foreign {
@@ -389,8 +390,12 @@ function renderNow() {
   DlRows.syncTaskList(listEl, { tasks: filtered }, "page", tasks);
   /* Clear completed is gated like the popover's Clear
      finished: hidden unless a done task exists. */
-  document.getElementById("dl-clear-completed").hidden =
-    !tasks.some(function (t) { return t.status === "done"; });
+  var clearCompletedBtn = document.getElementById("dl-clear-completed");
+  var hideClearCompleted = !tasks.some(function (t) { return t.status === "done"; });
+  if (hideClearCompleted && document.activeElement === clearCompletedBtn) {
+    document.getElementById("dl-clear-all").focus();
+  }
+  clearCompletedBtn.hidden = hideClearCompleted;
   emptyEl.hidden = tasks.length !== 0;
   nomatchEl.hidden = !(tasks.length > 0 && filtered.length === 0);
 }
@@ -415,15 +420,33 @@ document.getElementById("dl-nomatch-clear").addEventListener("click", function (
   searchEl.focus();
 });
 searchEl.addEventListener("input", function () { render(); });
-document.querySelectorAll("#dl-chips .dl-chip").forEach(function (chip) {
+var chipEls = Array.prototype.slice.call(
+  document.querySelectorAll("#dl-chips .dl-chip"));
+function syncChips() {
+  chipEls.forEach(function (c) {
+    var on = c.getAttribute("data-chip") === activeChip;
+    c.setAttribute("aria-pressed", on ? "true" : "false");
+    /* One Tab stop for the filter group; arrows walk it. */
+    c.tabIndex = on ? 0 : -1;
+  });
+}
+chipEls.forEach(function (chip) {
   chip.addEventListener("click", function () {
     activeChip = chip.getAttribute("data-chip") || "all";
-    document.querySelectorAll("#dl-chips .dl-chip").forEach(function (c) {
-      c.setAttribute("aria-pressed", c === chip ? "true" : "false");
-    });
+    syncChips();
     render();
   });
+  chip.addEventListener("keydown", function (ev) {
+    var idx = chipEls.indexOf(chip);
+    var dest = null;
+    if (ev.key === "ArrowRight") dest = chipEls[(idx + 1) % chipEls.length];
+    else if (ev.key === "ArrowLeft") dest = chipEls[(idx - 1 + chipEls.length) % chipEls.length];
+    else if (ev.key === "Home") dest = chipEls[0];
+    else if (ev.key === "End") dest = chipEls[chipEls.length - 1];
+    if (dest) { ev.preventDefault(); dest.focus(); }
+  });
 });
+syncChips();
 
 function submitAdd() {
   var url = addUrlEl.value.trim();

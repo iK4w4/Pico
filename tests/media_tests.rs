@@ -833,6 +833,39 @@ fn source_scan_context_menu_registration_lives_in_build_content_view() {
 }
 
 #[test]
+fn source_scan_dead_chrome_escalation_is_guarded_once() {
+    // One dialog per dead chrome generation, on every
+    // escalation path: the guard lives inside
+    // escalate_chrome_failure (which therefore takes
+    // &mut self), never at a single call site — the
+    // watchdog and failed-recreation paths used to bypass
+    // the call-site guard and stack modal dialogs.
+    let app = app_source();
+    assert!(
+        app.contains("fn escalate_chrome_failure(&mut self)"),
+        "escalation guard must live in the escalate fn itself"
+    );
+    let at = app
+        .find("fn escalate_chrome_failure")
+        .expect("escalate fn exists");
+    let span = &app[at..(at + 1600).min(app.len())];
+    assert!(
+        span.contains("if self.chrome_failure_escalated")
+            && span.contains("self.chrome_failure_escalated = true;"),
+        "escalate fn must check and set the one-dialog flag"
+    );
+    // Both recreation paths re-arm the guard for the new
+    // generation (process-failure and watchdog alike),
+    // and a fresh handshake does too.
+    assert!(
+        app.matches("self.chrome_failure_escalated = false;")
+            .count()
+            >= 3,
+        "recreation (x2) and handshake must re-arm the guard"
+    );
+}
+
+#[test]
 fn source_scan_accelerator_key_registration_lives_in_build_content_view() {
     let app = app_source();
     assert_eq!(

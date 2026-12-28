@@ -70,8 +70,9 @@ The download rides on **WinHTTP**, the Windows OS HTTP stack
 (via the already-used `windows-sys` crate) — no third-party
 HTTP code and no new dependencies were added. HTTPS only,
 at most 5 manually-followed redirects (https→https only),
-per-file size caps enforced while streaming, no cookies,
-no custom headers. The session uses WinHTTP's automatic
+per-file size caps enforced while streaming, no cookies
+(its only headers are `User-Agent: Pico/<version>` and
+WinHTTP's own `Accept-Encoding` for gzip/deflate). The session uses WinHTTP's automatic
 proxy mode, which honors the user's Windows Settings
 proxy and WPAD (falling back to the WinHTTP registry
 proxy config if that will not open); TLS is SChannel's

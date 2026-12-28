@@ -778,11 +778,10 @@ pub fn merge_state_for_save_at(
         &disk.update_dismissed_version,
         &ours.update_dismissed_version,
     );
-    out.update_last_check_ms = pick(
-        &baseline.update_last_check_ms,
-        &disk.update_last_check_ms,
-        &ours.update_last_check_ms,
-    );
+    // A monotonic stamp merges by max, not the baseline
+    // rule: both processes checking since baseline must
+    // not rewind to the earlier stamp and re-trigger.
+    out.update_last_check_ms = disk.update_last_check_ms.max(ours.update_last_check_ms);
     // Per-site settings merge per key under the same
     // baseline rule, applied to each entry instead of the
     // whole list: an entry we left exactly as the baseline
@@ -1227,6 +1226,25 @@ pub enum LoadOutcome {
 /// < 4 KiB).
 pub const MAX_STATE_BYTES: u64 = 1024 * 1024;
 
+/// Read a state-shaped file with the byte cap enforced
+/// DURING the read: the metadata gates are snapshots, and
+/// a file that grows or is swapped between gate and read
+/// must not land in memory whole. Over-cap and non-UTF-8
+/// read as `InvalidData`.
+pub(crate) fn read_state_text(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_STATE_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_STATE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "state file implausibly large",
+        ));
+    }
+    String::from_utf8(bytes).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
 /// The corrupt file now moves to `state.json.corrupt` at load,
 /// before any save can happen; a previous quarantine is
 /// replaced (the newest corruption is the interesting one).
@@ -1282,7 +1300,7 @@ pub fn load_from_checked(path: &Path) -> LoadOutcome {
     // A corrupt main now falls back to the same temp recovery
     // the missing case uses: a complete temp is the newest
     // intent either way.
-    match std::fs::read_to_string(path) {
+    match read_state_text(path) {
         Ok(text) => match serde_json::from_str::<PersistState>(&text) {
             Ok(state) => {
                 // A good main file makes every temp sibling
@@ -1363,7 +1381,7 @@ pub(crate) fn recover_from_temp(path: &Path) -> Option<PersistState> {
             Ok(_) => {}
             Err(_) => continue,
         }
-        if let Ok(text) = std::fs::read_to_string(&tmp) {
+        if let Ok(text) = read_state_text(&tmp) {
             if let Ok(state) = serde_json::from_str::<PersistState>(&text) {
                 return Some(state.sanitized());
             }
@@ -1715,6 +1733,21 @@ mod remaster_merge_tests {
         let ours = base(); // we never touched the theme
         let merged = merge_state_for_save(&baseline, &disk, &ours);
         assert_eq!(merged.theme, "dark", "the other process's change is kept");
+    }
+
+    #[test]
+    fn merge_update_last_check_never_rewinds() {
+        // Both processes checked since baseline; the peer's
+        // stamp is newer. Ours winning by the baseline rule
+        // would rewind the stamp and re-trigger a check.
+        let mut baseline = base();
+        baseline.update_last_check_ms = 100;
+        let mut disk = base();
+        disk.update_last_check_ms = 500;
+        let mut ours = base();
+        ours.update_last_check_ms = 300;
+        let merged = merge_state_for_save(&baseline, &disk, &ours);
+        assert_eq!(merged.update_last_check_ms, 500);
     }
 
     #[test]

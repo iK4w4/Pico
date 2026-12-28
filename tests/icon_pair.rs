@@ -131,22 +131,31 @@ fn no_third_party_favicon_service_anywhere() {
 #[test]
 fn payload_builders_stamp_the_icon_field() {
     let app = app_module_source();
-    // Bookmarks + history entries share the one helper.
-    assert_eq!(
-        app.matches("\"icon\": icon_json(icons, &").count(),
-        2,
-        "bookmarks_json and history_entry_json must both stamp icon via icon_json"
+    // Bookmarks + history payloads are built by the core
+    // builders: the version-2 envelope carries each host's
+    // URI once in the side map, rows stamp `iconHost`.
+    let navstore = read_source("src/core/navstore.rs");
+    assert!(
+        navstore.contains("pub fn bookmarks_payload_json")
+            && navstore.contains("pub fn history_payload_json"),
+        "core payload builders missing"
+    );
+    assert!(
+        app.contains("navstore::bookmarks_payload_json(&self.nav.bookmarks")
+            && app.contains("navstore::history_payload_json(&self.nav.history"),
+        "shell must push through the core payload builders"
     );
     // Suggestion items stamp it from the cache directly.
     assert!(
         app.contains("\"icon\": self.icons.cached_uri_for_url(&s.url)"),
         "suggestion items must carry the cached icon"
     );
-    // The helper degrades to JSON null, never a missing
-    // key the pages would have to guess at.
+    // The recent tiles keep the inline field, degrading
+    // to JSON null when no icon is cached — never a
+    // missing key the page would have to guess at.
     assert!(
-        app.contains("None => serde_json::Value::Null"),
-        "icon_json must emit null when no icon is cached"
+        navstore.contains("icon: Option<&'a str>"),
+        "recent rows must emit null when no icon is cached"
     );
 }
 
@@ -177,6 +186,10 @@ fn surfaces_render_icons_with_fallback_intact() {
     // host) with the inline field as fallback.
     assert!(history.contains("attachIcon(fav, entryIcon(e))"));
     assert!(history.contains("iconMap[e.iconHost]"));
+    // Bookmarks resolve through their side map the same
+    // way (one URI per host, not one per bookmark).
+    assert!(start.contains("bookmarkIcons[b.iconHost]"));
+    assert!(start.contains("attachIcon(tile, bookmarkIcon(b))"));
     assert!(
         history.contains("charAt(0)"),
         "history letter fallback missing"

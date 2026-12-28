@@ -61,7 +61,11 @@ fn read_asset(rel: &str) -> String {
 
 /// True for the kebab-case shape every table verb has.
 fn is_verb_shape(s: &str) -> bool {
-    !s.is_empty()
+    // Attribute names (`data-dl-action` read via getAttribute
+    // inside a call head) share the kebab shape but are not
+    // emitted verbs; no table verb carries the prefix.
+    !s.starts_with("data-")
+        && !s.is_empty()
         && s.chars().all(|c| c.is_ascii_lowercase() || c == '-')
         && !s.starts_with('-')
         && !s.ends_with('-')

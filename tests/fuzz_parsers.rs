@@ -10,8 +10,9 @@
 //! asserted too.
 
 use pico_core::core::{
-    action, addr, detect, dlcmd, download, filterpipe, icons, ipc, lists, lite, media, navcmd,
-    navstore, qr, redact, server, shield, state, stats, tabcmd, teleport, themes,
+    action, addr, answer, detect, diagnostics, dlcmd, download, filterpipe, gpupref, icons, ipc,
+    lists, lite, media, navcmd, navstore, procfail, qr, redact, server, shield, state, stats,
+    tabcmd, teleport, themes,
 };
 
 /// Xorshift64*: tiny, fast, and good enough to spread inputs.
@@ -385,4 +386,141 @@ fn far_future_and_malformed_http_dates_are_rejected() {
         Some(u64::MAX),
         "an overlong delay saturates; the caller caps it"
     );
+}
+
+#[test]
+fn local_answer_and_shell_policies_never_panic() {
+    // The address-bar answer engine was the one parser
+    // this sweep missed: seed it with shapes that reach
+    // its grammars (calculations, tokens, headers,
+    // identifiers), then mutate — truncations, splices,
+    // unicode inserts — because its slicing is where a
+    // multibyte panic would live.
+    const SEEDS: &[&str] = &[
+        "2+2",
+        "sqrt(2)",
+        "15% of 200",
+        "10 km to miles",
+        "#ff8800",
+        "rgb(255,128,0)",
+        "978-3-16-148410-0",
+        "DE89370400440532013000",
+        "550e8400-e29b-41d4-a716-446655440000",
+        "jwt decode eyJhbGciOiJIUzI1NiJ9.eyJleHAiOjF9.sig",
+        "json format {\"a\":[1,2,{\"b\":\"é😀\"}]}",
+        "aGVsbG8gd29ybGQ=",
+        "sha256 abc",
+        "cidr 192.168.1.10/24",
+        "cron */5 * * * *",
+        "chmod 755",
+        "unix 1700000000",
+        "100°F to C",
+        "1e999",
+        "999999999999999999999!",
+        "authorization Bearer abc.def",
+        "count héllo wörld 😀",
+        "iban GB29NWBK60161331926819",
+        "semver 1.2.3-beta.1+build",
+        "aa:bb:cc:dd:ee:ff",
+        "2024-02-29",
+        "12:30:45",
+        "base64 aGVsbG8=",
+        "hex deadbeef",
+        "rot13 hello",
+        "morse ... --- ...",
+        "roman MCMXCIV",
+        "color oklch(0.7 0.15 240)",
+    ];
+    const INSERTS: &[&str] = &[
+        "é",
+        "😀",
+        "\u{202e}",
+        "/",
+        "\\",
+        "%",
+        "#",
+        "?",
+        "@",
+        "..",
+        "://",
+        "999999999999999999",
+        "-",
+        "_",
+        "=",
+        "&",
+        ";",
+        "'",
+        "\"",
+        "<",
+        ">",
+        "(",
+        ")",
+        "[",
+        "]",
+        "{",
+        "}",
+        "*",
+        "+",
+        ".",
+        " ",
+        "\t",
+        "a",
+        "0",
+        "Z",
+        "~",
+        "`",
+        "$",
+        "!",
+        "|",
+        "^",
+        ":",
+        ",",
+    ];
+    let mut rng = Rng(0xA55E7);
+    for seed in SEEDS {
+        let _ = answer::local_answer(seed);
+    }
+    for _ in 0..20_000 {
+        let base = SEEDS[rng.below(SEEDS.len())];
+        let mut s = base.to_string();
+        match rng.below(5) {
+            0 => {
+                let n = rng.below(s.chars().count() + 1);
+                s = s.chars().take(n).collect();
+            }
+            1 => {
+                let pos = rng.below(s.chars().count() + 1);
+                let ins = INSERTS[rng.below(INSERTS.len())];
+                s = s.chars().take(pos).collect::<String>()
+                    + ins
+                    + &s.chars().skip(pos).collect::<String>();
+            }
+            2 => s.push_str(SEEDS[rng.below(SEEDS.len())]),
+            3 => s = s.repeat(1 + rng.below(4)),
+            _ => {
+                s.push_str(INSERTS[rng.below(INSERTS.len())]);
+                s.push_str(SEEDS[rng.below(SEEDS.len())]);
+            }
+        }
+        let _ = answer::local_answer(&s);
+        let _ = gpupref::decide(Some(&s));
+        let _ = gpupref::sibling_verdict(
+            "C:\\new\\Pico.exe",
+            &[(s.clone(), Some(s.clone())), (s.clone(), None)],
+        );
+        let _ = diagnostics::log_tail(&s);
+        let _ = redact::redact_free_text(&s);
+    }
+    // Raw kind values from the runtime, including
+    // negative and far-future ones, classify and decide
+    // without panicking for both chrome and tab.
+    for raw in -2..64 {
+        let kind = procfail::classify(raw);
+        for attempts in [0, 1, 2, 3, u32::MAX] {
+            let _ = procfail::recovery(kind, true, attempts);
+            let _ = procfail::recovery(kind, false, attempts);
+        }
+        let _ = procfail::spare_must_discard(kind);
+        let _ = procfail::consumes_budget(kind);
+    }
 }

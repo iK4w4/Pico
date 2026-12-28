@@ -15,10 +15,15 @@
 //! overwritten. The path is resolved on every launch,
 //! so a copy whose install folder changed (a WinGet
 //! upgrade landing at a new path, a moved portable exe)
-//! registers its new path the same way; a value left
-//! naming the old path is inert — it matches no running
-//! exe — and a power-saving choice recorded for the
-//! new path is respected exactly as before. This module
+//! registers its new path the same way. A value left
+//! naming the old path matches no running exe, but a
+//! power-saving choice recorded for an older `Pico.exe`
+//! path is carried to the new path (written there as
+//! `GpuPreference=1;`, force switch withheld): an
+//! upgrade that lands at a new path must not silently
+//! undo the user's battery choice. A power-saving
+//! choice recorded for the new path itself is respected
+//! exactly as before. This module
 //! is the pure decision; the registry read/write itself
 //! lives in the shell.
 
@@ -28,6 +33,11 @@
 pub enum GpuPrefAction {
     /// Write this value (merged, other settings kept).
     Write(String),
+    /// Write this power-saving value: a choice carried
+    /// from an older `Pico.exe` path to this one. The
+    /// outcome is RespectedPowerSaving, never Registered,
+    /// so the force switch stays withheld.
+    WritePowerSaving(String),
     /// Already high performance; write nothing.
     AlreadyHighPerformance,
     /// The user explicitly chose power saving; keep it.
@@ -179,6 +189,92 @@ pub fn decide_read(existing: &ExistingPref) -> GpuPrefAction {
         ExistingPref::Unknown => GpuPrefAction::LeaveUnknown,
         ExistingPref::Absent => decide(None),
         ExistingPref::Value(value) => decide(Some(value)),
+    }
+}
+
+/// What the sibling scan found: values under OTHER
+/// `Pico.exe` paths in the same registry key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SiblingPref {
+    /// No other `Pico.exe` path carries a power-saving
+    /// choice (or any unreadable value).
+    None,
+    /// Another `Pico.exe` path explicitly chose power
+    /// saving — the user's choice, from an older install
+    /// location of this same program.
+    PowerSaving,
+    /// Another `Pico.exe` path carries a value that
+    /// could not be read (non-string, oversize): it may
+    /// BE a power-saving choice, so it is treated like
+    /// an unreadable value for this path.
+    Unknown,
+}
+
+/// Judge the sibling entries the shell enumerated:
+/// `(value name, value)` pairs, `None` value when the
+/// entry was not a readable string. Only names whose
+/// leaf is exactly `Pico.exe` (any folder, either
+/// separator, any case) count, and never this exe's own
+/// path. A definite power-saving choice outranks an
+/// unreadable sibling.
+pub fn sibling_verdict(current_path: &str, entries: &[(String, Option<String>)]) -> SiblingPref {
+    let mut unknown = false;
+    for (name, value) in entries {
+        if name.eq_ignore_ascii_case(current_path) {
+            continue;
+        }
+        let leaf = name.rsplit(['\\', '/']).next().unwrap_or(name);
+        if !leaf.eq_ignore_ascii_case("Pico.exe") {
+            continue;
+        }
+        match value {
+            Some(value) if parse_preference(value) == Some(1) => {
+                return SiblingPref::PowerSaving;
+            }
+            Some(_) => {}
+            None => unknown = true,
+        }
+    }
+    if unknown {
+        SiblingPref::Unknown
+    } else {
+        SiblingPref::None
+    }
+}
+
+/// Judge a sibling scan that may have been cut short
+/// (`complete` false: the enumeration cap, an error past
+/// the entries gathered). A definite power-saving choice
+/// already seen stands — truncating the scan must not
+/// discard it into `Unknown`. Anything less definite is
+/// `Unknown`: the choice may sit past the cut.
+pub fn sibling_verdict_scan(
+    current_path: &str,
+    entries: &[(String, Option<String>)],
+    complete: bool,
+) -> SiblingPref {
+    match sibling_verdict(current_path, entries) {
+        SiblingPref::PowerSaving => SiblingPref::PowerSaving,
+        verdict if complete => verdict,
+        _ => SiblingPref::Unknown,
+    }
+}
+
+/// Decide with the sibling scan folded in. The scan
+/// only matters when this path has NO value yet: an
+/// existing value for this path (any choice, or an
+/// unreadable one) decides alone, exactly as
+/// [`decide_read`]. With no value here, a sibling
+/// power-saving choice is carried over by writing it
+/// for this path; an unreadable sibling leaves
+/// everything untouched, like an unreadable own value.
+pub fn decide_read_with_sibling(existing: &ExistingPref, sibling: SiblingPref) -> GpuPrefAction {
+    match (existing, sibling) {
+        (ExistingPref::Absent, SiblingPref::PowerSaving) => {
+            GpuPrefAction::WritePowerSaving("GpuPreference=1;".to_string())
+        }
+        (ExistingPref::Absent, SiblingPref::Unknown) => GpuPrefAction::LeaveUnknown,
+        _ => decide_read(existing),
     }
 }
 
@@ -334,6 +430,121 @@ mod tests {
             decide(Some("GpuPreference=2;GpuPreference=0;")),
             GpuPrefAction::AlreadyHighPerformance
         );
+    }
+
+    #[test]
+    fn sibling_power_saving_carries_to_a_new_path() {
+        let cur = r"C:\Users\x\AppData\Local\Microsoft\WinGet\Packages\iK4w4.Pico_new\Pico.exe";
+        let old = r"C:\Users\x\AppData\Local\Microsoft\WinGet\Packages\iK4w4.Pico_old\Pico.exe";
+        // The upgrade-churn case: no value at the new
+        // path, power saving at the old one — carried,
+        // never upgraded to high performance.
+        assert_eq!(
+            sibling_verdict(cur, &[(old.into(), Some("GpuPreference=1;".into()))]),
+            SiblingPref::PowerSaving
+        );
+        assert_eq!(
+            decide_read_with_sibling(&ExistingPref::Absent, SiblingPref::PowerSaving),
+            GpuPrefAction::WritePowerSaving("GpuPreference=1;".to_string())
+        );
+        // Other programs, other leaf names, and this
+        // path itself never count as siblings.
+        for name in [
+            r"C:\Games\Other.exe",
+            r"C:\Pico\Pico2.exe",
+            r"C:\Pico\NotPico.exe",
+            cur,
+        ] {
+            assert_eq!(
+                sibling_verdict(cur, &[(name.into(), Some("GpuPreference=1;".into()))]),
+                SiblingPref::None,
+                "{name}"
+            );
+        }
+        // Case and separator spelling do not hide a sibling.
+        assert_eq!(
+            sibling_verdict(
+                cur,
+                &[("d:/old/pico.EXE".into(), Some("gpupreference = 1 ;".into()))]
+            ),
+            SiblingPref::PowerSaving
+        );
+        // A sibling high-performance value changes nothing:
+        // this path registers its own as before.
+        assert_eq!(
+            sibling_verdict(cur, &[(old.into(), Some("GpuPreference=2;".into()))]),
+            SiblingPref::None
+        );
+        assert_eq!(
+            decide_read_with_sibling(&ExistingPref::Absent, SiblingPref::None),
+            GpuPrefAction::Write("GpuPreference=2;".to_string())
+        );
+    }
+
+    #[test]
+    fn unreadable_sibling_is_left_unknown_and_own_value_wins() {
+        let cur = r"C:\new\Pico.exe";
+        let old = r"C:\old\Pico.exe";
+        assert_eq!(
+            sibling_verdict(cur, &[(old.into(), None)]),
+            SiblingPref::Unknown
+        );
+        assert_eq!(
+            decide_read_with_sibling(&ExistingPref::Absent, SiblingPref::Unknown),
+            GpuPrefAction::LeaveUnknown
+        );
+        // A definite choice outranks an unreadable sibling.
+        assert_eq!(
+            sibling_verdict(
+                cur,
+                &[
+                    (r"C:\older\Pico.exe".into(), None),
+                    (old.into(), Some("GpuPreference=1;".into())),
+                ]
+            ),
+            SiblingPref::PowerSaving
+        );
+        // An existing value for THIS path decides alone:
+        // a sibling choice never overrides it, either way.
+        assert_eq!(
+            decide_read_with_sibling(
+                &ExistingPref::Value("GpuPreference=2;".into()),
+                SiblingPref::PowerSaving
+            ),
+            GpuPrefAction::AlreadyHighPerformance
+        );
+        assert_eq!(
+            decide_read_with_sibling(
+                &ExistingPref::Value("GpuPreference=0;".into()),
+                SiblingPref::PowerSaving
+            ),
+            GpuPrefAction::Write("GpuPreference=2;".to_string())
+        );
+        assert_eq!(
+            decide_read_with_sibling(&ExistingPref::Unknown, SiblingPref::PowerSaving),
+            GpuPrefAction::LeaveUnknown
+        );
+    }
+
+    #[test]
+    fn truncated_scan_keeps_a_definite_power_saving_choice() {
+        let cur = r"C:\new\Pico.exe";
+        let old = r"C:\old\Pico.exe";
+        // The enumeration cap cut the scan short, but a
+        // definite choice was already seen: it stands.
+        assert_eq!(
+            sibling_verdict_scan(cur, &[(old.into(), Some("GpuPreference=1;".into()))], false),
+            SiblingPref::PowerSaving
+        );
+        // Nothing definite before the cap: the choice may
+        // sit past it, so the scan is Unknown, never None.
+        assert_eq!(
+            sibling_verdict_scan(cur, &[(old.into(), Some("GpuPreference=2;".into()))], false),
+            SiblingPref::Unknown
+        );
+        assert_eq!(sibling_verdict_scan(cur, &[], false), SiblingPref::Unknown);
+        // A complete scan judges exactly as sibling_verdict.
+        assert_eq!(sibling_verdict_scan(cur, &[], true), SiblingPref::None);
     }
 
     #[test]

@@ -136,20 +136,25 @@ fn shield_synthetic_flag_lists_match_pristine_golden() {
     // `~foo.example,bar.example##.adbox` exclusion now rides
     // ge (foo.example: [.adbox]) because .adbox survives in
     // a specific set — +25 bytes at every budget.
+    // Refreshed again 2026-12-28 (wave2 integration): the
+    // cosmetic runtime's page-flag scope matching grew
+    // (+838 bytes at every budget); the DATA digests are
+    // byte-identical to the previous golden, so only the
+    // lengths and the runtime digest moved.
     for (budget, len, data_hash, hosts) in [
         (
             344_000usize,
-            3545usize,
+            4383usize,
             16_977_499_576_721_930_124u64,
             3usize,
         ),
-        (1_000, 3482, 5_737_023_811_911_716_982, 1),
-        (0, 3482, 5_737_023_811_911_716_982, 1),
+        (1_000, 4320, 5_737_023_811_911_716_982, 1),
+        (0, 4320, 5_737_023_811_911_716_982, 1),
     ] {
         let (script, got_hosts, generic) = synth.build_cosmetic_script(budget);
         assert_eq!(script.len(), len, "budget {budget}");
         let (runtime, data) = script_digests(&script);
-        assert_eq!(runtime, 8_670_559_267_429_028_970, "budget {budget}");
+        assert_eq!(runtime, 6_424_642_341_620_218_302, "budget {budget}");
         assert_eq!(data, data_hash, "budget {budget}");
         assert_eq!(got_hosts, hosts, "budget {budget}");
         assert_eq!(generic, 1, "budget {budget}");

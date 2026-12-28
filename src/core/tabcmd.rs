@@ -768,7 +768,7 @@ fn url_param_keys(url: &str) -> Vec<&str> {
 /// `auth`, `auth_type`, `author`, and `session_duration`
 /// match nothing here.
 fn normalized_key_is_secret(segments: &[String], ephemeral: bool) -> bool {
-    const SECRET_SEGMENTS: [&str; 17] = [
+    const SECRET_SEGMENTS: [&str; 19] = [
         "token",
         "secret",
         "signature",
@@ -786,6 +786,8 @@ fn normalized_key_is_secret(segments: &[String], ephemeral: bool) -> bool {
         "jwt",
         "bearer",
         "authorization",
+        "csrf",
+        "totp",
     ];
     // The ephemeral-only segments: words that are
     // secret-bearing in a composed name only when the
@@ -794,15 +796,17 @@ fn normalized_key_is_secret(segments: &[String], ephemeral: bool) -> bool {
     // bookmark. This list is the one remaining
     // divergence between the two predicates.
     const EPHEMERAL_SEGMENTS: [&str; 4] = ["auth", "code", "key", "session"];
-    const SECRET_JOINED: [&str; 6] = [
+    const SECRET_JOINED: [&str; 8] = [
         "code",
         "session",
         "session_id",
         "api_key",
         "saml_response",
         "authorization",
+        "key_pair_id",
+        "mfa_code",
     ];
-    const SECRET_SQUASHED: [&str; 25] = [
+    const SECRET_SQUASHED: [&str; 27] = [
         "sessionid",
         "phpsessid",
         "jsessionid",
@@ -834,6 +838,8 @@ fn normalized_key_is_secret(segments: &[String], ephemeral: bool) -> bool {
         "passphrase",
         "secretkey",
         "otpcode",
+        "csrfmiddlewaretoken",
+        "keypairid",
     ];
     if segments.is_empty() {
         return false;
@@ -868,7 +874,12 @@ fn normalized_key_is_secret(segments: &[String], ephemeral: bool) -> bool {
         return true;
     }
     let squashed: String = segments.concat();
-    SECRET_SQUASHED.contains(&squashed.as_str())
+    // A digit suffix (`accesstoken2`) splits into its own
+    // segment and defeats the exact squashed match; the
+    // name with trailing digits stripped is the same
+    // credential shape.
+    let squashed = squashed.trim_end_matches(|c: char| c.is_ascii_digit());
+    SECRET_SQUASHED.contains(&squashed)
 }
 
 /// Does this URL's query or fragment carry a
@@ -939,8 +950,25 @@ pub fn has_persisted_secret(url: &str) -> bool {
 /// not path: SPA routes (`#/route/access_token/123`)
 /// stay benign, as before.
 fn url_path_carries_secret(url: &str) -> bool {
-    const KEYWORDS: [&str; 8] = [
-        "reset", "invite", "token", "verify", "confirm", "auth", "magic", "password",
+    const KEYWORDS: [&str; 18] = [
+        "reset",
+        "invite",
+        "invitation",
+        "token",
+        "verify",
+        "confirm",
+        "confirmation",
+        "activate",
+        "activation",
+        "recover",
+        "recovery",
+        "auth",
+        "magic",
+        "magiclink",
+        "verifyemail",
+        "password",
+        "passwd",
+        "pwd",
     ];
     let head = url.split(['?', '#']).next().unwrap_or(url);
     let path = match head.split_once("://") {
@@ -1067,6 +1095,21 @@ fn url_carries_bare_jwt(url: &str) -> bool {
     path.split(['/', ';', '='])
         .chain(tail.split(['&', ';', '/', '?', '#', '=', ',']))
         .any(|part| {
+            // Percent-encoded dots (`%2E`) are the same
+            // token wearing URL encoding.
+            let decoded;
+            let part = if part.contains('%') {
+                decoded = part
+                    .replace("%2E", ".")
+                    .replace("%2e", ".")
+                    .replace("%5F", "_")
+                    .replace("%5f", "_")
+                    .replace("%2D", "-")
+                    .replace("%2d", "-");
+                decoded.as_str()
+            } else {
+                part
+            };
             let mut segs = part.split('.');
             match (segs.next(), segs.next(), segs.next(), segs.next()) {
                 (Some(head), Some(mid), Some(sig), None) => {
@@ -2023,6 +2066,63 @@ mod tests {
             "https://example.com/?passage=abc&secretary=abc",
         ] {
             assert!(!has_query_secret(u), "{u} must NOT block ephemeral use");
+        }
+    }
+
+    #[test]
+    fn secret_screen_digit_suffix_encoded_jwt_and_path_keywords() {
+        // Digit-suffixed squashed names: the digit boundary
+        // splits `accesstoken2` into [accesstoken, 2], which
+        // the exact squashed list never matched.
+        for name in ["accesstoken2", "sessionid2", "clientsecret2", "apikey2"] {
+            let u = format!("https://example.com/cb?{name}=abc123");
+            assert!(has_persisted_secret(&u), "{u} must block persistence");
+        }
+        // Composed credential names from real frameworks /
+        // signed-URL families.
+        for name in [
+            "csrfmiddlewaretoken",
+            "csrf_token",
+            "_csrf",
+            "Key-Pair-Id",
+            "totp",
+            "mfa_code",
+        ] {
+            let u = format!("https://example.com/cb?{name}=abc123");
+            assert!(has_persisted_secret(&u), "{u} must block persistence");
+        }
+        // Percent-encoded JWT dots evaded the bare-JWT scan.
+        let jwt = "eyJhbGciOiJIUzI1NiJ9%2EeyJzdWIiOiIxIn0%2Esignaturepart";
+        for u in [
+            format!("https://example.com/app#{jwt}"),
+            format!("https://example.com/auth/{jwt}"),
+        ] {
+            assert!(has_persisted_secret(&u), "{u} must block persistence");
+            assert!(has_query_secret(&u), "{u} must block ephemeral use");
+        }
+        // Path keyword spellings that normalize to one
+        // segment or were missing from the keyword list.
+        let opaque = "aB3dF6hJ9kL2mN5pQ8rS";
+        for kw in [
+            "magiclink",
+            "verifyemail",
+            "invitation",
+            "activate",
+            "confirmation",
+            "recover",
+        ] {
+            let u = format!("https://example.com/{kw}/{opaque}");
+            assert!(has_persisted_secret(&u), "{u} must block persistence");
+        }
+        // Benign neighbours still pass the persisted screen.
+        for u in [
+            "https://example.com/?country_code=US&promo_code=x",
+            "https://example.com/?session_duration=30&author=abc",
+            "https://example.com/invitation/friends",
+            "https://example.com/activate/how-to-activate-your-account",
+            "https://example.com/articles/recover-your-password-safely",
+        ] {
+            assert!(!has_persisted_secret(u), "{u} must NOT block persistence");
         }
     }
 }

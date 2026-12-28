@@ -231,17 +231,83 @@ pub fn shared_css_full() -> &'static str {
     FULL.get_or_init(|| format!("{SHARED_CSS}\n{}", crate::core::themes::themes_css()))
 }
 
+/// One-pass template assembly: every splice token's FIRST
+/// occurrence and every version token are located in the
+/// TEMPLATE, then the document is built in a single
+/// allocation. The old chain of `replacen` calls copied
+/// the whole (up to ~276 KB chrome) document once per
+/// token — four to five full copies plus a final
+/// whole-document version scan on every serve.
+///
+/// Equivalence with that chain rests on two pinned facts
+/// (asserted in the tests): no spliced constant (shared
+/// CSS, DlRows, page runtime, search fold) contains any
+/// splice or version token, so the chain's later passes
+/// could only ever find tokens in the template itself;
+/// and the init JSON — the one splice whose content is
+/// not a constant — gets its version tokens substituted
+/// before splicing, exactly as the chain's final
+/// whole-document pass substituted them after.
+fn assemble(template: &str, splices: &[(&str, &str)]) -> String {
+    // (position, token length, replacement)
+    let mut events: Vec<(usize, usize, &str)> = Vec::with_capacity(splices.len() + 4);
+    for (token, replacement) in splices {
+        if let Some(pos) = template.find(token) {
+            events.push((pos, token.len(), replacement));
+        }
+    }
+    for (pos, _) in template.match_indices(VERSION_TOKEN) {
+        events.push((pos, VERSION_TOKEN.len(), super::DISPLAY_VERSION));
+    }
+    events.sort_by_key(|(pos, _, _)| *pos);
+    let extra: usize = events
+        .iter()
+        .map(|(_, token_len, replacement)| replacement.len().saturating_sub(*token_len))
+        .sum();
+    let mut out = String::with_capacity(template.len() + extra);
+    let mut cursor = 0usize;
+    for (pos, token_len, replacement) in events {
+        if pos < cursor {
+            continue; // overlapping token: first splice wins
+        }
+        out.push_str(&template[cursor..pos]);
+        out.push_str(replacement);
+        cursor = pos + token_len;
+    }
+    out.push_str(&template[cursor..]);
+    out
+}
+
+/// The init JSON as spliced: `</` neutralized so a hostile
+/// local page title cannot break out of the `<script>`
+/// element, and version tokens substituted (see
+/// [`assemble`]). Borrowed untouched when neither applies —
+/// the common case allocates nothing here.
+fn safe_init_json(init_json: &str) -> std::borrow::Cow<'_, str> {
+    let mut safe = std::borrow::Cow::Borrowed(init_json);
+    if safe.contains("</") {
+        safe = std::borrow::Cow::Owned(safe.replace("</", "<\\/"));
+    }
+    if safe.contains(VERSION_TOKEN) {
+        safe = std::borrow::Cow::Owned(safe.replace(VERSION_TOKEN, super::DISPLAY_VERSION));
+    }
+    safe
+}
+
 /// Build the chrome document: template + shared CSS. Pure and
 /// total — the templates are compile-time constants, so this
 /// cannot fail; if a future edit removes the CSS token the
 /// substitution silently no-ops and the integrity tests (which
 /// require the `--bg:` definitions in the output) fail instead.
 pub fn assemble_chrome_html() -> String {
-    CHROME_TEMPLATE
-        .replacen(CSS_TOKEN, shared_css_full(), 1)
-        .replacen(SEARCHFOLD_TOKEN, SEARCHFOLD, 1)
-        .replacen(DLROWS_TOKEN, DLROWS, 1)
-        .replace(VERSION_TOKEN, super::DISPLAY_VERSION)
+    assemble(
+        CHROME_TEMPLATE,
+        &[
+            (CSS_TOKEN, shared_css_full()),
+            (SEARCHFOLD_TOKEN, SEARCHFOLD),
+            (DLROWS_TOKEN, DLROWS),
+        ],
+    )
 }
 
 /// Build the start-page document: template + shared CSS +
@@ -250,13 +316,16 @@ pub fn assemble_chrome_html() -> String {
 /// local page title cannot break out of the `<script>` element
 /// the JSON lives in.
 pub fn assemble_start_html(init_json: &str) -> String {
-    let safe_json = init_json.replace("</", "<\\/");
-    START_TEMPLATE
-        .replacen(CSS_TOKEN, shared_css_full(), 1)
-        .replacen(SEARCHFOLD_TOKEN, SEARCHFOLD, 1)
-        .replacen(PAGERUNTIME_TOKEN, PAGERUNTIME, 1)
-        .replacen(INIT_TOKEN, &safe_json, 1)
-        .replace(VERSION_TOKEN, super::DISPLAY_VERSION)
+    let safe_json = safe_init_json(init_json);
+    assemble(
+        START_TEMPLATE,
+        &[
+            (CSS_TOKEN, shared_css_full()),
+            (SEARCHFOLD_TOKEN, SEARCHFOLD),
+            (PAGERUNTIME_TOKEN, PAGERUNTIME),
+            (INIT_TOKEN, &safe_json),
+        ],
+    )
 }
 
 /// Build the downloads-page document: template +
@@ -264,14 +333,17 @@ pub fn assemble_start_html(init_json: &str) -> String {
 /// [`assemble_start_html`] — including the `</`
 /// neutralization of the init JSON.
 pub fn assemble_downloads_html(init_json: &str) -> String {
-    let safe_json = init_json.replace("</", "<\\/");
-    DOWNLOADS_TEMPLATE
-        .replacen(CSS_TOKEN, shared_css_full(), 1)
-        .replacen(SEARCHFOLD_TOKEN, SEARCHFOLD, 1)
-        .replacen(DLROWS_TOKEN, DLROWS, 1)
-        .replacen(PAGERUNTIME_TOKEN, PAGERUNTIME, 1)
-        .replacen(INIT_TOKEN, &safe_json, 1)
-        .replace(VERSION_TOKEN, super::DISPLAY_VERSION)
+    let safe_json = safe_init_json(init_json);
+    assemble(
+        DOWNLOADS_TEMPLATE,
+        &[
+            (CSS_TOKEN, shared_css_full()),
+            (SEARCHFOLD_TOKEN, SEARCHFOLD),
+            (DLROWS_TOKEN, DLROWS),
+            (PAGERUNTIME_TOKEN, PAGERUNTIME),
+            (INIT_TOKEN, &safe_json),
+        ],
+    )
 }
 
 /// Build the history-page document: template +
@@ -280,13 +352,16 @@ pub fn assemble_downloads_html(init_json: &str) -> String {
 /// neutralization of the init JSON. (No DlRows splice:
 /// the history page renders its own rows.)
 pub fn assemble_history_html(init_json: &str) -> String {
-    let safe_json = init_json.replace("</", "<\\/");
-    HISTORY_TEMPLATE
-        .replacen(CSS_TOKEN, shared_css_full(), 1)
-        .replacen(SEARCHFOLD_TOKEN, SEARCHFOLD, 1)
-        .replacen(PAGERUNTIME_TOKEN, PAGERUNTIME, 1)
-        .replacen(INIT_TOKEN, &safe_json, 1)
-        .replace(VERSION_TOKEN, super::DISPLAY_VERSION)
+    let safe_json = safe_init_json(init_json);
+    assemble(
+        HISTORY_TEMPLATE,
+        &[
+            (CSS_TOKEN, shared_css_full()),
+            (SEARCHFOLD_TOKEN, SEARCHFOLD),
+            (PAGERUNTIME_TOKEN, PAGERUNTIME),
+            (INIT_TOKEN, &safe_json),
+        ],
+    )
 }
 
 /// Extract the bodies of inline `<script>` elements (those
@@ -474,6 +549,61 @@ mod tests {
             scripts[0].contains("__picoSetHistory"),
             "history renderer missing __picoSetHistory"
         );
+    }
+
+    #[test]
+    fn single_pass_assembly_matches_the_old_replacen_chain() {
+        // The spliced constants carry no token of any kind:
+        // the fact single-pass assembly's equivalence rests
+        // on. If a future constant gains one, this fails
+        // before the assembly can silently diverge.
+        for constant in [shared_css_full(), SEARCHFOLD, DLROWS, PAGERUNTIME] {
+            for token in [
+                CSS_TOKEN,
+                INIT_TOKEN,
+                DLROWS_TOKEN,
+                PAGERUNTIME_TOKEN,
+                SEARCHFOLD_TOKEN,
+                VERSION_TOKEN,
+            ] {
+                assert!(!constant.contains(token), "constant carries {token}");
+            }
+        }
+        // Byte-identical to the old chain, including an
+        // init payload carrying a script breakout, a
+        // version token (substituted by the old final pass)
+        // and a CSS token (never substituted: it arrived
+        // after the CSS pass).
+        let init = "{\"x\":\"</script> __PICO_VERSION__ /*__SHARED_CSS__*/\"}";
+        let safe = init.replace("</", "<\\/");
+        let old_chrome = CHROME_TEMPLATE
+            .replacen(CSS_TOKEN, shared_css_full(), 1)
+            .replacen(SEARCHFOLD_TOKEN, SEARCHFOLD, 1)
+            .replacen(DLROWS_TOKEN, DLROWS, 1)
+            .replace(VERSION_TOKEN, crate::core::DISPLAY_VERSION);
+        assert_eq!(assemble_chrome_html(), old_chrome);
+        let old_start = START_TEMPLATE
+            .replacen(CSS_TOKEN, shared_css_full(), 1)
+            .replacen(SEARCHFOLD_TOKEN, SEARCHFOLD, 1)
+            .replacen(PAGERUNTIME_TOKEN, PAGERUNTIME, 1)
+            .replacen(INIT_TOKEN, &safe, 1)
+            .replace(VERSION_TOKEN, crate::core::DISPLAY_VERSION);
+        assert_eq!(assemble_start_html(init), old_start);
+        let old_downloads = DOWNLOADS_TEMPLATE
+            .replacen(CSS_TOKEN, shared_css_full(), 1)
+            .replacen(SEARCHFOLD_TOKEN, SEARCHFOLD, 1)
+            .replacen(DLROWS_TOKEN, DLROWS, 1)
+            .replacen(PAGERUNTIME_TOKEN, PAGERUNTIME, 1)
+            .replacen(INIT_TOKEN, &safe, 1)
+            .replace(VERSION_TOKEN, crate::core::DISPLAY_VERSION);
+        assert_eq!(assemble_downloads_html(init), old_downloads);
+        let old_history = HISTORY_TEMPLATE
+            .replacen(CSS_TOKEN, shared_css_full(), 1)
+            .replacen(SEARCHFOLD_TOKEN, SEARCHFOLD, 1)
+            .replacen(PAGERUNTIME_TOKEN, PAGERUNTIME, 1)
+            .replacen(INIT_TOKEN, &safe, 1)
+            .replace(VERSION_TOKEN, crate::core::DISPLAY_VERSION);
+        assert_eq!(assemble_history_html(init), old_history);
     }
 
     #[test]

@@ -56,7 +56,7 @@ use pico_core::core::lite::LiteRuntime;
 use pico_core::core::media::MediaProbeBudget;
 use pico_core::core::navcmd;
 use pico_core::core::navstore::{self, NavStore};
-use pico_core::core::redact::redact_url;
+use pico_core::core::redact::{redact_free_text, redact_url};
 use pico_core::core::server::FileServer;
 use pico_core::core::shield::ShieldRuntime;
 use pico_core::core::state::{self as pstore, LoadOutcome, PersistState, WindowRect};
@@ -344,7 +344,8 @@ struct SharedData {
     /// from the contract), mirrored for downloads renders.
     downloads_init: String,
     /// The start page's Downloads card model (the
-    /// coordinator snapshot's `card`, [`DlCardView`]),
+    /// coordinator snapshot's `card`,
+    /// `pico_core::core::dlcoord::DlCardView`),
     /// mirrored whenever the app pushes state, so
     /// `render_start`'s INIT JSON carries the live card.
     /// Live updates ride `__picoSetDownloadsCard` pushes
@@ -392,19 +393,27 @@ fn render_start(shared: &Shared) -> String {
     let data = shared
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let init = serde_json::json!({
-        "services": data.services,
-        "otherListeners": data.other_listeners,
-        "recents": data.recents,
-        "recentsHidden": data.recents_hidden,
-        "theme": data.theme,
-        "palette": data.palette,
-        "stats": data.stats,
-        "downloads": data.downloads_card.clone(),
-        "bookmarks": bookmarks_json(&data.nav_bookmarks, &data.icon_uris),
-        "recentHistory": history_entries_json(&data.nav_recent, &data.icon_uris),
-    });
-    let init_json = serde_json::to_string(&init).unwrap_or_else(|_| "null".to_string());
+    // The nav payloads arrive pre-serialized from the core
+    // builders (direct serialization, no Value tree) and
+    // splice into INIT as raw JSON; the other fields
+    // serialize individually. Key order matches the old
+    // `json!` map's sorted output.
+    fn field<T: serde::Serialize>(v: &T) -> String {
+        serde_json::to_string(v).unwrap_or_else(|_| "null".to_string())
+    }
+    let init_json = format!(
+        "{{\"bookmarks\":{},\"downloads\":{},\"otherListeners\":{},\"palette\":{},\"recentHistory\":{},\"recents\":{},\"recentsHidden\":{},\"services\":{},\"stats\":{},\"theme\":{}}}",
+        navstore::bookmarks_payload_json(&data.nav_bookmarks, &data.icon_uris),
+        field(&data.downloads_card),
+        data.other_listeners,
+        field(&data.palette),
+        navstore::recent_payload_json(&data.nav_recent, &data.icon_uris),
+        field(&data.recents),
+        data.recents_hidden,
+        field(&data.services),
+        field(&data.stats),
+        field(&data.theme),
+    );
     assets::assemble_start_html(&init_json)
 }
 
@@ -419,98 +428,6 @@ fn render_start(shared: &Shared) -> String {
 /// inputs an internal page has; the stored init JSON and
 /// every data push carry no theme at all. A stored init
 /// that fails to parse is served raw (never a panic).
-/// One entry's favicon field: the cached
-/// icon's `data:` URI for the entry URL's host, or
-/// JSON null — the pages render the letter tile for
-/// null (and for a missing field: the strict-parser
-/// discipline is that an absent icon degrades, never
-/// breaks the row). `icons` is a host-key → URI map
-/// (`IconCache::uri_map` / the shared mirror of it).
-fn icon_json(icons: &std::collections::HashMap<String, String>, url: &str) -> serde_json::Value {
-    match icons::icon_host_key(url).and_then(|key| icons.get(&key)) {
-        Some(uri) => serde_json::Value::String(uri.clone()),
-        None => serde_json::Value::Null,
-    }
-}
-
-fn history_entry_json(
-    e: &navstore::HistoryEntry,
-    icons: &std::collections::HashMap<String, String>,
-) -> serde_json::Value {
-    serde_json::json!({
-        "url": e.url,
-        "title": e.title,
-        "lastVisited": e.last_visited,
-        "visits": e.visits,
-        "icon": icon_json(icons, &e.url),
-    })
-}
-
-fn history_entries_json(
-    entries: &[navstore::HistoryEntry],
-    icons: &std::collections::HashMap<String, String>,
-) -> serde_json::Value {
-    serde_json::Value::Array(
-        entries
-            .iter()
-            .map(|e| history_entry_json(e, icons))
-            .collect(),
-    )
-}
-
-/// The History page's payload, version 2: `{v:2, entries:[…],
-/// icons:{hostKey: dataUri, …}}`. The side map carries each
-/// host's URI exactly once; the page resolves
-/// `icons[entry.iconHost]` at render. Only hosts that actually
-/// have a cached icon appear in the map.
-fn history_payload_json(
-    entries: &[navstore::HistoryEntry],
-    icons: &std::collections::HashMap<String, String>,
-) -> serde_json::Value {
-    let mut side: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
-    let mut out: Vec<serde_json::Value> = Vec::with_capacity(entries.len());
-    for e in entries {
-        let key = icons::icon_host_key(&e.url);
-        if let Some(k) = &key {
-            if let Some(uri) = icons.get(k) {
-                side.entry(k.clone())
-                    .or_insert_with(|| serde_json::Value::String(uri.clone()));
-            }
-        }
-        out.push(serde_json::json!({
-            "url": e.url,
-            "title": e.title,
-            "lastVisited": e.last_visited,
-            "visits": e.visits,
-            "iconHost": key,
-        }));
-    }
-    serde_json::json!({
-        "v": 2,
-        "entries": out,
-        "icons": serde_json::Value::Object(side),
-    })
-}
-
-fn bookmarks_json(
-    bookmarks: &[navstore::Bookmark],
-    icons: &std::collections::HashMap<String, String>,
-) -> serde_json::Value {
-    serde_json::Value::Array(
-        bookmarks
-            .iter()
-            .map(|b| {
-                serde_json::json!({
-                    "url": b.url,
-                    "title": b.title,
-                    "addedAt": b.added_at,
-                    "icon": icon_json(icons, &b.url),
-                })
-            })
-            .collect(),
-    )
-}
-
 /// The History page's initial render: mirrors
 /// `render_downloads` exactly — the shared init JSON is
 /// assembled into the page document, with the CURRENT
@@ -529,7 +446,7 @@ fn render_history(shared: &Shared) -> String {
     let stored_ref = if data.history_init_ready {
         &data.history_init
     } else {
-        stored_init = history_payload_json(&data.nav_history, &data.icon_uris).to_string();
+        stored_init = navstore::history_payload_json(&data.nav_history, &data.icon_uris, None);
         &stored_init
     };
     let init_json = match serde_json::from_str::<serde_json::Value>(stored_ref) {
@@ -1039,6 +956,118 @@ fn gpu_preference_state() -> pico_core::core::gpupref::GpuPrefState {
     }
 }
 
+/// Scan the graphics-preference key for a power-saving
+/// choice recorded under an OLDER `Pico.exe` path (an
+/// upgrade or move landing at a new path — see
+/// `core::gpupref::sibling_verdict`). Only names and
+/// short string values are read; entries whose leaf is
+/// not `Pico.exe` are skipped without reading their
+/// data at all. Bounded: at most 512 entries, name and
+/// data buffers capped — anything past a cap, or an
+/// enumeration error other than the normal end, is
+/// `Unknown` (it may hide the choice), never silently
+/// "no sibling".
+#[cfg(windows)]
+fn scan_sibling_gpu_prefs(
+    key: windows_sys::Win32::System::Registry::HKEY,
+    current_path: &str,
+) -> pico_core::core::gpupref::SiblingPref {
+    use pico_core::core::gpupref::{sibling_verdict, sibling_verdict_scan};
+    use windows_sys::Win32::System::Registry::{RegEnumValueW, REG_SZ};
+    const ERROR_NO_MORE_ITEMS: u32 = 259;
+    const ERROR_MORE_DATA: u32 = 234;
+    let mut entries: Vec<(String, Option<String>)> = Vec::new();
+    // SAFETY: the key is open for the whole scan; every
+    // buffer is sized through its in/out length cell on
+    // each call, and lengths returned by the OS are
+    // clamped to the buffer before any slice.
+    unsafe {
+        for index in 0..512u32 {
+            // First pass for this index: name, type and
+            // data size only (null data buffer).
+            let mut name_buf = vec![0u16; 1024];
+            let (name, kind, data_len) = loop {
+                let mut name_len = name_buf.len() as u32;
+                let mut kind = 0u32;
+                let mut data_len = 0u32;
+                let code = RegEnumValueW(
+                    key,
+                    index,
+                    name_buf.as_mut_ptr(),
+                    &mut name_len,
+                    std::ptr::null(),
+                    &mut kind,
+                    std::ptr::null_mut(),
+                    &mut data_len,
+                );
+                match code {
+                    0 => {
+                        let units = &name_buf[..(name_len as usize).min(name_buf.len())];
+                        break (String::from_utf16_lossy(units), kind, data_len);
+                    }
+                    ERROR_NO_MORE_ITEMS => {
+                        return sibling_verdict(current_path, &entries);
+                    }
+                    ERROR_MORE_DATA if name_buf.len() < 32768 => {
+                        // name_len now holds the required
+                        // size (chars, without the NUL).
+                        let want = (name_len as usize).saturating_add(1);
+                        if want <= name_buf.len() {
+                            return sibling_verdict_scan(current_path, &entries, false);
+                        }
+                        name_buf = vec![0u16; want.min(32768)];
+                    }
+                    _ => return sibling_verdict_scan(current_path, &entries, false),
+                }
+            };
+            let leaf = name.rsplit(['\\', '/']).next().unwrap_or(&name);
+            if !leaf.eq_ignore_ascii_case("Pico.exe") || name.eq_ignore_ascii_case(current_path) {
+                continue;
+            }
+            if kind != REG_SZ || data_len > 8192 {
+                entries.push((name, None));
+                continue;
+            }
+            // Second pass at the same index, data now.
+            // The registry could change between passes;
+            // the name is re-checked so a shifted index
+            // cannot lend another entry's value.
+            let mut name2 = vec![0u16; name.encode_utf16().count() + 1];
+            let mut name2_len = name2.len() as u32;
+            let mut kind2 = 0u32;
+            let mut buf = vec![0u8; (data_len as usize).max(2)];
+            let mut len = buf.len() as u32;
+            let code = RegEnumValueW(
+                key,
+                index,
+                name2.as_mut_ptr(),
+                &mut name2_len,
+                std::ptr::null(),
+                &mut kind2,
+                buf.as_mut_ptr(),
+                &mut len,
+            );
+            let name2 = String::from_utf16_lossy(&name2[..(name2_len as usize).min(name2.len())]);
+            if code != 0 || kind2 != REG_SZ || !name2.eq_ignore_ascii_case(&name) {
+                entries.push((name, None));
+                continue;
+            }
+            let units: Vec<u16> = buf[..(len as usize).min(buf.len())]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u16::from_le_bytes(*pair))
+                .take_while(|unit| *unit != 0)
+                .collect();
+            entries.push((name, Some(String::from_utf16_lossy(&units))));
+        }
+    }
+    // 512 entries without reaching the end: the choice
+    // could sit past the cap — but a definite choice
+    // already gathered stands (sibling_verdict_scan).
+    sibling_verdict_scan(current_path, &entries, false)
+}
+
 /// Ask Windows to render Pico on the discrete
 /// high-performance GPU on hybrid-graphics laptops.
 ///
@@ -1051,7 +1080,10 @@ fn gpu_preference_state() -> pico_core::core::gpupref::GpuPrefState {
 /// is high performance). Pico is portable, so the
 /// current exe path is registered on every launch; an
 /// explicit power-saving choice for that path is the
-/// user's and is kept (see `core::gpupref::decide`).
+/// user's and is kept, and one recorded for an older
+/// `Pico.exe` path is carried to this path instead of
+/// being undone by an upgrade's new folder (see
+/// `core::gpupref::decide_read_with_sibling`).
 /// Runs before any window or WebView exists; the OS
 /// reads the preference at process start, so a value
 /// written this launch takes full effect from the next
@@ -1059,7 +1091,9 @@ fn gpu_preference_state() -> pico_core::core::gpupref::GpuPrefState {
 /// exe path).
 #[cfg(windows)]
 fn register_graphics_preference() -> &'static str {
-    use pico_core::core::gpupref::{decide_read, existing_from_read, GpuPrefAction};
+    use pico_core::core::gpupref::{
+        decide_read_with_sibling, existing_from_read, ExistingPref, GpuPrefAction, SiblingPref,
+    };
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegCreateKeyW, RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
         REG_SZ,
@@ -1122,7 +1156,18 @@ fn register_graphics_preference() -> &'static str {
             None
         };
         let existing = existing_from_read(read as i32, kind == REG_SZ, value);
-        let outcome = match decide_read(&existing) {
+        // No value at THIS path yet: check whether an
+        // older Pico.exe path carries the user's
+        // power-saving choice before registering high
+        // performance over it.
+        let sibling = if existing == ExistingPref::Absent {
+            scan_sibling_gpu_prefs(key, &exe.to_string_lossy())
+        } else {
+            SiblingPref::None
+        };
+        let action = decide_read_with_sibling(&existing, sibling);
+        let carried_power_saving = matches!(action, GpuPrefAction::WritePowerSaving(_));
+        let outcome = match action {
             GpuPrefAction::AlreadyHighPerformance => {
                 GPU_PREFERENCE.store(1, std::sync::atomic::Ordering::Relaxed);
                 "graphics preference: high-performance GPU already set for this exe"
@@ -1134,7 +1179,7 @@ fn register_graphics_preference() -> &'static str {
             GpuPrefAction::LeaveUnknown => {
                 fail("graphics preference: existing value could not be read; left unchanged, OS default GPU")
             }
-            GpuPrefAction::Write(value) => {
+            GpuPrefAction::Write(value) | GpuPrefAction::WritePowerSaving(value) => {
                 let bytes: Vec<u8> = value
                     .encode_utf16()
                     .chain(std::iter::once(0))
@@ -1149,8 +1194,20 @@ fn register_graphics_preference() -> &'static str {
                     bytes.len() as u32,
                 ) == 0
                 {
-                    GPU_PREFERENCE.store(0, std::sync::atomic::Ordering::Relaxed);
-                    "graphics preference: high-performance GPU registered for this exe (full effect from next launch)"
+                    if carried_power_saving {
+                        GPU_PREFERENCE.store(2, std::sync::atomic::Ordering::Relaxed);
+                        "graphics preference: power-saving choice carried to this exe path (set for an older Pico location)"
+                    } else {
+                        GPU_PREFERENCE.store(0, std::sync::atomic::Ordering::Relaxed);
+                        "graphics preference: high-performance GPU registered for this exe (full effect from next launch)"
+                    }
+                } else if carried_power_saving {
+                    // The carry write failed, but the
+                    // choice is still the user's: report
+                    // respected (force switch withheld),
+                    // never registered.
+                    GPU_PREFERENCE.store(2, std::sync::atomic::Ordering::Relaxed);
+                    "graphics preference: power-saving choice kept for this launch (could not record it for this exe path)"
                 } else {
                     fail("graphics preference: registry write failed; OS default GPU")
                 }
@@ -2256,7 +2313,14 @@ fn read_stream_bytes(stream: *mut core::ffi::c_void) -> Option<Vec<u8>> {
                 if hr.is_err() || got == 0 {
                     break;
                 }
-                out.extend_from_slice(&buf[..got as usize]);
+                // Never trust the reported count past the
+                // buffer or the Seek-reported size: a
+                // broken stream must not slice or grow
+                // past either bound.
+                let take = (got as usize)
+                    .min(buf.len())
+                    .min((size - out.len() as u64) as usize);
+                out.extend_from_slice(&buf[..take]);
                 if out.len() as u64 >= size {
                     break;
                 }
@@ -3423,7 +3487,7 @@ fn winhttp_get_progress(
                     if read == 0 {
                         break;
                     }
-                    body.extend_from_slice(&chunk[..read as usize]);
+                    body.extend_from_slice(&chunk[..(read as usize).min(want as usize)]);
                     on_progress(body.len() as u64);
                     if body.len() > max_bytes {
                         return Err("response exceeds the size cap".to_string());
@@ -3631,6 +3695,22 @@ fn raise_chrome_above_content(_view: &WebView) {}
 // ---------------------------------------------------------------------------
 // User events (everything async arrives here)
 // ---------------------------------------------------------------------------
+
+/// The modal-guard verdict, pure for tests: any modal
+/// open blocks every forwarded shell chord, except F1
+/// closing the help card when help is the ONLY modal
+/// (the chrome guard's exact exception).
+fn modal_blocks_shortcut(
+    permission: bool,
+    help: bool,
+    update: bool,
+    is_help_shortcut: bool,
+) -> bool {
+    if !(permission || help || update) {
+        return false;
+    }
+    !(is_help_shortcut && help && !permission && !update)
+}
 
 enum UserEvent {
     /// Raw JSON command string from the chrome page.
@@ -4006,6 +4086,12 @@ enum UserEvent {
     /// Shell chords forwarded from content focus (the chrome
     /// document handles the same chords when it has focus).
     FindShortcut,
+    /// F5 / Ctrl+R from content focus. Forwarded (instead
+    /// of WebView2's native reload) so the modal guard
+    /// can hold it behind a permission prompt / update
+    /// dialog / help card, and so a failed tab retries
+    /// creation like the toolbar reload does.
+    ReloadShortcut,
     ZoomShortcut {
         dir: i32,
     },
@@ -5076,6 +5162,10 @@ struct Snap {
     /// "local" | "internal".
     security: &'static str,
     fullscreen: bool,
+    /// Window maximized: lets the chrome name the
+    /// maximize/restore control truthfully for AT
+    /// instead of one static label for both states.
+    maximized: bool,
     update: UpdateSnap,
 }
 
@@ -5725,6 +5815,24 @@ impl App {
     // work in crate::updater; this is the wiring and the
     // one state machine the chrome renders.
     // -----------------------------------------------------------------
+
+    /// A modal surface owns the keyboard: the permission
+    /// prompt (a decision), the help card and the update
+    /// dialog (both aria-modal in the chrome). Mirrors
+    /// the chrome document's modal guard for the chords
+    /// the CONTENT accelerator forwards — without it,
+    /// clicking the page then pressing Ctrl+W closed the
+    /// tab behind the prompt. Text-editing chords are
+    /// never forwarded by the accelerator, so they stay
+    /// the page's/input's untouched.
+    fn shortcut_blocked_by_modal(&self, event: &UserEvent) -> bool {
+        modal_blocks_shortcut(
+            self.permission_prompt.is_some(),
+            self.help_open,
+            self.update_open,
+            matches!(event, UserEvent::HelpShortcut),
+        )
+    }
 
     /// A download, its verification, or the restart swap
     /// is running: the dialog stays, quit waits.
@@ -8727,6 +8835,7 @@ impl App {
             .map(|p| p.3)
             .hash(&mut hasher);
         self.fullscreen.hash(&mut hasher);
+        self.window.is_maximized().hash(&mut hasher);
         self.closed_tab_ids.hash(&mut hasher);
         self.active.hash(&mut hasher);
         self.persist.theme.hash(&mut hasher);
@@ -8973,6 +9082,7 @@ impl App {
                 .map(|t| security_state(&t.url, t.is_start || t.is_downloads || t.is_history))
                 .unwrap_or("internal"),
             fullscreen: self.fullscreen || self.element_fullscreen,
+            maximized: self.window.is_maximized(),
             update: self.update_snap(),
         };
         let json = serde_json::to_string(&snap).unwrap_or_else(|_| "{}".to_string());
@@ -9352,7 +9462,7 @@ impl App {
     /// was the push's dominant cost, paid twice).
     fn history_init_json(&mut self) -> (String, std::collections::HashMap<String, String>) {
         let icon_map = self.nav_icon_map();
-        let json = history_payload_json(&self.nav.history, &icon_map).to_string();
+        let json = navstore::history_payload_json(&self.nav.history, &icon_map, None);
         (json, icon_map)
     }
 
@@ -9454,9 +9564,9 @@ impl App {
         self.last_nav_sig = sig;
         self.nav_mirror_dirty = false;
         let icon_map = self.nav_icon_map_start();
-        let bookmarks = bookmarks_json(&self.nav.bookmarks, &icon_map).to_string();
+        let bookmarks = navstore::bookmarks_payload_json(&self.nav.bookmarks, &icon_map);
         let recent =
-            history_entries_json(self.nav.recent(navcmd::RECENT_TILES), &icon_map).to_string();
+            navstore::recent_payload_json(self.nav.recent(navcmd::RECENT_TILES), &icon_map);
         {
             let mut data = self
                 .shared
@@ -9672,14 +9782,8 @@ impl App {
             C::HistorySearch { query } => {
                 let entries = self.nav.search_history(query);
                 let icon_map = self.nav_icon_map();
-                let mut payload = history_payload_json(&entries, &icon_map);
-                if let Some(obj) = payload.as_object_mut() {
-                    obj.insert(
-                        "query".to_string(),
-                        serde_json::Value::String(query.clone()),
-                    );
-                }
-                let safe = payload.to_string().replace("</", "<\\/");
+                let payload = navstore::history_payload_json(&entries, &icon_map, Some(query));
+                let safe = payload.replace("</", "<\\/");
                 if let Some(t) = tab_id.and_then(|id| self.tabs.iter().find(|t| t.id == id)) {
                     if let Some(v) = t.view() {
                         let _ = v.evaluate_script(&format!(
@@ -11804,6 +11908,10 @@ impl App {
         }
         match env.cmd {
             Command::Ready => {
+                // A chrome that handshakes again has
+                // recovered: re-arm the dead-chrome dialog
+                // for a future failure generation.
+                self.chrome_failure_escalated = false;
                 // Shell health bookkeeping: pico.log
                 // must always be able to answer "did the chrome come
                 // up?" — the handshake and the first snapshot are
@@ -12101,12 +12209,36 @@ impl App {
         // failure UI for a tab the user never opened.)
         if let Some(tid) = tab {
             if let Some(pidx) = parked_index(&self.tabs).filter(|&p| self.tabs[p].id == tid) {
+                if !procfail::spare_must_discard(kind) {
+                    // GPU/utility/other exits are recreated
+                    // by the runtime and leave the spare's
+                    // painted start page intact: log only,
+                    // never discard + re-warm (a GPU crash
+                    // loop would spin the pool).
+                    log::error(&format!(
+                        "spare: parked tab={tid} process failed kind={kind:?};                          runtime recreates it, spare kept"
+                    ));
+                    return;
+                }
                 let dead = self.tabs.remove(pidx);
                 log::error(&format!(
                     "spare: parked tab={tid} renderer failed kind={kind:?}; discarded, re-warming"
                 ));
                 drop(dead);
                 let _ = self.proxy.send_event(UserEvent::WarmSpare);
+                return;
+            }
+        }
+        // A failure for a tab that is already gone (a
+        // graveyard view draining, a closed tab's late
+        // event) has nothing to recover: log it and stop,
+        // instead of seeding a recovery-budget entry no
+        // close will ever clean up.
+        if let Some(tid) = tab {
+            if self.tab_index(tid).is_none() {
+                log::error(&format!(
+                    "webview process failed: view=tab {tid} (already closed) kind={kind:?} reason={reason} exit_code={exit_code}"
+                ));
                 return;
             }
         }
@@ -12123,9 +12255,13 @@ impl App {
         let recovery = procfail::recovery(kind, is_chrome, attempts);
         log::error(&format!(
             "webview process failed: view={} kind={kind:?} reason={reason} \
-             exit_code={exit_code} process={description:?} recovery={recovery:?} \
+             exit_code={exit_code} process={} recovery={recovery:?} \
              (failure {} in window)",
             tab.map_or_else(|| "chrome".to_string(), |t| format!("tab {t}")),
+            // The runtime's process description is free
+            // text: capped and redacted like every other
+            // log value, never raw.
+            redact_free_text(&description),
             attempts + 1
         ));
         // Only failures whose kind CONSUMES the budget count
@@ -12198,14 +12334,11 @@ impl App {
             ProcRecovery::RecreateChrome => self.recreate_chrome_view(),
             ProcRecovery::EscalateChrome => {
                 // Budget spent and the chrome controller is
-                // Closed: never a silent dead shell. One
-                // dialog per dead generation — a repeat
-                // event for the same corpse does not stack
-                // dialogs; a successful recreation re-arms.
-                if !self.chrome_failure_escalated {
-                    self.chrome_failure_escalated = true;
-                    self.escalate_chrome_failure();
-                }
+                // Closed: never a silent dead shell. The
+                // one-dialog-per-generation guard lives in
+                // escalate_chrome_failure itself, so every
+                // escalation path shares it.
+                self.escalate_chrome_failure();
             }
             ProcRecovery::LogOnly => {}
         }
@@ -12298,6 +12431,10 @@ impl App {
             ) {
                 Ok(view) => {
                     self.chrome = view;
+                    // A new generation re-arms the
+                    // one-dialog guard, exactly as the
+                    // process-failure recreation does.
+                    self.chrome_failure_escalated = false;
                     harden_webview_profile(&self.chrome, "chrome");
                     attach_process_failed(&self.chrome, None, self.proxy.clone());
                     self.adopt_chrome_environment();
@@ -12329,7 +12466,22 @@ impl App {
     /// Last-resort surfacing for a dead shell: a native dialog
     /// naming the problem and the log path (the message is also in
     /// the log at ERROR).
-    fn escalate_chrome_failure(&self) {
+    fn escalate_chrome_failure(&mut self) {
+        // One dialog per dead generation, on EVERY path
+        // that lands here (budget-spent process failure,
+        // failed recreation, second watchdog miss): the
+        // unresponsive event repeats every few seconds and
+        // a modal dialog queues the rest behind it, so an
+        // unguarded path stacks dialogs for the same
+        // corpse. A successful recreation or a fresh
+        // handshake re-arms.
+        if self.chrome_failure_escalated {
+            log::error(
+                "chrome failure already escalated for this generation; not stacking another dialog",
+            );
+            return;
+        }
+        self.chrome_failure_escalated = true;
         let msg = format!(
             "Pico's browser chrome (the tab bar and address bar) failed to start.\n\n\
              The pages themselves are unaffected, but Pico cannot be controlled without its chrome. \
@@ -14221,21 +14373,45 @@ fn run_with_server(server: FileServer) {
                 "chrome creation failed ({first_err}); retrying with software rendering"
             ));
             SOFTWARE_RENDERING.store(true, std::sync::atomic::Ordering::Relaxed);
-            web_ctx = WebContext::new(Some(data_dir.clone()));
-            match build_chrome(
-                &window,
-                &mut web_ctx,
-                &shared,
-                &proxy,
-                phys_to_rect(chrome_phys),
-            ) {
-                Ok(v) => {
+            // Bounded retries, not one: the first attempt
+            // may have started the runtime's browser
+            // process over this user-data folder before
+            // failing, and WebView2 refuses a second
+            // environment over the same folder with
+            // different options while that process lives.
+            // Dropping the failed context lets it exit,
+            // but asynchronously — an immediate retry can
+            // lose that race and report a dead browser
+            // that a short wait would have saved.
+            let mut last_err = String::new();
+            let mut built = None;
+            for attempt in 0..8 {
+                if attempt > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                }
+                web_ctx = WebContext::new(Some(data_dir.clone()));
+                match build_chrome(
+                    &window,
+                    &mut web_ctx,
+                    &shared,
+                    &proxy,
+                    phys_to_rect(chrome_phys),
+                ) {
+                    Ok(v) => {
+                        built = Some(v);
+                        break;
+                    }
+                    Err(e) => last_err = e,
+                }
+            }
+            match built {
+                Some(v) => {
                     log::info("chrome created with software rendering (GPU disabled)");
                     v
                 }
-                Err(e) => fatal_webview(
+                None => fatal_webview(
                     "create the browser chrome (WebView2 runtime may be missing or damaged)",
-                    &e,
+                    &last_err,
                 ),
             }
         }
@@ -14931,6 +15107,43 @@ fn run_with_server(server: FileServer) {
         *control_flow = ControlFlow::Wait;
         match event {
             Event::UserEvent(user_event) => match user_event {
+                // Modal guard: forwarded shell chords (the
+                // content accelerator's whole vocabulary,
+                // F1/F5/F11 included) do not act behind a
+                // permission prompt, the help card or the
+                // update dialog. Dropped, not queued.
+                ev @ (UserEvent::DownloadsPageShortcut
+                | UserEvent::AltNavShortcut { .. }
+                | UserEvent::AltHomeShortcut
+                | UserEvent::HistoryPageShortcut
+                | UserEvent::BookmarkShortcut
+                | UserEvent::MoveTabShortcut { .. }
+                | UserEvent::ReopenClosedTab
+                | UserEvent::NewTabShortcut
+                | UserEvent::CloseTabShortcut
+                | UserEvent::CycleTabShortcut { .. }
+                | UserEvent::FocusAddressShortcut
+                | UserEvent::FindShortcut
+                | UserEvent::ReloadShortcut
+                | UserEvent::ZoomShortcut { .. }
+                | UserEvent::FullscreenShortcut
+                | UserEvent::TabSearchShortcut
+                | UserEvent::HelpShortcut
+                | UserEvent::PrintShortcut
+                | UserEvent::ScreenshotShortcut
+                | UserEvent::SwitchTabIndex { .. }
+                | UserEvent::CycleTabPage { .. }
+                | UserEvent::NewWindowShortcut
+                | UserEvent::CloseWindowShortcut
+                | UserEvent::ReaderShortcut
+                | UserEvent::DuplicateTabShortcut
+                | UserEvent::ViewSourceShortcut
+                | UserEvent::OpenFileShortcut
+                | UserEvent::BookmarksShortcut)
+                    if app.shortcut_blocked_by_modal(&ev) =>
+                {
+                    log::info("shell shortcut held behind a modal surface");
+                }
                 UserEvent::ChromeCmd(raw) => app.on_chrome_cmd(&raw, control_flow),
                 UserEvent::NavNote { tab, note } => app.on_nav_note(tab, note),
                 UserEvent::SourceChanged { tab, url } => app.on_source_changed(tab, url),
@@ -15457,6 +15670,7 @@ fn run_with_server(server: FileServer) {
                     }
                 }
                 UserEvent::FindShortcut => app.open_find(),
+                UserEvent::ReloadShortcut => app.reload_active(),
                 UserEvent::ZoomShortcut { dir } => app.zoom_active(dir),
                 UserEvent::FullscreenShortcut => app.toggle_fullscreen(),
                 UserEvent::TabSearchShortcut => {
@@ -15800,6 +16014,23 @@ mod shield_fetch_tests {
         // it, not keep it alive for the next save.
         permission_memory_load(&[]);
         assert!(permission_memory_snapshot().is_empty());
+    }
+
+    #[test]
+    fn modal_guard_blocks_chords_except_f1_closing_help() {
+        use super::modal_blocks_shortcut;
+        // No modal: nothing blocked.
+        assert!(!modal_blocks_shortcut(false, false, false, false));
+        assert!(!modal_blocks_shortcut(false, false, false, true));
+        // Each modal alone blocks ordinary chords.
+        assert!(modal_blocks_shortcut(true, false, false, false));
+        assert!(modal_blocks_shortcut(false, true, false, false));
+        assert!(modal_blocks_shortcut(false, false, true, false));
+        // F1 closes help only when help is the sole modal.
+        assert!(!modal_blocks_shortcut(false, true, false, true));
+        assert!(modal_blocks_shortcut(true, true, false, true));
+        assert!(modal_blocks_shortcut(false, true, true, true));
+        assert!(modal_blocks_shortcut(true, false, false, true));
     }
 
     #[test]

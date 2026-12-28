@@ -183,7 +183,10 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
 .tab:hover .x, .tab:focus-visible .x, .tab[aria-selected="true"] .x { opacity: 1; }
 /* No hover to reveal it (touch): the close button stays
    quietly visible, like the bookmark remove button. */
-@media (hover: none) { .tab .x { opacity: 0.55; } }
+/* 0.85, not 0.55: the faint glyph at 0.55 composites to
+   ~2.1:1 on the surface (below the 3:1 non-text floor in
+   27 of 32 themes); 0.85 holds >=3.47:1 in all 32. */
+@media (hover: none) { .tab .x { opacity: 0.85; } }
 .tab .x:hover { box-shadow: var(--neu-raised-sm); color: var(--text); }
 .tab .x:active { box-shadow: var(--neu-pressed); color: var(--text); }
 .tab.dragging { opacity: 0.5; }
@@ -287,6 +290,20 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
    :focus-within ring + glow is the address bar's focus
    indication (glow alone is under 2:1 in every theme). */
 #addr:focus-visible { box-shadow: none !important; }
+/* The wrap ring belongs to the address input alone: when a
+   button inside the well (site, zoom, star) holds focus, its
+   own ring marks it and the wrap must not ring around the
+   whole well as well. */
+#addr-wrap:focus-within:not(:has(> input:focus-visible)) {
+  box-shadow: var(--neu-inset) !important;
+}
+/* Tabs sit flush with the strip's bottom edge and caption
+   buttons flush with the window corner, so the shared outer
+   ring clips on those edges; an inset ring stays whole and
+   marks exactly the focused control. */
+.tab:focus-visible, .wbtn:focus-visible {
+  box-shadow: var(--neu-focus-ring-inset) !important;
+}
 #bookmark-star {
   flex: none; width: 24px; height: 24px; border-radius: var(--r-pill);
   display: grid; place-items: center; color: var(--faint);
@@ -437,7 +454,10 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
 #dpanel {
   top: 80px; right: 12px;
   width: 360px;
-  max-height: calc(100vh - 88px);
+  /* The 480 cap is core::layout DL_POPOVER_MAX_H: without it
+     a taller simultaneous overlay claim grew the chrome rect
+     and this card grew past its priced height with it. */
+  max-height: min(480px, calc(100vh - 88px));
   padding: 12px;
 }
 #dpanel.on { animation: panel-in 120ms ease; }
@@ -790,7 +810,10 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
 #tabsearch {
   position: fixed; top: 80px; left: 50%; transform: translateX(-50%); z-index: 7;
   display: none; flex-direction: column; gap: 8px;
-  width: 520px; max-width: calc(100vw - 24px); max-height: 420px;
+  width: 520px; max-width: calc(100vw - 24px);
+  /* vh cap like help/update: at the 500-DIP minimum window
+     height a flat 420 card sat flush with the bottom edge. */
+  max-height: min(420px, calc(100vh - 90px));
   padding: 12px; background: var(--surface); border-radius: var(--r-xl);
   box-shadow: var(--neu-raised);
 }
@@ -816,7 +839,7 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
 /* Rows speak the suggest panel's language: flat at rest,
    pressed into the slab on hover/selection — never a fill. */
 .ts-row {
-  display: flex; align-items: center; gap: 8px; height: 32px; flex: none;
+  display: flex; align-items: center; gap: 8px; height: 32px; flex: none; cursor: pointer;
   padding: 0 8px; border-radius: var(--r-md); text-align: left; color: var(--text);
   transition: box-shadow 120ms ease;
 }
@@ -859,6 +882,7 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
 #helppanel.on { display: flex; animation: panel-in-c 120ms ease; }
 #helppanel .panel-head { flex: none; }
 #help-list { overflow-y: auto; display: flex; flex-direction: column; min-height: 0; }
+#help-list:focus-visible { box-shadow: var(--neu-inset), var(--neu-focus-ring), var(--neu-focus) !important; }
 #help-empty { padding: 8px; color: var(--muted); font-size: 12px; }
 .help-head {
   font-size: 11px; font-weight: 650; letter-spacing: 0.04em;
@@ -965,7 +989,11 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
 #sitepanel {
   position: fixed; top: 80px; left: 12px; z-index: 7;
   display: none; flex-direction: column; gap: 6px;
-  width: 320px; max-width: calc(100vw - 24px); max-height: 300px;
+  /* 340 prices the full row set: head 32 + six 40 rows +
+     six 6 gaps + 24 padding = 332, so the Clear row is
+     never below the fold when both optional rows show.
+     core::layout SITE_PANEL_H carries the same number. */
+  width: 320px; max-width: calc(100vw - 24px); max-height: 340px;
   padding: 12px; overflow-y: auto;
   background: var(--surface); border-radius: var(--r-xl);
   box-shadow: var(--neu-raised); font-size: 13px;
@@ -1179,7 +1207,7 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
         <button class="wbtn" id="win-min" title="Minimize" aria-label="Minimize">
           <svg viewBox="0 0 24 24" class="ic"><path d="M4 12h16"/></svg>
         </button>
-        <button class="wbtn" id="win-max" title="Maximize / restore" aria-label="Maximize or restore">
+        <button class="wbtn" id="win-max" title="Maximize" aria-label="Maximize">
           <svg viewBox="0 0 24 24" class="ic"><rect x="5" y="5" width="14" height="14" rx="2"/></svg>
         </button>
         <button class="wbtn close" id="win-close" title="Close" aria-label="Close">
@@ -1229,8 +1257,8 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
           <svg viewBox="0 0 24 24" class="ic"><path d="M20 4c-6 0-12 2.5-14 10-1.2 4.5 1 6 1 6s4.5 1 8-3c3-3.5 5-9 5-13z"/><path d="M6 20c1-5 3.5-8.5 8-11"/></svg>
         </button>
         <div class="badges">
-          <span class="badge raised-sm" id="shield-badge"></span>
-          <span class="badge raised-sm" id="lite-badge"></span>
+          <span class="badge raised-sm" id="shield-badge" role="img"></span>
+          <span class="badge raised-sm" id="lite-badge" role="img"></span>
         </div>
       </div>
       <span class="vsep" aria-hidden="true"></span>
@@ -1248,7 +1276,7 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
           <svg viewBox="0 0 24 24" class="ic"><path d="M20 13.5A8.5 8.5 0 0 1 10.5 4 8.5 8.5 0 1 0 20 13.5z"/></svg>
         </button>
         <div class="badges">
-          <span class="badge raised-sm" id="svc-badge"></span>
+          <span class="badge raised-sm" id="svc-badge" role="img"></span>
           <span class="badge raised-sm" id="dl-count" role="img"></span>
           <span id="dl-fail-badge" class="dl-fail-badge" role="img"></span>
         </div>
@@ -1322,9 +1350,9 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
     <div id="tabsearch" role="dialog" aria-label="Search tabs">
       <div class="ts-search well">
         <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg>
-        <input id="tabsearch-input" dir="auto" type="text" spellcheck="false" autocomplete="off" inputmode="search" enterkeyhint="search" placeholder="Search tabs" aria-label="Search tabs">
+        <input id="tabsearch-input" dir="auto" type="text" spellcheck="false" autocomplete="off" inputmode="search" enterkeyhint="search" placeholder="Search tabs" aria-label="Search tabs" role="combobox" aria-expanded="false" aria-controls="tabsearch-list" aria-autocomplete="list">
       </div>
-      <div id="tabsearch-list"></div>
+      <div id="tabsearch-list" role="listbox" aria-label="Tabs"></div>
     </div>
 
     <div id="helppanel" role="dialog" aria-modal="true" aria-label="Keyboard shortcuts">
@@ -1338,7 +1366,7 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
         <svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg>
         <input id="help-search-input" dir="auto" type="text" spellcheck="false" autocomplete="off" inputmode="search" enterkeyhint="search" placeholder="Search shortcuts — try reader or Ctrl+Shift" aria-label="Search shortcuts">
       </div>
-      <div id="help-list">
+      <div id="help-list" tabindex="0" role="region" aria-label="Keyboard shortcuts list">
         <div class="help-head">Tabs and windows</div>
         <div class="help-row"><span class="help-what">New tab</span><kbd>Ctrl+T</kbd></div>
         <div class="help-row"><span class="help-what">Close tab</span><kbd>Ctrl+W</kbd></div>
@@ -1351,6 +1379,9 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
         <div class="help-row"><span class="help-what">Jump to a tab (9 is the last)</span><kbd>Ctrl+1-9</kbd></div>
         <div class="help-row"><span class="help-what">Search tabs</span><kbd>Ctrl+Shift+A</kbd></div>
         <div class="help-row"><span class="help-what">Move tab left / right</span><kbd>Ctrl+Shift+PageUp</kbd><kbd>Ctrl+Shift+PageDown</kbd></div>
+        <div class="help-row"><span class="help-what">Move between tabs (tab focused)</span><kbd>Left</kbd><kbd>Right</kbd><kbd>Home</kbd><kbd>End</kbd></div>
+        <div class="help-row"><span class="help-what">Close the focused tab</span><kbd>Delete</kbd></div>
+        <div class="help-row"><span class="help-what">Tab menu (tab focused)</span><kbd>Shift+F10</kbd></div>
         <div class="help-row"><span class="help-what">New window</span><kbd>Ctrl+N</kbd></div>
         <div class="help-row"><span class="help-what">Close window</span><kbd>Ctrl+Shift+W</kbd></div>
         <div class="help-head">Page</div>
@@ -1399,7 +1430,7 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
           <svg viewBox="0 0 24 24" class="ic"><path d="M5 5l14 14M19 5L5 19"/></svg>
         </button>
       </div>
-      <div id="update-notes" tabindex="0" aria-label="What's new"></div>
+      <div id="update-notes" tabindex="0" role="region" aria-label="What's new"></div>
       <div id="update-progress" hidden>
         <div class="update-progress-track" id="update-progress-track" role="progressbar" aria-label="Update download progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div id="update-progress-bar"></div></div>
         <span id="update-progress-text"></span>
@@ -1479,8 +1510,8 @@ html, body { height: 86px; overflow: hidden; user-select: none; background: tran
       </div>
       <div class="tp-qr" id="tp-qr"></div>
       <input class="tp-url well" id="tp-url" type="text" readonly aria-label="Link for your phone">
-      <div class="tp-note" id="tp-note"></div>
       <button class="tp-copy" id="tp-copy">Copy link</button>
+      <div class="tp-note" id="tp-note"></div>
     </div>
   </div>
 
@@ -1663,11 +1694,31 @@ var tpReturnEl = null;
    already dropped to <body>. A focus that has legitimately
    moved elsewhere (another control) is left alone. */
 function returnFocusIfOrphaned(el, surfaceEl) {
-  if (!el || !document.contains(el)) return;
   var ae = document.activeElement;
   var orphaned = !ae || ae === document.body ||
     (surfaceEl && surfaceEl.contains && ae && surfaceEl.contains(ae));
-  if (orphaned) { try { el.focus(); } catch (e) {} }
+  if (!orphaned) return;
+  /* Verify the landing, not just the attempt: the
+     recorded target may sit inside a surface that closed
+     first (help under a permission prompt, say) or still
+     be inert, and focus() on a hidden or inert element
+     is a silent no-op that would strand focus on <body>.
+     Fall through the pre-modal focus to the address bar
+     — never nowhere. */
+  var candidates = [el, preInertFocus, addr];
+  for (var i = 0; i < candidates.length; i++) {
+    var cand = candidates[i];
+    if (!cand || !document.contains(cand)) continue;
+    if (surfaceEl && surfaceEl.contains && surfaceEl.contains(cand)) continue;
+    try { cand.focus(); } catch (e) {}
+    if (document.activeElement === cand) return;
+  }
+}
+/* Set a live region's text only on change: assigning the
+   same string replaces the text node and some screen
+   readers re-announce it on every snapshot push. */
+function setLiveText(el, text) {
+  if (el && el.textContent !== text) el.textContent = text;
 }
 function restoreTabMenuFocus() {
   returnFocusIfOrphaned(tabMenuReturnEl, document.getElementById("tabmenu"));
@@ -1809,8 +1860,20 @@ function makeTab(tab) {
       ev.preventDefault();
       send({ t: "cycle_tab_from", tab: tab.id, dir: ev.key === "ArrowRight" ? 1 : -1 });
     }
-    else if (!ev.shiftKey && ev.key === "Home") { ev.preventDefault(); focusStripTab(0); }
-    else if (!ev.shiftKey && ev.key === "End") { ev.preventDefault(); focusStripTab(-1); }
+    else if (!ev.shiftKey && (ev.key === "Home" || ev.key === "End")) {
+      ev.preventDefault();
+      /* Activation follows focus, exactly like the arrows:
+         Home/End land on the first/last tab AND activate
+         it, so the roving tabindex and the active tab never
+         disagree about where the strip's Tab stop is. */
+      var stripTabs = stripTabEls();
+      var dest = ev.key === "Home" ? stripTabs[0]
+        : stripTabs[stripTabs.length - 1];
+      if (dest) {
+        dest.focus();
+        send({ t: "switch_tab", tab: Number(dest.dataset.tabId) });
+      }
+    }
     else if ((ev.shiftKey && ev.key === "F10") || ev.key === "ContextMenu") {
       ev.preventDefault();
       tabMenuTabId = tab.id;
@@ -1887,6 +1950,22 @@ function applyShellChrome(s) {
     themeBtn.innerHTML = darkNow
       ? '<svg viewBox="0 0 24 24" class="ic"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2.5M12 19v2.5M2.5 12H5M19 12h2.5M5 5l1.8 1.8M17.2 17.2L19 19M19 5l-1.8 1.8M6.8 17.2L5 19"/></svg>'
       : '<svg viewBox="0 0 24 24" class="ic"><path d="M20 13.5A8.5 8.5 0 0 1 10.5 4 8.5 8.5 0 1 0 20 13.5z"/></svg>';
+  }
+  /* The maximize/restore control names the action the
+     snapshot's window state implies — title, accessible
+     name and glyph all follow s.maximized, never one
+     static label for both states. */
+  var winMax = document.getElementById("win-max");
+  var maxLabel = s.maximized ? "Restore" : "Maximize";
+  if (winMax.title !== maxLabel) {
+    winMax.title = maxLabel;
+    winMax.setAttribute("aria-label", maxLabel);
+  }
+  if (winMax.dataset.max !== (s.maximized ? "1" : "")) {
+    winMax.dataset.max = s.maximized ? "1" : "";
+    winMax.innerHTML = s.maximized
+      ? '<svg viewBox="0 0 24 24" class="ic"><rect x="8" y="8" width="11" height="11" rx="2"/><path d="M16 8V7a2 2 0 0 0-2-2H7a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h1"/></svg>'
+      : '<svg viewBox="0 0 24 24" class="ic"><rect x="5" y="5" width="14" height="14" rx="2"/></svg>';
   }
   var themeNext = s.themePref === "dark" ? "Follow Windows theme"
     : s.themePref === "system" ? "Switch to light mode"
@@ -2105,7 +2184,12 @@ function renderStatus(s) {
     document.getElementById("ppanel").classList.toggle("on", ppOpen);
     document.getElementById("pp-backdrop").classList.toggle("on", ppOpen);
     document.getElementById("palette").setAttribute("aria-expanded", ppOpen ? "true" : "false");
-    if (!ppOpen) returnFocusIfOrphaned(ppReturnEl || document.getElementById("palette"), document.getElementById("ppanel"));
+    if (ppOpen) {
+      /* Land on the current theme's card (applying it again
+         is harmless), never nowhere. */
+      var curCard = document.querySelector('#pp-grid .pcard[aria-pressed="true"]');
+      (curCard || document.getElementById("pp-close")).focus();
+    } else returnFocusIfOrphaned(ppReturnEl || document.getElementById("palette"), document.getElementById("ppanel"));
   }
   if (lastActive !== null && s.active !== lastActive && ppOpen) {
     closePalette();
@@ -2122,6 +2206,11 @@ function renderStatus(s) {
       document.getElementById("tpanel").classList.add("on");
       document.getElementById("tp-backdrop").classList.add("on");
       document.getElementById("teleport").setAttribute("aria-expanded", "true");
+      /* Land on Copy link when there is one (the panel's one
+         action), else on Close. */
+      var tpCopyBtn = document.getElementById("tp-copy");
+      (tpCopyBtn.style.display !== "none" ? tpCopyBtn
+        : document.getElementById("tp-close")).focus();
     } else {
       tpOpen = false;
       tpAwaiting = false;
@@ -2159,10 +2248,13 @@ function renderStatus(s) {
      returns when the notice retires. */
   if (s.activeError && !s.shellNotice) {
     err.classList.add("on");
-    err.textContent = "This tab couldn't load: " + s.activeError + " — Reload retries, or close the tab.";
+    /* The bar ellipsizes; the title carries the whole text. */
+    err.title = "This tab couldn't load: " + s.activeError + " — Reload retries, or close the tab.";
+    setLiveText(err, err.title);
   } else {
     err.classList.remove("on");
-    err.textContent = "";
+    err.title = "";
+    setLiveText(err, "");
   }
 }
 
@@ -2178,33 +2270,93 @@ function picoApply(s) {
 /* Find bar, tab search, site panel, permission prompt,
    zoom + security indicators. */
 var findWasOpen = false;
+var findReturnEl = null;
 var helpReturnEl = null; /* focus to restore when F1 help closes */
 var permToken = null; /* the showing prompt's token; answers echo it */
+var permReturnEl = null; /* focus to restore when the prompt clears */
+var permWasShown = false;
 var tabSearchWasOpen = false;
+var tabSearchReturnEl = null;
+var siteWasOpen = false;
+var siteReturnEl = null;
+/* Modal inert: while help, the update dialog or the
+   permission prompt is open, every other shell surface is
+   inert — aria-modal must be true for the mouse as well
+   as the keyboard (a toolbar click used to act behind the
+   dialog). Menus stay live: they paint over the modal.
+   The focus held just before inert lands is captured, so
+   the dialog's return target is the real invoker even
+   though inert itself drops that focus to <body>. */
+var modalInertOn = false;
+var preInertFocus = null;
+function syncModalInert(s) {
+  var keep = [];
+  if (s.helpOpen) keep.push(document.getElementById("helppanel"));
+  if (s.update && s.update.open) keep.push(document.getElementById("updatepanel"));
+  if (s.permission) keep.push(document.getElementById("permprompt"));
+  if (ctxOpen) keep.push(document.getElementById("ctxmenu"));
+  if (tabCtxOpen) keep.push(document.getElementById("tabmenu"));
+  var on = keep.length > 0 &&
+    !!(s.helpOpen || s.permission || (s.update && s.update.open));
+  if (on && !modalInertOn) {
+    var ae = document.activeElement;
+    preInertFocus = (ae && ae !== document.body) ? ae : null;
+  }
+  /* preInertFocus is NOT cleared when the last modal
+     closes: the close branches run after this in the
+     same snapshot and need it as their fallback return
+     target. The next modal's opening transition
+     recaptures it (a body focus recaptures as null). */
+  modalInertOn = on;
+  var shell = document.getElementById("shell");
+  Array.prototype.forEach.call(shell.children, function (el) {
+    el.inert = on && keep.indexOf(el) < 0;
+  });
+}
+function modalReturnCandidate(panelEl) {
+  var ae = document.activeElement;
+  if (ae && ae !== document.body && !panelEl.contains(ae)) return ae;
+  if (preInertFocus && document.contains(preInertFocus) &&
+      !panelEl.contains(preInertFocus)) return preInertFocus;
+  return addr;
+}
 function renderShellExtras(s) {
+  syncModalInert(s);
   var findbar = document.getElementById("findbar");
   findbar.classList.toggle("on", !!s.findOpen);
   if (s.findOpen && !findWasOpen) {
+    var fae = document.activeElement;
+    findReturnEl = (fae && fae !== document.body && !findbar.contains(fae)) ? fae : addr;
     var fi = document.getElementById("find-input");
     fi.focus(); fi.select();
+  } else if (!s.findOpen && findWasOpen) {
+    returnFocusIfOrphaned(findReturnEl, findbar);
+    findReturnEl = null;
   }
   findWasOpen = !!s.findOpen;
   document.getElementById("find-case").setAttribute("aria-pressed", s.findCase ? "true" : "false");
   var fc = document.getElementById("find-count");
   if (s.findCount >= 0) {
-    fc.textContent = s.findCount === 0 ? "No matches" :
-      ((s.findActive >= 0 ? s.findActive + 1 : 0) + " of " + s.findCount);
+    setLiveText(fc, s.findCount === 0 ? "No matches" :
+      ((s.findActive >= 0 ? s.findActive + 1 : 0) + " of " + s.findCount));
     fc.classList.toggle("none", s.findCount === 0);
   } else {
-    fc.textContent = "";
+    setLiveText(fc, "");
     fc.classList.remove("none");
   }
   var ts = document.getElementById("tabsearch");
   ts.classList.toggle("on", !!s.tabSearchOpen);
+  document.getElementById("tabsearch-input").setAttribute(
+    "aria-expanded", s.tabSearchOpen ? "true" : "false");
   if (s.tabSearchOpen && !tabSearchWasOpen) {
+    var tae = document.activeElement;
+    tabSearchReturnEl = (tae && tae !== document.body && !ts.contains(tae)) ? tae : addr;
     var ti = document.getElementById("tabsearch-input");
     ti.value = ""; ti.focus();
     renderTabSearchList("");
+  } else if (!s.tabSearchOpen && tabSearchWasOpen) {
+    returnFocusIfOrphaned(tabSearchReturnEl, ts);
+    tabSearchReturnEl = null;
   }
   tabSearchWasOpen = !!s.tabSearchOpen;
   var hp = document.getElementById("helppanel");
@@ -2214,8 +2366,7 @@ function renderShellExtras(s) {
     /* Record where focus returns on Esc/close BEFORE taking
        it; a body focus (the page held it) returns to the
        address bar, never nowhere. */
-    var ae = document.activeElement;
-    helpReturnEl = (ae && ae !== document.body && !hp.contains(ae)) ? ae : addr;
+    helpReturnEl = modalReturnCandidate(hp);
     var hi = document.getElementById("help-search-input");
     hi.value = ""; filterHelp(""); hi.focus();
   } else if (!s.helpOpen && helpWasOpen) {
@@ -2227,8 +2378,19 @@ function renderShellExtras(s) {
   sp.classList.toggle("on", !!s.sitePanelOpen);
   document.getElementById("site-btn").setAttribute(
     "aria-expanded", s.sitePanelOpen ? "true" : "false");
+  if (s.sitePanelOpen && !siteWasOpen) {
+    siteReturnEl = document.getElementById("site-btn");
+    /* Land on Close, the one control a stray Space cannot
+       turn into a settings change; Tab walks the rows. */
+    document.getElementById("site-close").focus();
+  } else if (!s.sitePanelOpen && siteWasOpen) {
+    returnFocusIfOrphaned(siteReturnEl || document.getElementById("site-btn"), sp);
+    siteReturnEl = null;
+  }
+  siteWasOpen = !!s.sitePanelOpen;
   if (s.site) {
     document.getElementById("site-origin").textContent = s.site.origin;
+    document.getElementById("site-origin").title = s.site.origin;
     /* International name: an xn-- label (or a host already
        shown in its own alphabet) can look like a familiar
        name while being a different site, so the panel says
@@ -2259,6 +2421,7 @@ function renderShellExtras(s) {
        per-site controls — never leave the previous site's
        origin and toggles standing. */
     document.getElementById("site-origin").textContent = "No site for this page";
+    document.getElementById("site-origin").title = "";
     document.getElementById("site-idn").hidden = true;
     var shOff = document.getElementById("site-shield");
     shOff.textContent = "—";
@@ -2307,7 +2470,14 @@ function renderShellExtras(s) {
   }
   var pp = document.getElementById("permprompt");
   pp.classList.toggle("on", !!s.permission);
-  if (!s.permission) permToken = null;
+  if (!s.permission) {
+    permToken = null;
+    if (permWasShown) {
+      returnFocusIfOrphaned(permReturnEl, pp);
+      permReturnEl = null;
+    }
+  }
+  permWasShown = !!s.permission;
   if (s.permission) {
     /* Origin emphasized, request quiet; the icon follows the
        permission kind. Built with textContent nodes — the
@@ -2343,7 +2513,10 @@ function renderShellExtras(s) {
         '<svg viewBox="0 0 24 24" class="ic"><path d="M12 3l7 2.8V11c0 4.6-3 7.9-7 9.2C8 18.9 5 15.6 5 11V5.8z"/><path d="M12 8v4M12 15.5h.01"/></svg>';
       /* An alertdialog takes focus: Block is the safe
          default, and keyboard/screen-reader users land
-         on the decision instead of hunting for it. */
+         on the decision instead of hunting for it. Where
+         focus came from is recorded first, so answering
+         hands it back instead of dropping it to <body>. */
+      permReturnEl = modalReturnCandidate(pp);
       document.getElementById("perm-deny").focus();
     }
   }
@@ -2383,10 +2556,45 @@ function renderShellExtras(s) {
       sec === "local" ? "Local page" : "Site information";
   }
 }
+/* Tab search selection: focus stays in the search box
+   (the combobox pattern the address suggestions use) and
+   ArrowUp/Down move the selected row; Enter opens it.
+   -1 = no selection, Enter then opens the first row. */
+var tabSearchSel = -1;
+function tabSearchRows() {
+  return Array.prototype.slice.call(
+    document.querySelectorAll("#tabsearch-list .ts-row"));
+}
+function paintTabSearchSel() {
+  var rows = tabSearchRows();
+  if (tabSearchSel >= rows.length) tabSearchSel = rows.length - 1;
+  rows.forEach(function (row, i) {
+    row.classList.toggle("sel", i === tabSearchSel);
+    row.setAttribute("aria-selected", i === tabSearchSel ? "true" : "false");
+  });
+  var input = document.getElementById("tabsearch-input");
+  if (tabSearchSel >= 0 && rows[tabSearchSel]) {
+    input.setAttribute("aria-activedescendant", rows[tabSearchSel].id);
+    rows[tabSearchSel].scrollIntoView({ block: "nearest" });
+  } else {
+    input.removeAttribute("aria-activedescendant");
+  }
+}
+function moveTabSearchSel(dir) {
+  var rows = tabSearchRows();
+  if (!rows.length) return;
+  if (tabSearchSel < 0) {
+    tabSearchSel = dir > 0 ? 0 : rows.length - 1;
+  } else {
+    tabSearchSel = (tabSearchSel + dir + rows.length) % rows.length;
+  }
+  paintTabSearchSel();
+}
 function renderTabSearchList(q) {
   var list = document.getElementById("tabsearch-list");
   list.innerHTML = "";
-  if (!state) return;
+  tabSearchSel = -1;
+  if (!state) { paintTabSearchSel(); return; }
   var terms = searchFold(q || "").split(/\s+/).filter(Boolean);
   function tabMatches(t) {
     var title = searchFold(t.title || "");
@@ -2395,10 +2603,15 @@ function renderTabSearchList(q) {
       return title.indexOf(term) >= 0 || url.indexOf(term) >= 0;
     });
   }
-  function row(tab, closed, action) {
-    var b = document.createElement("button");
+  var rowSeq = 0;
+  function row(tab, closed, action, groupEl) {
+    var b = document.createElement("div");
     b.className = "ts-row" + (closed ? " closed" : "") +
       (!closed && tab.id === state.active ? " active" : "");
+    b.id = "ts-opt-" + rowSeq++;
+    b.title = (tab.title || "Tab") + (tab.url ? "\n" + tab.url : "");
+    b.setAttribute("role", "option");
+    b.setAttribute("aria-selected", "false");
     var dot = document.createElement("span"); dot.className = "ts-dot";
     dot.setAttribute("aria-hidden", "true");
     var t = document.createElement("span"); t.className = "ts-title"; t.textContent = tab.title || "Tab";
@@ -2418,42 +2631,59 @@ function renderTabSearchList(q) {
     }
     b.appendChild(u);
     b.addEventListener("click", action);
-    list.appendChild(b);
+    b.addEventListener("mouseenter", function () {
+      tabSearchSel = tabSearchRows().indexOf(b);
+      paintTabSearchSel();
+    });
+    groupEl.appendChild(b);
+  }
+  function group(label) {
+    var g = document.createElement("div");
+    g.setAttribute("role", "group");
+    g.setAttribute("aria-label", label);
+    g.style.display = "flex";
+    g.style.flexDirection = "column";
+    g.style.gap = "2px";
+    var h = document.createElement("div"); h.className = "ts-head"; h.textContent = label;
+    h.setAttribute("aria-hidden", "true");
+    g.appendChild(h);
+    list.appendChild(g);
+    return g;
   }
   var open = (state.tabs || []).filter(function (t) {
     return tabMatches(t);
   });
   if (open.length) {
-    var h = document.createElement("div"); h.className = "ts-head"; h.textContent = "Open tabs";
-    list.appendChild(h);
+    var og = group("Open tabs");
     open.forEach(function (t) {
       row(t, false, function () {
         send({ t: "tab_search_close" });
         send({ t: "switch_tab", tab: t.id });
-      });
+      }, og);
     });
   }
   var closed = (state.closedTabs || []).filter(function (t) {
     return tabMatches(t);
   });
   if (closed.length) {
-    var h2 = document.createElement("div"); h2.className = "ts-head"; h2.textContent = "Recently closed";
-    list.appendChild(h2);
+    var cg = group("Recently closed");
     closed.forEach(function (t) {
       row(t, true, function () {
         send({ t: "tab_search_close" });
         /* The clicked row's own entry, by its stable id —
            never the stack top. */
         send({ t: "reopen_closed_at", id: t.id });
-      });
+      }, cg);
     });
   }
   if (!open.length && !closed.length) {
     var empty = document.createElement("div");
     empty.className = "ts-empty";
+    empty.setAttribute("role", "presentation");
     empty.textContent = terms.length ? "No tabs match your search" : "No tabs to show";
     list.appendChild(empty);
   }
+  paintTabSearchSel();
 }
 
 var tpOpen = false;
@@ -2568,7 +2798,11 @@ function renderPicker(s) {
   }
   var cards = grid.querySelectorAll(".pcard");
   for (var i = 0; i < cards.length; i++) {
-    cards[i].setAttribute("aria-pressed", cards[i].dataset.id === s.palette ? "true" : "false");
+    var isCur = cards[i].dataset.id === s.palette;
+    cards[i].setAttribute("aria-pressed", isCur ? "true" : "false");
+    /* Roving tabindex: the picker is ONE Tab stop (the
+       current theme); arrows walk the grid. */
+    cards[i].tabIndex = isCur ? 0 : -1;
   }
 }
 
@@ -2584,6 +2818,7 @@ function buildPickerCards(s, grid) {
     name.textContent = t.name;
     var dots = document.createElement("span");
     dots.className = "pdots";
+    dots.setAttribute("aria-hidden", "true");
     (t.slots || []).forEach(function (hex) {
       var d = document.createElement("span");
       d.className = "pdot";
@@ -2594,6 +2829,18 @@ function buildPickerCards(s, grid) {
     card.appendChild(name);
     card.addEventListener("click", function () {
       send({ t: "theme_set", id: t.id });
+    });
+    card.addEventListener("keydown", function (ev) {
+      var cards = Array.prototype.slice.call(grid.querySelectorAll(".pcard"));
+      var idx = cards.indexOf(card);
+      var dest = null;
+      if (ev.key === "ArrowRight") dest = cards[(idx + 1) % cards.length];
+      else if (ev.key === "ArrowLeft") dest = cards[(idx - 1 + cards.length) % cards.length];
+      else if (ev.key === "ArrowDown") dest = cards[Math.min(idx + 2, cards.length - 1)];
+      else if (ev.key === "ArrowUp") dest = cards[Math.max(idx - 2, 0)];
+      else if (ev.key === "Home") dest = cards[0];
+      else if (ev.key === "End") dest = cards[cards.length - 1];
+      if (dest) { ev.preventDefault(); dest.focus(); }
     });
     grid.appendChild(card);
   });
@@ -2736,6 +2983,8 @@ function paintSuggest() {
     el.id = "sug-opt-" + i;
     el.setAttribute("aria-selected", i === suggestSel ? "true" : "false");
     el.dataset.idx = String(i);
+    el.title = row.go ? row.text : ((row.title || row.url || "") +
+      (row.url && row.title ? "\n" + row.url : ""));
     var kind = document.createElement("span");
     kind.className = "sug-kind";
     if (row.answer) {
@@ -2912,6 +3161,10 @@ function syncDownloads(s) {
       dpReturnEl = document.getElementById("downloads");
       document.getElementById("dpanel").classList.add("on");
       document.getElementById("downloads").setAttribute("aria-expanded", "true");
+      /* Land in the add-link field: typing a link is safe,
+         and Tab walks Add, the rows and the footer from
+         there (Shift+Tab reaches the head controls). */
+      document.getElementById("dl-add-url").focus();
     } else {
       dpOpen = false;
       document.getElementById("dpanel").classList.remove("on");
@@ -3116,9 +3369,15 @@ function syncDownloads(s) {
     aggEl.textContent = "";
     aggEl.hidden = true;
   }
-  /* Clear finished shows only while a done task exists. */
-  document.getElementById("dl-clear-finished").hidden =
-    !snap.tasks.some(function (t) { return t.status === "done"; });
+  /* Clear finished shows only while a done task exists.
+     Hiding it while it holds focus would drop focus to
+     <body>; land on All downloads instead. */
+  var clearFinishedBtn = document.getElementById("dl-clear-finished");
+  var hideClearFinished = !snap.tasks.some(function (t) { return t.status === "done"; });
+  if (hideClearFinished && document.activeElement === clearFinishedBtn) {
+    document.getElementById("dl-all").focus();
+  }
+  clearFinishedBtn.hidden = hideClearFinished;
 }
 
 /* Task verbs inside the popover list: ONE delegated DlRows
@@ -3241,11 +3500,14 @@ dlAddUrl.addEventListener("keydown", function (ev) {
 
 var ctxOpen = false;
 var ctxSig = "";
+var ctxReturnEl = null;
 
 function closeCtxMenu() {
   if (!ctxOpen) return;
   ctxOpen = false;
   document.getElementById("ctxmenu").classList.remove("on");
+  returnFocusIfOrphaned(ctxReturnEl, document.getElementById("ctxmenu"));
+  ctxReturnEl = null;
   send({ t: "ctx_close" });
 }
 
@@ -3271,6 +3533,13 @@ function wireCtxMenu(el) {
       } else if (ev.key === "Enter" || ev.key === " ") {
         ev.preventDefault();
         row.click();
+      } else if (ev.key === "Tab") {
+        /* Tab dismisses the menu (the menu pattern) and
+           focus returns to the invoker; it must not wander
+           the toolbar behind a floating menu. */
+        ev.preventDefault();
+        if (el.id === "tabmenu") closeTabMenu();
+        else closeCtxMenu();
       } else if (ev.key === "Home") {
         ev.preventDefault();
         if (rows[0]) rows[0].focus();
@@ -3290,9 +3559,14 @@ function syncContextMenu(s) {
   var el = document.getElementById("ctxmenu");
   var cm = s.contextMenu;
   if (!cm) {
+    var wasCtxOpen = ctxOpen;
     el.classList.remove("on");
     ctxOpen = false;
     ctxSig = "";
+    if (wasCtxOpen) {
+      returnFocusIfOrphaned(ctxReturnEl, el);
+      ctxReturnEl = null;
+    }
     return;
   }
   var sig = JSON.stringify([cm.x, cm.y, cm.items]);
@@ -3343,7 +3617,11 @@ function syncContextMenu(s) {
   var wasOpen = ctxOpen;
   el.classList.add("on");
   ctxOpen = true;
-  if (!wasOpen) focusFirstCtxRow(el);
+  if (!wasOpen) {
+    var cae = document.activeElement;
+    ctxReturnEl = (cae && cae !== document.body && !el.contains(cae)) ? cae : addr;
+    focusFirstCtxRow(el);
+  }
 }
 
 var tabCtxOpen = false;
@@ -3540,7 +3818,7 @@ document.getElementById("help-close").addEventListener("click", function () { se
 document.getElementById("helppanel").addEventListener("keydown", function (ev) {
   if (ev.key !== "Tab") return;
   var els = Array.prototype.slice.call(
-    this.querySelectorAll("button:not([hidden]):not(:disabled), input:not([hidden]):not(:disabled)"));
+    this.querySelectorAll("button:not([hidden]):not(:disabled), input:not([hidden]):not(:disabled), #help-list"));
   if (!els.length) return;
   var idx = els.indexOf(document.activeElement);
   ev.preventDefault();
@@ -3550,6 +3828,21 @@ document.getElementById("helppanel").addEventListener("keydown", function (ev) {
   next.focus();
 });
 document.getElementById("help-diagnostics").addEventListener("click", function () { send({ t: "diagnostics_copy" }); });
+/* The permission prompt is a decision, not a panel to Tab
+   away from: Tab cycles Block/Allow until it is answered
+   (Esc blocks, through the document chain). */
+document.getElementById("permprompt").addEventListener("keydown", function (ev) {
+  if (ev.key !== "Tab") return;
+  var els = Array.prototype.slice.call(
+    this.querySelectorAll("button:not([hidden]):not(:disabled)"));
+  if (!els.length) return;
+  var idx = els.indexOf(document.activeElement);
+  ev.preventDefault();
+  var next = ev.shiftKey
+    ? els[(idx <= 0 ? els.length : idx) - 1]
+    : els[(idx + 1) % els.length];
+  next.focus();
+});
 
 /* --- updates ------------------------------------------------------
    One snapshot field (s.update) drives the help panel's
@@ -3643,7 +3936,7 @@ function renderUpdate(s) {
   var busy = u.state === "downloading" || u.state === "verifying";
   document.getElementById("help-update-version").textContent =
     "Pico " + (u.currentVersion || s.version || "");
-  document.getElementById("help-update-status").textContent = updateStatusText(u);
+  setLiveText(document.getElementById("help-update-status"), updateStatusText(u));
   var checkBtn = document.getElementById("help-update-check");
   var hasRelease = !!u.version;
   checkBtn.textContent =
@@ -3673,7 +3966,7 @@ function renderUpdate(s) {
     document.getElementById("update-progress-text").textContent =
       u.state === "verifying" ? "Verifying…" : pct + "%";
   }
-  document.getElementById("update-status").textContent =
+  setLiveText(document.getElementById("update-status"),
     u.managed && (u.state === "available" || u.state === "staged" ||
                   (u.state === "failed" && hasRelease))
       ? (u.managedMessage || "This copy is managed, so Pico will not replace itself. Close Pico, then run: winget upgrade --id iK4w4.Pico --exact") :
@@ -3681,7 +3974,7 @@ function renderUpdate(s) {
     u.state === "staged" ? "The new version is downloaded and checked. Restarting swaps it in and reopens your tabs." :
     u.state === "downloading" ? "You can keep browsing. Cancel stops the download and keeps this version." :
     u.state === "verifying" ? "Checking the download before it is staged." :
-    updateStatusText(u);
+    updateStatusText(u));
   var dlActive = 0;
   try { dlActive = dlSnapshotOf(s).active_count || 0; } catch (e) { dlActive = 0; }
   document.getElementById("update-downloads-warn").hidden =
@@ -3723,6 +4016,9 @@ function renderUpdate(s) {
     var ae = document.activeElement;
     if (ae && ae !== document.body && ae.id !== "dl-toast" && !panel.contains(ae)) {
       updateReturnEl = ae;
+    } else if (preInertFocus && document.contains(preInertFocus) &&
+        preInertFocus.id !== "dl-toast" && !panel.contains(preInertFocus)) {
+      updateReturnEl = preInertFocus;
     } else if (!updateReturnEl || !document.contains(updateReturnEl)) {
       updateReturnEl = addr;
     }
@@ -3825,10 +4121,21 @@ document.getElementById("tabsearch-input").addEventListener("input", function (e
   renderTabSearchList(ev.target.value);
 });
 document.getElementById("tabsearch-input").addEventListener("keydown", function (ev) {
-  if (ev.key === "Enter") {
+  if (ev.key === "ArrowDown") {
+    ev.preventDefault(); moveTabSearchSel(1);
+  } else if (ev.key === "ArrowUp") {
+    ev.preventDefault(); moveTabSearchSel(-1);
+  } else if (ev.key === "PageDown") {
     ev.preventDefault();
-    var first = document.querySelector("#tabsearch-list .ts-row");
-    if (first) first.click();
+    for (var i = 0; i < 10; i++) moveTabSearchSel(1);
+  } else if (ev.key === "PageUp") {
+    ev.preventDefault();
+    for (var j = 0; j < 10; j++) moveTabSearchSel(-1);
+  } else if (ev.key === "Enter") {
+    ev.preventDefault();
+    var rows = tabSearchRows();
+    var pick = rows[tabSearchSel >= 0 ? tabSearchSel : 0];
+    if (pick) pick.click();
   } else if (ev.key === "Escape") {
     ev.preventDefault(); ev.stopPropagation(); send({ t: "tab_search_close" });
   }
@@ -3942,11 +4249,17 @@ addr.addEventListener("paste", function (ev) {
 window.addEventListener("blur", function () { if (dragTab) endDrag(); });
 
 document.addEventListener("keydown", function (ev) {
+  if (ev.key === "Escape" && dragTab) { endDrag(); return; }
+  /* Menus paint topmost (over a permission prompt or a
+     dialog), so Escape dismisses the menu first — it must
+     not deny the permission or close the dialog beneath
+     a menu the user is looking at. */
+  if (ev.key === "Escape" && ctxOpen) { closeCtxMenu(); return; }
+  if (ev.key === "Escape" && tabCtxOpen) { closeTabMenu(); return; }
   if (ev.key === "Escape" && state && state.permission) {
     send({ t: "permission_answer", allow: false, token: permToken });
     return;
   }
-  if (ev.key === "Escape" && dragTab) { endDrag(); return; }
   if (ev.key === "Escape" && state && state.update && state.update.open) {
     /* Esc closes the dialog only while it is not busy; mid-
        download it is swallowed here so it cannot stop the
@@ -3961,8 +4274,6 @@ document.addEventListener("keydown", function (ev) {
   if (ev.key === "Escape" && state && state.sitePanelOpen) { send({ t: "site_panel_close" }); return; }
   if (ev.key === "Escape" && state && state.findOpen) { send({ t: "find_close" }); return; }
   if (ev.key === "Escape" && suggestOpen) { closeSuggest(true); return; }
-  if (ev.key === "Escape" && ctxOpen) { closeCtxMenu(); return; }
-  if (ev.key === "Escape" && tabCtxOpen) { closeTabMenu(); return; }
   if (ev.key === "Escape" && dpOpen) { closeDownloads(); return; }
   if (ev.key === "Escape" && ppOpen) { closePalette(); return; }
   if (ev.key === "Escape" && (tpOpen || tpAwaiting)) { closeTeleport(); return; }
@@ -3972,6 +4283,33 @@ document.addEventListener("keydown", function (ev) {
     var at = null;
     if (state) (state.tabs || []).forEach(function (t) { if (t.id === state.active) at = t; });
     if (at && at.loading) { send({ t: "stop_load" }); return; }
+  }
+  /* Modal surfaces own the keyboard while they are open:
+     help and the update dialog are aria-modal, and the
+     permission prompt is a decision. Global chords must
+     not leak behind them (Ctrl+W closed the tab behind
+     the help card). Escape already ran above; F1 still
+     toggles help itself closed; text-editing chords in a
+     modal input (select/copy/paste/undo, word navigation)
+     stay the input's. Everything else with a modifier, and
+     F1/F5/F11, is swallowed here. */
+  var modalOpen = !!(state && (state.permission || state.helpOpen ||
+    (state.update && state.update.open)));
+  if (modalOpen) {
+    var bareF1 = ev.key === "F1" && !ev.ctrlKey && !ev.metaKey &&
+      !ev.altKey && !ev.shiftKey;
+    var f1ClosesHelp = bareF1 && state.helpOpen && !state.permission &&
+      !(state.update && state.update.open);
+    if (!f1ClosesHelp &&
+        (ev.ctrlKey || ev.metaKey || ev.altKey ||
+         ev.key === "F1" || ev.key === "F5" || ev.key === "F11")) {
+      var editChord = (ev.ctrlKey || ev.metaKey) && !ev.altKey &&
+        (["a", "A", "c", "C", "v", "V", "x", "X", "z", "Z", "y", "Y"]
+           .indexOf(ev.key) >= 0 ||
+         ["ArrowLeft", "ArrowRight", "Home", "End", "Backspace", "Delete"]
+           .indexOf(ev.key) >= 0);
+      if (!editChord) { ev.preventDefault(); return; }
+    }
   }
   var mod = ev.ctrlKey || ev.metaKey;
   if (mod && ev.shiftKey && !ev.altKey && (ev.key === "PageUp" || ev.key === "PageDown")) {

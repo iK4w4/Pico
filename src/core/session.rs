@@ -122,14 +122,22 @@ pub fn session_path() -> PathBuf {
 ///   local path (`core::addr::file_url_to_path` refuses remote
 ///   authorities and UNC shapes). Every other scheme drops.
 fn screened_url(url: &str) -> Option<String> {
-    if url.is_empty() || url.chars().count() > MAX_SESSION_URL_CHARS {
+    if url.is_empty() {
         return None;
     }
-    if url
-        .chars()
-        .any(|c: char| c.is_control() || c.is_whitespace() || super::redact::is_invisible_format(c))
-    {
-        return None;
+    // One scan for both refusals (the length cap and the
+    // bad-character set), stopping at the cap: this runs
+    // per tab on every session save.
+    let mut chars = 0usize;
+    for c in url.chars() {
+        chars += 1;
+        if chars > MAX_SESSION_URL_CHARS
+            || c.is_control()
+            || c.is_whitespace()
+            || super::redact::is_invisible_format(c)
+        {
+            return None;
+        }
     }
     // Fold wry's https://pico.* spelling back to the canonical
     // pico:// form first, so no internal page slips past the
@@ -153,7 +161,10 @@ fn screened_url(url: &str) -> Option<String> {
     if super::addr::web_origin(url).is_some() {
         return Some(url.to_string());
     }
-    if url.to_ascii_lowercase().starts_with("file://")
+    if url
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"file://"))
         && super::addr::file_url_to_path(url).is_some()
     {
         return Some(url.to_string());
@@ -165,12 +176,21 @@ fn screened_url(url: &str) -> Option<String> {
 /// trimmed, capped at [`MAX_SESSION_TITLE_CHARS`] chars on a
 /// char boundary.
 fn screened_title(raw: &str) -> String {
-    raw.chars()
-        .filter(|c| !c.is_control())
+    let mut out: String = raw
+        .chars()
+        .filter(|c| !c.is_control() && !super::redact::is_invisible_format(*c))
         .take(MAX_SESSION_TITLE_CHARS)
-        .collect::<String>()
-        .trim()
-        .to_string()
+        .collect();
+    // Trim in place instead of collecting a second String:
+    // the common title needs no trim at all.
+    let trimmed = out.trim();
+    if trimmed.len() != out.len() {
+        let start = trimmed.as_ptr() as usize - out.as_ptr() as usize;
+        let end = start + trimmed.len();
+        out.drain(..start);
+        out.truncate(end - start);
+    }
+    out
 }
 
 /// Build a snapshot from the shell's `(url, title, pinned)`
@@ -285,7 +305,21 @@ fn load_one(path: &Path) -> Option<SessionSnapshot> {
         Ok(_) => {}
         Err(_) => return None,
     }
-    let text = std::fs::read_to_string(path).ok()?;
+    // Bounded read: the metadata gate above is a snapshot;
+    // a file that grows (or is swapped) between it and the
+    // read must not land in memory whole.
+    let text = {
+        use std::io::Read;
+        let file = std::fs::File::open(path).ok()?;
+        let mut bytes = Vec::new();
+        file.take(MAX_SESSION_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if bytes.len() as u64 > MAX_SESSION_BYTES {
+            return None;
+        }
+        String::from_utf8(bytes).ok()?
+    };
     let file: SessionFile = serde_json::from_str(&text).ok()?;
     // Any schema version loads best-effort (see
     // SESSION_SCHEMA_VERSION); the field is read so a future
@@ -546,6 +580,22 @@ mod tests {
         assert_eq!(kept.chars().count(), MAX_SESSION_TITLE_CHARS);
         assert!(!kept.chars().any(|c| c.is_control()));
         assert!(kept.starts_with("é🦀é🦀"));
+    }
+
+    #[test]
+    fn title_invisible_format_characters_are_stripped() {
+        // Bidi/zero-width spoofing characters must not
+        // persist into a restored tab title.
+        let snap = screened_snapshot(
+            &[(
+                "https://example.com/".to_string(),
+                "safe\u{202E}evil\u{200B}title\u{2066}x".to_string(),
+                false,
+            )],
+            0,
+            1,
+        );
+        assert_eq!(snap.tabs[0].title, "safeeviltitlex");
     }
 
     #[test]
