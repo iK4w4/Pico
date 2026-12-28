@@ -832,6 +832,13 @@ pub enum LaunchAction {
     /// [`Journal::settled`] and run; never count, confirm,
     /// roll back, or delete the `.old` copy.
     SettleAndRun,
+    /// Managed copy, and the pending journal belongs to
+    /// a different exe copy sharing the data folder:
+    /// leave the record exactly as it is — that copy may
+    /// still need its rollback — and run. The shell logs
+    /// the standing precisely; nothing is settled,
+    /// swapped, or deleted on another copy's behalf.
+    LeaveOtherCopyAndRun,
 }
 
 /// Is a launch at `now_ms` a new start episode, rather than
@@ -880,6 +887,46 @@ pub fn launch_action(
         return LaunchAction::Run;
     }
     LaunchAction::CountAndRun
+}
+
+/// [`launch_action`] for a copy of a known install kind
+/// (see `core::install`). A portable copy gets the
+/// standing state machine untouched. A managed copy
+/// never counts attempts, never confirms by deleting
+/// the `.old` copy, and never rolls back — WinGet (or
+/// a fresh download) owns its exe. A pending journal
+/// left from a portable era at this same exe path is
+/// settled via [`Journal::settled`] whatever version
+/// is running: the record clears, the `.old` copy and
+/// its marker are left exactly where they are, and a
+/// version that demonstrably launched unconfirmed and
+/// was reverted stays blocked from auto-offer. A
+/// pending journal bound to a different copy is not
+/// this copy's to settle.
+pub fn launch_action_for_kind(
+    journal: Option<&Journal>,
+    exe_path: &str,
+    current_version: &str,
+    now_ms: u64,
+    kind: super::install::InstallKind,
+) -> LaunchAction {
+    if !kind.managed() {
+        return launch_action(journal, exe_path, current_version, now_ms);
+    }
+    let Some(journal) = journal else {
+        return LaunchAction::Run;
+    };
+    if !journal.pending {
+        return LaunchAction::Run;
+    }
+    if paths_equal(&journal.exe_path, exe_path) {
+        // This exe's own record, even if its version
+        // fields are damaged: settle it rather than
+        // counting or rolling back a managed exe.
+        LaunchAction::SettleAndRun
+    } else {
+        LaunchAction::LeaveOtherCopyAndRun
+    }
 }
 
 /// A version is auto-offered only when it is offered at all

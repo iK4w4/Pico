@@ -3564,15 +3564,27 @@ var updateNotesKey = "";
 
 function updateStatusText(u) {
   var v = u.version ? "Pico " + u.version : "A new version";
+  /* A managed copy (WinGet / Program Files) checks only:
+     the row says so plainly instead of implying Pico
+     will install the update itself. */
+  var managed = !!u.managed;
   switch (u.state) {
     case "checking": return "Checking for updates…";
-    case "available": return v + " is available";
+    case "available":
+      return managed ? v + " is available — update with WinGet"
+                     : v + " is available";
     case "downloading": return "Downloading " + v + "… " + (u.progressPct || 0) + "%";
     case "verifying": return "Verifying the download…";
-    case "staged": return v + " is ready — restart to finish";
+    case "staged":
+      return managed ? v + " is available — update with WinGet"
+                     : v + " is ready — restart to finish";
     case "failed": return u.error || "The update did not finish";
-    case "up_to_date": return "Pico is up to date";
-    default: return "No update waiting";
+    case "up_to_date":
+      return managed ? "Pico is up to date · managed install, updates via WinGet"
+                     : "Pico is up to date";
+    default:
+      return managed ? "No update waiting · managed install, updates via WinGet"
+                     : "No update waiting";
   }
 }
 
@@ -3646,6 +3658,7 @@ function renderUpdate(s) {
   var open = !!u.open;
   panel.classList.toggle("on", open);
   document.getElementById("update-title").textContent =
+    u.managed && (u.state === "available" || u.state === "staged") ? "Update with WinGet" :
     u.state === "staged" ? "Restart to update" :
     u.state === "downloading" || u.state === "verifying" ? "Downloading update" :
     u.state === "failed" ? "Update did not finish" :
@@ -3661,6 +3674,9 @@ function renderUpdate(s) {
       u.state === "verifying" ? "Verifying…" : pct + "%";
   }
   document.getElementById("update-status").textContent =
+    u.managed && (u.state === "available" || u.state === "staged" ||
+                  (u.state === "failed" && hasRelease))
+      ? (u.managedMessage || "This copy is managed, so Pico will not replace itself. Close Pico, then run: winget upgrade --id iK4w4.Pico --exact") :
     u.state === "available" ? "Installing downloads the new version first. Pico restarts only when you say so, and your tabs come back." :
     u.state === "staged" ? "The new version is downloaded and checked. Restarting swaps it in and reopens your tabs." :
     u.state === "downloading" ? "You can keep browsing. Cancel stops the download and keeps this version." :
@@ -3669,11 +3685,21 @@ function renderUpdate(s) {
   var dlActive = 0;
   try { dlActive = dlSnapshotOf(s).active_count || 0; } catch (e) { dlActive = 0; }
   document.getElementById("update-downloads-warn").hidden =
+    !!u.managed ||
     !((u.state === "available" || u.state === "staged") && dlActive > 0);
   var installBtn = document.getElementById("update-install");
-  installBtn.hidden = !(u.state === "available" || (u.state === "failed" && hasRelease));
-  installBtn.textContent = u.state === "failed" ? "Try again" : "Install update";
-  document.getElementById("update-restart").hidden = u.state !== "staged";
+  /* Managed: the Install action is replaced by copying
+     the upgrade command — Pico downloads and swaps
+     nothing. The command itself is in the status text
+     above, plain and selectable. */
+  installBtn.hidden = u.managed
+    ? !(u.state === "available" || u.state === "staged" ||
+        (u.state === "failed" && hasRelease))
+    : !(u.state === "available" || (u.state === "failed" && hasRelease));
+  installBtn.textContent = u.managed ? "Copy command" :
+    u.state === "failed" ? "Try again" : "Install update";
+  document.getElementById("update-restart").hidden =
+    !!u.managed || u.state !== "staged";
   document.getElementById("update-cancel").hidden = u.state !== "downloading";
   document.getElementById("update-later").hidden = busy;
   document.getElementById("update-view-release").hidden = busy;
@@ -3726,7 +3752,45 @@ document.getElementById("help-update-check").addEventListener("click", function 
 document.getElementById("help-update-auto").addEventListener("click", function () {
   send({ t: "update_auto_toggle" });
 });
-document.getElementById("update-install").addEventListener("click", function () { send({ t: "update_install" }); });
+document.getElementById("update-install").addEventListener("click", function () {
+  var u = state && state.update;
+  if (u && u.managed) {
+    /* Copy the upgrade command; no install verb is
+       sent for a managed copy. */
+    var btn = document.getElementById("update-install");
+    var command = u.installCommand || "winget upgrade --id iK4w4.Pico --exact";
+    function done() {
+      btn.textContent = "Copied";
+      setTimeout(function () { btn.textContent = "Copy command"; }, 1200);
+    }
+    function failed() {
+      btn.textContent = "Copy failed";
+      setTimeout(function () { btn.textContent = "Copy command"; }, 1200);
+    }
+    function fallback() {
+      var ta = document.createElement("textarea");
+      ta.value = command;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      var okCopy = false;
+      try {
+        okCopy = typeof document.execCommand === "function" && document.execCommand("copy");
+      } catch (e) {}
+      document.body.removeChild(ta);
+      if (okCopy) done(); else failed();
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(command).then(done, fallback);
+    } else {
+      fallback();
+    }
+    return;
+  }
+  send({ t: "update_install" });
+});
 document.getElementById("update-restart").addEventListener("click", function () { send({ t: "update_restart" }); });
 document.getElementById("update-later").addEventListener("click", function () { send({ t: "update_dismiss" }); });
 document.getElementById("update-cancel").addEventListener("click", function () { send({ t: "update_cancel" }); });

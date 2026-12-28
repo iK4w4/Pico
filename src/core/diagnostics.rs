@@ -97,6 +97,11 @@ pub struct Diagnostics {
     pub update_auto_check: bool,
     pub update_state: String,
     pub update_pending_attempts: u32,
+    /// Portable or managed install (see `core::install`):
+    /// a managed copy never self-updates, which splits
+    /// most update questions in support. The kind only,
+    /// never the exe path.
+    pub install_kind: crate::core::install::InstallKind,
     /// The raw log text; [`render`] takes its tail.
     pub log_text: String,
 }
@@ -135,6 +140,7 @@ impl Default for Diagnostics {
             update_auto_check: true,
             update_state: "unknown".to_string(),
             update_pending_attempts: 0,
+            install_kind: crate::core::install::InstallKind::Portable,
             log_text: String::new(),
         }
     }
@@ -262,7 +268,7 @@ pub fn render(d: &Diagnostics) -> String {
          Shield: {}{} (lists {}, {} of {}, blocked {} this session) · Lite: {} (blocked {} this session)\n\
          Rendering: {}\n\
          Tabs: {} ({} pinned) · Bookmarks: {} · History entries: {} · Downloads active: {}\n\
-         Updates: auto-check {} · state {} · pending attempts {}\n",
+         Updates: auto-check {} · state {} · pending attempts {} · install {}\n",
         d.version,
         clean_token(d.webview_runtime.as_deref()),
         clean_token(Some(&d.arch)),
@@ -304,6 +310,7 @@ pub fn render(d: &Diagnostics) -> String {
         on_off(d.update_auto_check),
         update_state(&d.update_state),
         d.update_pending_attempts,
+        d.install_kind.label(),
     );
     let tail = log_tail(&d.log_text);
     if tail.is_empty() {
@@ -347,6 +354,7 @@ mod tests {
             update_auto_check: true,
             update_state: "available".to_string(),
             update_pending_attempts: 0,
+            install_kind: crate::core::install::InstallKind::Portable,
             log_text,
         }
     }
@@ -451,7 +459,9 @@ mod tests {
     #[test]
     fn update_standing_is_closed_set_and_carries_no_release_identity() {
         let text = render(&sample(String::new()));
-        assert!(text.contains("Updates: auto-check on · state available · pending attempts 0"));
+        assert!(text.contains(
+            "Updates: auto-check on · state available · pending attempts 0 · install portable"
+        ));
         // A stray state value cannot inject a line or
         // smuggle a version/URL into the report.
         let mut d = sample(String::new());
@@ -459,12 +469,22 @@ mod tests {
         d.update_state = "9.9.9\nInjected: line".to_string();
         d.update_pending_attempts = 2;
         let text = render(&d);
-        assert!(text.contains("Updates: auto-check off · state unknown · pending attempts 2"));
+        assert!(text.contains(
+            "Updates: auto-check off · state unknown · pending attempts 2 · install portable"
+        ));
         assert!(!text.contains("Injected"));
         assert!(!text.contains("9.9.9"));
         // Default assembly renders the shipped defaults.
         let text = render(&Diagnostics::default());
-        assert!(text.contains("Updates: auto-check on · state unknown · pending attempts 0"));
+        assert!(text.contains(
+            "Updates: auto-check on · state unknown · pending attempts 0 · install portable"
+        ));
+        // A managed copy says so — the kind only, no path.
+        let mut d = sample(String::new());
+        d.install_kind = crate::core::install::InstallKind::WinGet;
+        let text = render(&d);
+        assert!(text.contains("pending attempts 0 · install managed"));
+        assert!(!text.contains("WinGet\\Packages"));
     }
 
     #[test]

@@ -6,18 +6,26 @@
 //! touched: an update replaces only the exe, with the
 //! previous exe kept beside it until the new copy proves it
 //! can start.
+//!
+//! A managed copy (installed by WinGet, or in Program
+//! Files — see `core::install`) never downloads, stages,
+//! swaps, rolls back, or deletes anything beside the exe:
+//! checking stays available, and the upgrade command
+//! replaces the exe instead. Every entry point below
+//! that could write beside the exe refuses first.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use pico_core::core::install::{classify_exe, self_update_block_reason, InstallKind};
 use pico_core::core::update::{
     carried_blocked_version, checksum_preflight, clean_exit_resets_attempts,
     confirm_may_delete_old, corrupt_journal_refusal, install_guard, journal_install_block,
-    launch_action, next_quarantine_name, parse_release_json, pending_journal_blocks_download,
-    staged_install_guard, verify_download, versions_equal, Journal, JournalInstallBlock,
-    JournalReadKind, LaunchAction, Release, ReleaseAsset, MAX_EXE_BYTES, RELEASES_API, UPDATED_ARG,
-    UPDATE_HOSTS,
+    launch_action_for_kind, next_quarantine_name, parse_release_json,
+    pending_journal_blocks_download, staged_install_guard, verify_download, versions_equal,
+    Journal, JournalInstallBlock, JournalReadKind, LaunchAction, Release, ReleaseAsset,
+    MAX_EXE_BYTES, RELEASES_API, UPDATED_ARG, UPDATE_HOSTS,
 };
 use pico_core::core::{persist, state};
 
@@ -25,6 +33,14 @@ use crate::winhttp::{fetch_range_ex, FetchError};
 
 pub fn current_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
+}
+
+/// This copy's install kind, for the update surfaces
+/// and diagnostics. Portable when the exe path cannot
+/// be resolved; the write paths below resolve the exe
+/// themselves and refuse when they cannot.
+pub fn install_kind() -> InstallKind {
+    pico_core::core::install::current_kind()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -487,14 +503,20 @@ pub fn download_and_stage(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(Progress),
 ) -> Result<Staged, String> {
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("could not find this program's own file: {e}"))?;
+    // Managed copies never download or stage beside the
+    // exe. Refuse before the journal, the staging probe,
+    // and the network: checking was the whole offer.
+    if let Some(why) = self_update_block_reason(&exe) {
+        return Err(why);
+    }
     install_guard(release, current_version())?;
     checksum_preflight(release)?;
     let asset = release
         .asset
         .as_ref()
         .ok_or("this release has no Pico.exe to install")?;
-    let exe = std::env::current_exe()
-        .map_err(|e| format!("could not find this program's own file: {e}"))?;
     // A corrupt journal is never treated as no journal: it
     // may be the pending record of a swap that already
     // landed, and staging over it would endanger the
@@ -700,10 +722,17 @@ fn replace_exe(exe: &Path, staged: &Path) -> Result<(), String> {
 /// a pending journal exists: retrying an install whose swap
 /// already landed would destroy the rollback copy.
 pub fn install_staged(staged: &Staged) -> Result<PathBuf, String> {
-    let _lock = acquire_lock()
-        .ok_or("another Pico copy is updating right now; wait for it to finish, then retry")?;
     let exe = std::env::current_exe()
         .map_err(|e| format!("could not find this program's own file: {e}"))?;
+    // A staged file can only exist from a portable era
+    // (or another copy): a managed copy never swaps it
+    // in, whatever it holds. Refuse before the lock,
+    // the journal, and any rename beside the exe.
+    if let Some(why) = self_update_block_reason(&exe) {
+        return Err(why);
+    }
+    let _lock = acquire_lock()
+        .ok_or("another Pico copy is updating right now; wait for it to finish, then retry")?;
     // Under the lock, re-read the journal: a pending journal
     // for this exe means a swap already landed (or is in
     // flight) awaiting its healthy-start proof, and a second
@@ -791,10 +820,16 @@ pub fn install_staged(staged: &Staged) -> Result<PathBuf, String> {
 /// migration/state/profile work. Counts unproven starts of a
 /// swapped-in copy; past the limit, restores the previous
 /// exe and reports it so the caller relaunches that instead.
+/// A managed copy does none of that: a pending record from
+/// a portable era at this exe path settles in the data
+/// folder, a record bound to another copy is left exactly
+/// as it is, and nothing beside the exe is swapped or
+/// deleted either way.
 pub fn launch_gate() -> LaunchGate {
     let Ok(exe) = std::env::current_exe() else {
         return LaunchGate::Run;
     };
+    let kind = classify_exe(&exe);
     // Corrupt journal: quarantine it and run the current
     // exe. Never blind-rollback on unreadable state, and
     // never delete the `.old` copy it may protect. This is
@@ -804,18 +839,30 @@ pub fn launch_gate() -> LaunchGate {
         JournalRead::Missing => return LaunchGate::Run,
         JournalRead::Corrupt => {
             let _ = quarantine_journal(&journal_path());
+            if kind.managed() {
+                crate::log::info(
+                    "update: managed install — unreadable update record quarantined in the data folder; nothing beside the exe was swapped or deleted",
+                );
+            }
             return LaunchGate::Run;
         }
         JournalRead::Present(journal) => journal,
     };
-    if launch_action(
+    match launch_action_for_kind(
         Some(&journal),
         &exe.to_string_lossy(),
         current_version(),
         now_ms(),
-    ) == LaunchAction::Run
-    {
-        return LaunchGate::Run;
+        kind,
+    ) {
+        LaunchAction::Run => return LaunchGate::Run,
+        LaunchAction::LeaveOtherCopyAndRun => {
+            crate::log::info(
+                "update: managed install — a pending update record belongs to another Pico copy; left untouched, no rollback or deletion",
+            );
+            return LaunchGate::Run;
+        }
+        _ => {}
     }
     // Serialize across copies; a launch that cannot take the
     // lock does not count or roll back (another copy is
@@ -832,23 +879,40 @@ pub fn launch_gate() -> LaunchGate {
     let Some(mut journal) = read_journal() else {
         return LaunchGate::Run;
     };
-    match launch_action(
+    match launch_action_for_kind(
         Some(&journal),
         &exe.to_string_lossy(),
         current_version(),
         now_ms(),
+        kind,
     ) {
         LaunchAction::Run => LaunchGate::Run,
+        LaunchAction::LeaveOtherCopyAndRun => {
+            // The record changed hands between the reads:
+            // another copy's pending update is not this
+            // managed copy's to settle.
+            crate::log::info(
+                "update: managed install — a pending update record belongs to another Pico copy; left untouched, no rollback or deletion",
+            );
+            LaunchGate::Run
+        }
         LaunchAction::SettleAndRun => {
             // Not running the to-version: the swap never
             // landed (or another copy was restored by hand).
             // Settle the record and run; the `.old` copy is
-            // left exactly as it is.
+            // left exactly as it is. A managed copy settles
+            // its own portable-era record the same way,
+            // whatever version is running.
             let settled = journal.settled(current_version());
             if settled.blocked_version.is_empty() {
                 clear_journal();
             } else {
                 let _ = write_journal(&settled);
+            }
+            if kind.managed() {
+                crate::log::info(
+                    "update: managed install — pending update record settled without swapping or deleting the previous-exe copy; the upgrade command owns this copy",
+                );
             }
             LaunchGate::Run
         }
@@ -950,7 +1014,10 @@ fn cleanup_old(exe: &Path) {
 
 /// The new copy reached a healthy start (chrome handshake):
 /// the update works, so the pending journal and the previous
-/// exe can go. The blocked-version memory is kept.
+/// exe can go. The blocked-version memory is kept. A
+/// managed copy settles the record in the data folder
+/// only — the previous-exe copy beside a managed exe is
+/// never deleted by Pico.
 pub fn confirm_healthy() {
     let Ok(exe) = std::env::current_exe() else {
         return;
@@ -975,6 +1042,27 @@ pub fn confirm_healthy() {
     let JournalRead::Present(mut journal) = read_journal_state() else {
         return;
     };
+    if classify_exe(&exe).managed() {
+        // The launch gate settles a managed copy's own
+        // pending record before Ready; one that appeared
+        // since (another copy, a portable era) settles
+        // here the same way — record only, `.old` and
+        // its marker untouched, whatever the version.
+        if journal.pending
+            && pico_core::core::update::paths_equal(&journal.exe_path, &exe.to_string_lossy())
+        {
+            let settled = journal.settled(current_version());
+            if settled.blocked_version.is_empty() {
+                clear_journal();
+            } else {
+                let _ = write_journal(&settled);
+            }
+            crate::log::info(
+                "update: managed install — pending update record settled on healthy start without deleting the previous-exe copy",
+            );
+        }
+        return;
+    }
     if !confirm_may_delete_old(Some(&journal), &exe.to_string_lossy(), current_version()) {
         return;
     }
@@ -1008,6 +1096,12 @@ pub fn note_clean_exit() {
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
+    // Managed copies never count attempts, so there is
+    // nothing to reset; the launch gate settled the
+    // record already.
+    if classify_exe(&exe).managed() {
+        return;
+    }
     let Some(_lock) = acquire_lock() else {
         return;
     };
@@ -1039,8 +1133,13 @@ pub fn pending_attempts() -> u32 {
         .unwrap_or(0)
 }
 
-/// Spawn the freshly installed (or restored) exe.
+/// Spawn the freshly installed (or restored) exe. A
+/// managed exe is never relaunched as an update: the
+/// swap that would justify it cannot have happened.
 pub fn relaunch(exe: &Path) -> Result<(), String> {
+    if let Some(why) = self_update_block_reason(exe) {
+        return Err(why);
+    }
     std::process::Command::new(exe)
         .arg(UPDATED_ARG)
         .spawn()

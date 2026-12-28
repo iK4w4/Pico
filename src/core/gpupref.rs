@@ -12,8 +12,15 @@
 //! registers `GpuPreference=2;` for its own exe path
 //! when no stronger choice exists. An explicit
 //! power-saving choice (1) is the user's and is never
-//! overwritten. This module is the pure decision; the
-//! registry read/write itself lives in the shell.
+//! overwritten. The path is resolved on every launch,
+//! so a copy whose install folder changed (a WinGet
+//! upgrade landing at a new path, a moved portable exe)
+//! registers its new path the same way; a value left
+//! naming the old path is inert — it matches no running
+//! exe — and a power-saving choice recorded for the
+//! new path is respected exactly as before. This module
+//! is the pure decision; the registry read/write itself
+//! lives in the shell.
 
 /// What startup should do with the existing registry
 /// value for this exe path.

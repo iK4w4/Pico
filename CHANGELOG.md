@@ -3,6 +3,23 @@
 All notable changes to Pico are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## What's different since 0.45.1
+
+### Added
+
+- **WinGet-ready managed mode** — when Pico is installed through WinGet, it still checks for updates but shows `winget upgrade --id iK4w4.Pico --exact` instead of replacing itself.
+- **Install kind in diagnostics** — Copy diagnostics now names the install kind (`portable` or `managed`), never a path.
+
+### Changed
+
+- **Managed copies write nothing beside the exe** — data, log, profile and downloads live in the data home and Downloads, and anything legacy beside the exe is copied only, never removed.
+- **README screenshots refreshed** — the README screenshots now show the current UI.
+
+### Fixed
+
+- **File-dialog dependency updated** — the file-dialog library is updated to its current release, which drops a flagged Linux-only D-Bus dependency from the lockfile.
+- **Portable-era update records settle safely under WinGet** — no swap, rollback or previous-exe deletion beside a managed exe, and another copy's update record is left untouched.
+
 ## What's different since 0.45.0
 
 ### Changed

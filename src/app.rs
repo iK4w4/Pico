@@ -4980,6 +4980,14 @@ struct UpdateSnap {
     dismissed: bool,
     banner: bool,
     error: String,
+    /// Managed install (WinGet / Program Files): checks
+    /// stay, the Install action is replaced by
+    /// `managed_message` and a copy of
+    /// `install_command`. Both empty for a portable
+    /// copy. No path rides the snapshot.
+    managed: bool,
+    managed_message: String,
+    install_command: &'static str,
 }
 
 #[derive(Serialize)]
@@ -5696,6 +5704,7 @@ impl App {
                     .to_string()
                 },
                 update_pending_attempts: crate::updater::pending_attempts(),
+                install_kind: crate::updater::install_kind(),
                 log_text: std::fs::read_to_string(log::log_path()).unwrap_or_default(),
             });
         match clipboard_set_text(&report) {
@@ -5855,6 +5864,7 @@ impl App {
             UpdateStatus::UpToDate => ("up_to_date", 0, String::new()),
         };
         let version = self.update_version();
+        let kind = crate::updater::install_kind();
         UpdateSnap {
             state,
             open: self.update_open,
@@ -5870,6 +5880,13 @@ impl App {
             auto_check: self.persist.update_auto_check,
             banner: self.update_banner_visible_now(),
             error,
+            managed: kind.managed(),
+            managed_message: pico_core::core::install::current_block_reason().unwrap_or_default(),
+            install_command: if kind.managed() {
+                pico_core::core::install::WINGET_UPGRADE_COMMAND
+            } else {
+                ""
+            },
         }
     }
 
@@ -6088,6 +6105,18 @@ impl App {
         ) {
             return;
         }
+        // Managed copies check only: the dialog's action
+        // is the copyable upgrade command, and a stray
+        // install verb changes nothing — no download, no
+        // staging beside the exe, status stays offered.
+        if let Some(why) = pico_core::core::install::current_block_reason() {
+            log::info("update: managed install — install refused, upgrade command shown");
+            self.update_open = true;
+            self.set_shell_notice("update", &why);
+            self.layout();
+            self.push_state(true);
+            return;
+        }
         if let Err(why) =
             pico_core::core::update::install_guard(&release, crate::updater::current_version())
         {
@@ -6245,6 +6274,14 @@ impl App {
     /// offered.
     fn restart_for_update(&mut self, control_flow: &mut ControlFlow) {
         if self.update_installing {
+            return;
+        }
+        // A managed copy never staged anything; a stray
+        // restart verb must not flush or swap.
+        if let Some(why) = pico_core::core::install::current_block_reason() {
+            log::info("update: managed install — restart-to-update refused");
+            self.set_shell_notice("update", &why);
+            self.push_state(true);
             return;
         }
         let UpdateStatus::Staged(staged) = &self.update_status else {
@@ -8785,6 +8822,7 @@ impl App {
             error.hash(&mut hasher);
             self.update_open.hash(&mut hasher);
             self.update_version().hash(&mut hasher);
+            crate::updater::install_kind().managed().hash(&mut hasher);
             self.persist.update_auto_check.hash(&mut hasher);
             self.persist.update_dismissed_version.hash(&mut hasher);
             self.update_banner_visible_now().hash(&mut hasher);
@@ -13587,6 +13625,12 @@ pub fn run() {
     // Roaming tree stays as the standing backup. The
     // migration lock keeps two simultaneous first launches
     // from carrying (and deleting) the same folder twice.
+    // A managed copy (WinGet / Program Files) copies only:
+    // the beside-exe tree is never deleted or moved, the
+    // existing data home wins, and a failed copy leaves
+    // the source exactly as it was while Pico runs fresh
+    // from the data home — migration never blocks startup.
+    let install_kind = crate::updater::install_kind();
     let _migration_lock = acquire_migration_lock(&home_dir);
     let exe = pstore::exe_dir();
     let legacy_exe = pstore::legacy_exe_data_dir(&exe);
@@ -13599,7 +13643,7 @@ pub fn run() {
     let mut migration = pstore::LegacyMigrationOutcome::default();
     let mut shadowed_source: Option<PathBuf> = None;
     if legacy_exe.is_dir() && legacy_exe != home_dir {
-        migration = pstore::migrate_legacy_home(&legacy_exe, &home_dir, true);
+        migration = pstore::migrate_legacy_home(&legacy_exe, &home_dir, !install_kind.managed());
         migration_source = Some(legacy_exe);
     }
     {
@@ -13632,6 +13676,17 @@ pub fn run() {
             "data: appdata ({}) {}",
             choice.reason,
             leaf_name(&choice.dir)
+        ));
+        // The kind only, never the exe path: a managed
+        // copy checks for updates but never replaces
+        // itself or writes beside the exe.
+        log::info(&format!(
+            "install: {}",
+            if install_kind.managed() {
+                "managed (WinGet/Program Files); update checks only, nothing written beside the exe"
+            } else {
+                "portable"
+            }
         ));
         // Say plainly when the home
         // lives on a network path (a UNC-pointed profile) —
@@ -13703,6 +13758,10 @@ pub fn run() {
                         "data: migration verified but the legacy folder could not be removed; it is left in place",
                     ),
                 }
+            } else if install_kind.managed() {
+                log::info(
+                    "data: migration verified — managed install copied only; legacy folder left in place beside the exe",
+                );
             } else {
                 log::info("data: migration verified — legacy folder kept as backup");
             }
@@ -13720,18 +13779,35 @@ pub fn run() {
         ));
     }
     if migration.attempted && !home_dir.join("pico.log").exists() {
-        let record = format!(
-            "Pico {DISPLAY_VERSION}: legacy migration attempted from {} — {} files copied, {} failed, verified: {}. The new data home at {} could not hold the log; this record is the fallback.\n",
-            migration_source
-                .as_ref()
-                .map_or_default(|p| p.display().to_string()),
-            migration.report.profile_files,
-            migration.report.failed,
-            migration.verified,
-            home_dir.display(),
-        );
+        // A managed copy's fallback record names no
+        // paths; the portable record keeps its standing
+        // shape.
+        let record = if install_kind.managed() {
+            format!(
+                "Pico {DISPLAY_VERSION}: legacy migration attempted — {} files copied, {} failed, verified: {}. The data home could not hold the log; this record is the fallback.\n",
+                migration.report.profile_files,
+                migration.report.failed,
+                migration.verified,
+            )
+        } else {
+            format!(
+                "Pico {DISPLAY_VERSION}: legacy migration attempted from {} — {} files copied, {} failed, verified: {}. The new data home at {} could not hold the log; this record is the fallback.\n",
+                migration_source
+                    .as_ref()
+                    .map_or_default(|p| p.display().to_string()),
+                migration.report.profile_files,
+                migration.report.failed,
+                migration.verified,
+                home_dir.display(),
+            )
+        };
         if let Some(source) = &migration_source {
-            let _ = std::fs::write(source.join("pico-migration-fallback.txt"), &record);
+            // A managed copy writes nothing beside the
+            // exe, not even this fallback record; the
+            // temp copy below still lands.
+            if !install_kind.managed() {
+                let _ = std::fs::write(source.join("pico-migration-fallback.txt"), &record);
+            }
         }
         let _ = std::fs::write(
             std::env::temp_dir().join("pico-migration-fallback.txt"),
@@ -14439,14 +14515,24 @@ fn run_with_server(server: FileServer) {
     // copied, or rewritten, and task records are never
     // rewritten. A fresh install (no such folder) leaves the
     // field unset forever.
+    // A managed copy never adopts a Downloads folder
+    // beside its exe: new downloads land in the user's
+    // Downloads folder (or the data home), and a legacy
+    // folder recorded inside a managed tree is not
+    // handed to the download manager, so no part file
+    // is ever written beside a managed exe. The
+    // persisted field itself is left alone — a portable
+    // copy sharing this data home may still use it.
+    let managed_install = crate::updater::install_kind().managed();
     {
         let current_for_legacy = pico_core::core::download::resolve_downloads_dir(
             None,
             pstore::user_downloads_dir().as_deref(),
             &pstore::pico_dir(),
         );
-        if let Some(candidate) =
-            pstore::legacy_downloads_candidate(&pstore::exe_dir(), &current_for_legacy)
+        if let Some(candidate) = (!managed_install)
+            .then(|| pstore::legacy_downloads_candidate(&pstore::exe_dir(), &current_for_legacy))
+            .flatten()
         {
             let candidate_text = candidate.to_string_lossy().into_owned();
             if persist.legacy_downloads_dir.as_deref() != Some(candidate_text.as_str()) {
@@ -14461,6 +14547,20 @@ fn run_with_server(server: FileServer) {
                 leaf_name(Path::new(legacy))
             ));
         }
+    }
+    // Judged after the candidate recording above, so a
+    // portable copy's newly recorded legacy folder is
+    // handed over on this same launch, as before.
+    let legacy_downloads_usable = persist.legacy_downloads_dir.clone().filter(|legacy| {
+        !(managed_install && pico_core::core::install::classify_path(legacy).managed())
+    });
+    if managed_install
+        && persist.legacy_downloads_dir.is_some()
+        && legacy_downloads_usable.is_none()
+    {
+        log::info(
+            "downloads: legacy folder inside the managed install tree is not used; nothing is written beside the exe",
+        );
     }
     let downloads_manager = {
         let user_downloads = pstore::user_downloads_dir();
@@ -14491,8 +14591,7 @@ fn run_with_server(server: FileServer) {
             persist.downloads_speed_limit_kbps,
         );
         manager.set_legacy_downloads_dir(
-            persist
-                .legacy_downloads_dir
+            legacy_downloads_usable
                 .as_ref()
                 .map(std::path::PathBuf::from),
         );

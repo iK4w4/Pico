@@ -7,7 +7,7 @@
 /// below ties the two together — the display form must be the
 /// Cargo version or a dotted prefix of it — so a Cargo bump
 /// without a display bump (or the reverse) fails the suite.
-pub const DISPLAY_VERSION: &str = "0.45.1";
+pub const DISPLAY_VERSION: &str = "0.45.2";
 
 /// Wall-clock unix milliseconds — the ONE shared clock helper
 /// for the shell-side modules (the download manager and the
@@ -67,6 +67,7 @@ pub mod filterpipe;
 pub mod gpupref;
 pub mod history;
 pub mod icons;
+pub mod install;
 pub mod ipc;
 pub mod layout;
 pub mod lite;

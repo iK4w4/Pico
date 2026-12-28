@@ -1,6 +1,6 @@
 [package]
 name = "pico"
-version = "0.45.1"
+version = "0.45.2"
 edition = "2021"
 description = "A tiny single-file Windows browser for local development: finds running dev servers, blocks ads and trackers, and manages downloads."
 license = "MIT"
@@ -26,7 +26,7 @@ serde_json = "1"
 tao = { version = "0.34", optional = true }
 wry = { version = "0.53", features = ["devtools"], optional = true }
 notify = { version = "7", optional = true }
-rfd = { version = "0.15", optional = true }
+rfd = { version = "0.18", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 webview2-com = { version = "0.38", optional = true }

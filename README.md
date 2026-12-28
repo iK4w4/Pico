@@ -2,7 +2,7 @@
   <img src="pico-icon.png" width="120" alt="Pico icon">
 </p>
 
-<h1 align="center">Pico — Lightweight Portable Web Browser for Windows</h1>
+<h1 align="center">Pico</h1>
 
 <p align="center">
   A tiny browser for Windows that fits in a single file — nothing to install.<br>
@@ -11,18 +11,18 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/iK4w4/Pico/releases"><img align="absmiddle" src="https://badgen.net/github/tag/iK4w4/Pico?label=release&amp;color=8b5cf6&amp;cache=3600" alt="Release"></a>
-  <img align="absmiddle" src="https://badgen.net/badge/platform/Windows%2010%20%2F%2011/333" alt="Platform">
-  <img align="absmiddle" src="https://badgen.net/badge/built%20with/Rust/007ec6" alt="Built with">
-  <img align="absmiddle" src="https://badgen.net/badge/exe%20size/2.8%20MB/22c55e" alt="Exe size">
-  <img align="absmiddle" src="https://badgen.net/badge/license/MIT/333" alt="License">
-  <a href="https://github.com/iK4w4/Pico/actions/workflows/ci.yml"><img align="absmiddle" src="https://github.com/iK4w4/Pico/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/iK4w4/Pico/releases"><img src="https://img.shields.io/github/v/release/iK4w4/Pico" alt="Release"></a>
+  <img src="https://img.shields.io/badge/platform-Windows_10_%2F_11-333" alt="Platform">
+  <img src="https://img.shields.io/badge/built_with-Rust-007ec6" alt="Built with">
+  <img src="https://img.shields.io/badge/download_size-~2.7_MB-brightgreen" alt="Download size">
+  <img src="https://img.shields.io/badge/license-MIT-333" alt="License">
+  <a href="https://github.com/iK4w4/Pico/actions/workflows/ci.yml"><img src="https://github.com/iK4w4/Pico/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
 </p>
 
 <p align="center">
-  <a href="https://www.youtube.com/@iK4w4"><img align="absmiddle" src="https://badgen.net/badge/YouTube/%40iK4w4/FF0000?icon=youtube" alt="YouTube"></a>
-  <a href="https://t.me/iK4w4"><img align="absmiddle" src="https://badgen.net/badge/Telegram/%40iK4w4/26A5E4?icon=telegram" alt="Telegram"></a>
-  <a href="https://t.me/AskKawaBot"><img align="absmiddle" src="https://badgen.net/badge/Telegram%20Bot/%40AskKawaBot/26A5E4?icon=telegram" alt="Telegram Bot"></a>
+  <a href="https://www.youtube.com/@iK4w4"><img src="https://img.shields.io/badge/YouTube-@iK4w4-FF0000?logo=youtube&logoColor=white" alt="YouTube"></a>
+  <a href="https://t.me/iK4w4"><img src="https://img.shields.io/badge/Telegram-@iK4w4-26A5E4?logo=telegram&logoColor=white" alt="Telegram"></a>
+  <a href="https://t.me/AskKawaBot"><img src="https://img.shields.io/badge/Telegram_Bot-@AskKawaBot-26A5E4?logo=telegram&logoColor=white" alt="Telegram Bot"></a>
 </p>
 
 ## Download
@@ -95,12 +95,21 @@ update replaces only the exe itself. [SECURITY.md](SECURITY.md)
 describes exactly what the update check requests and what the
 hash does and does not prove.
 
+A copy installed with WinGet (or placed in Program Files) is
+managed: Pico still checks and tells you when a new version is
+out, but it never downloads or replaces itself — the update
+dialog shows the command to run instead:
+`winget upgrade --id iK4w4.Pico --exact`. Close Pico first.
+Your data folder is the same either way.
+
 ## Where your data lives
 
-Nothing is written beside the exe, with one exception: while an
-update installs, its staging files and the backup of the previous
-exe sit beside `Pico.exe` so the swap and any rollback stay in one
-folder. `Pico.exe` can live anywhere. Everything else Pico keeps
+Nothing is written beside the exe, with one exception: while a
+portable copy's update installs, its staging files and the backup
+of the previous exe sit beside `Pico.exe` so the swap and any
+rollback stay in one folder. A managed copy (WinGet / Program
+Files) has no exception: nothing is written beside its exe, ever.
+`Pico.exe` can live anywhere. Everything else Pico keeps
 lives in `%LOCALAPPDATA%\Pico`: settings, bookmarks and history,
 the open-tab session, the log, download state, the cached filter
 lists, the site-icon cache and the WebView2 profile.
@@ -122,6 +131,8 @@ On first run, an old `data\` folder from beside the exe is moved
 into the new home by itself: the copy is verified before the old
 folder is removed, and if anything cannot be verified the old
 folder is left exactly where it was and Pico runs from the copies.
+For a managed copy the old folder is copied only, never removed
+or moved, and data already in the new home always wins.
 
 ## Troubleshooting
 

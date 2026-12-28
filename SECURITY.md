@@ -83,11 +83,24 @@ Precisely:
   you dismissed. Installing is always your click.
 - **Staging and backup beside the exe.** This is the one
   exception to "nothing is written beside the exe":
-  while an update installs, the staged new exe and the
-  backup of the previous exe sit in the same folder as
-  `Pico.exe`, so the swap and any rollback never cross
-  folders or volumes. Your data folder
-  (`%LOCALAPPDATA%\Pico`) is not touched by an update.
+  while a portable copy's update installs, the staged
+  new exe and the backup of the previous exe sit in the
+  same folder as `Pico.exe`, so the swap and any
+  rollback never cross folders or volumes. Your data
+  folder (`%LOCALAPPDATA%\Pico`) is not touched by an
+  update.
+- **Managed copies never self-update.** A copy installed
+  by WinGet (its Packages folder, user or machine
+  scope) or placed in Program Files is managed: the
+  check above still runs, but Pico downloads no exe,
+  stages nothing, swaps nothing, rolls nothing back,
+  and deletes nothing beside the exe. When a newer
+  version is out, the dialog shows the command instead:
+  `winget upgrade --id iK4w4.Pico --exact`. A pending
+  update record left from a portable era is settled in
+  the data folder without touching the previous-exe
+  copy, and a record bound to another Pico copy is
+  left exactly as it is.
 - **Rollback blocks the version.** If the new version
   fails and Pico rolls back to the previous exe, that
   version is blocked from automatic offers: the startup
@@ -352,6 +365,10 @@ anything the Shield blocked.
   registry value under
   `HKCU\Software\Microsoft\DirectX\UserGpuPreferences`,
   named by the exe's path (see Graphics preference).
+  For a managed copy (WinGet / Program Files) there is
+  no beside-exe exception at all: data, log, state and
+  the WebView2 profile live in the data folder, and
+  downloads land in your Windows Downloads folder.
 - **An older layout is migrated on first run.** A
   legacy `data\` folder beside the exe (and the older
   `%APPDATA%\Pico` fallback home, if one exists) is
@@ -363,7 +380,11 @@ anything the Shield blocked.
   runs from the copies. The roaming copy is kept as
   a standing backup. A beside-exe WebView2 profile
   left by an older experiment is carried the same
-  way and its source is never removed.
+  way and its source is never removed. For a managed
+  copy the beside-exe folder is copied only — never
+  removed or moved — data already in the new home
+  always wins and is never overwritten, and a failed
+  copy never blocks startup.
 - **Bookmarks and history stay on this machine.**
   They live only in `nav.json` in the Pico home,
   are capped (2,000 history entries, 1,000
@@ -373,8 +394,9 @@ anything the Shield blocked.
 - Downloaded files land in your **Windows Downloads
   folder** by default. Files an older Pico put in a
   `Downloads` folder beside the exe are never moved;
-  Pico remembers that folder so records for those
-  files keep resolving.
+  a portable Pico remembers that folder so records
+  for those files keep resolving. A managed copy
+  never adopts a folder beside its exe.
 - **Pico itself stores no passwords.** Password
   autosave and general autofill are switched off via
   the WebView2 profile API. Page logins live in the
