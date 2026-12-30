@@ -36,11 +36,11 @@ connections, and the exe's SHA-256 in its notes.
 
 ## Screenshots
 
-![Pico's start page — savings, bookmarks, local servers, downloads, and recent pages](screenshots/pico-start-royal-light.jpg?v=20261230)
+![Pico's start page — savings, bookmarks, local servers, downloads, and recent pages](screenshots/pico-start-royal-light.jpg?v=20261230c)
 
 *The start page: what the Shield and Lite have saved, searchable bookmarks with import and export, running dev servers as cards, live downloads, and recent files and pages at a glance.*
 
-![The downloads page and popover — progress, live speed, and time left](screenshots/pico-downloads-royal-light.jpg?v=20261230)
+![The downloads page and popover — progress, live speed, and time left](screenshots/pico-downloads-royal-light.jpg?v=20261230c)
 
 *The download manager: every file with its progress, live speed, and controls; finished files carry a SHA-256.*
 
