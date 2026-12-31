@@ -710,8 +710,15 @@ impl PendingVisit {
             return None;
         }
         self.queue.push((nav_id, url.to_string(), typed));
-        if self.queue.len() > MAX_PENDING_VISITS {
-            let (_, url, typed) = self.queue.remove(0);
+        // Evict oldest-first until a RECORDABLE candidate
+        // is found: a candidate whose failed verdict is
+        // already remembered must not be recorded by the
+        // overflow path (`flush_all` already checks this).
+        while self.queue.len() > MAX_PENDING_VISITS {
+            let (id, url, typed) = self.queue.remove(0);
+            if self.failed_verdicts.contains(&id) {
+                continue;
+            }
             return Some(PendingRecord { url, typed });
         }
         None
@@ -1936,6 +1943,25 @@ fn parse_nav(text: &str) -> Option<NavStore> {
     if !KNOWN_FIELDS.iter().any(|field| obj.contains_key(*field)) {
         return None;
     }
+    // A field PRESENT with the wrong JSON type is damage,
+    // not absence: treating an object-valued `bookmarks`
+    // as "no bookmarks" loaded an empty section and the
+    // next save overwrote the original with no quarantine.
+    for field in [
+        "bookmarks",
+        "history",
+        "tombstones",
+        "history_cleared_ranges",
+    ] {
+        if matches!(obj.get(field), Some(v) if !v.is_array()) {
+            return None;
+        }
+    }
+    for field in ["version", "history_cleared_at", "tombstone_floor_ms"] {
+        if matches!(obj.get(field), Some(v) if v.as_u64().is_none()) {
+            return None;
+        }
+    }
     let mut store = NavStore::default();
     if let Some(v) = obj.get("version").and_then(serde_json::Value::as_u64) {
         // A version past u32 is from no Pico; read it as the
@@ -2562,7 +2588,13 @@ pub fn save_to(path: &Path, store: &NavStore) -> std::io::Result<()> {
     // `save_merged` write the stat guard may trust — it is
     // exactly how another writer's save would look — so it
     // invalidates the guard for this path and the next
-    // `save_merged` takes the full merge path.
+    // `save_merged` takes the full merge path. It still
+    // takes the same `nav.lock`: unlocked, it could land
+    // after a merged save's read/merge and discard that
+    // writer's additions. (`save_merged_impl` writes via
+    // `write_serialized` directly, so no re-entry.)
+    let dir = path.parent().map_or_default(std::path::Path::to_path_buf);
+    let _lock = crate::core::download::SaveLock::acquire_named(&dir, "nav.lock");
     let result = write_serialized(path, store).map(|_| ());
     if result.is_ok() {
         last_written_clear(path);
@@ -4085,5 +4117,41 @@ mod tests {
             clean.record_visit("https://example.com/new", "N", NOW + 1),
             "a visit after the clamped watermark records"
         );
+    }
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+
+    #[test]
+    fn parse_nav_wrong_typed_field_is_corrupt_not_empty() {
+        assert!(parse_nav("{\"bookmarks\":{\"a\":1}}").is_none());
+        assert!(parse_nav("{\"history\":\"x\"}").is_none());
+        assert!(parse_nav("{\"version\":\"3\"}").is_none());
+        assert!(parse_nav("{\"bookmarks\":[]}").is_some());
+        assert!(parse_nav("{}").is_none());
+    }
+
+    #[test]
+    fn overflow_eviction_skips_known_failed_candidate() {
+        let mut pv = PendingVisit::new();
+        // Failed verdict for an absent id is remembered.
+        pv.note_verdict(1, false, 0);
+        for id in 1..=(MAX_PENDING_VISITS as u64) {
+            assert!(pv
+                .note_candidate(id, &format!("https://e.example/{id}"), false)
+                .is_none());
+        }
+        // Overflow: oldest (id 1, known-failed) is dropped
+        // WITHOUT being recorded; queue is back within cap.
+        assert!(pv
+            .note_candidate(99, "https://e.example/99", false)
+            .is_none());
+        // Next overflow evicts the oldest recordable (id 2).
+        let rec = pv
+            .note_candidate(100, "https://e.example/100", false)
+            .expect("a recordable candidate evicts");
+        assert_eq!(rec.url, "https://e.example/2");
     }
 }

@@ -25,7 +25,7 @@ use pico_core::core::update::{
     launch_action_for_kind, next_quarantine_name, parse_release_json,
     pending_journal_blocks_download, staged_install_guard, verify_download, versions_equal,
     Journal, JournalInstallBlock, JournalReadKind, LaunchAction, Release, ReleaseAsset,
-    MAX_EXE_BYTES, RELEASES_API, UPDATED_ARG, UPDATE_HOSTS,
+    MAX_EXE_BYTES, MAX_UPDATE_ATTEMPTS, RELEASES_API, UPDATED_ARG, UPDATE_HOSTS,
 };
 use pico_core::core::{persist, state};
 
@@ -679,46 +679,80 @@ fn durable_rename(from: &Path, to: &Path, _replace: bool) -> std::io::Result<()>
     std::fs::rename(from, to)
 }
 
+/// First free `exe` + `suffix` name: `Pico.exe.new`,
+/// then `Pico.exe.new2`, `.new3`, … A pre-existing file
+/// at the plain name is the user's own and is never
+/// truncated by a copy fallback — the same probing the
+/// `.failed` name has always done. Callers keep the
+/// probed path for every cleanup, so a failure removes
+/// only the copy this run made.
+fn free_suffixed_path(exe: &Path, suffix: &str) -> PathBuf {
+    let mut candidate = exe.as_os_str().to_os_string();
+    candidate.push(suffix);
+    let mut path = PathBuf::from(candidate);
+    let mut n = 2u32;
+    while path.exists() {
+        let mut candidate = exe.as_os_str().to_os_string();
+        candidate.push(format!("{suffix}{n}"));
+        path = PathBuf::from(candidate);
+        n += 1;
+    }
+    path
+}
+
 /// Replace `exe` with `staged`: running exe -> .old, staged
 /// -> exe. Windows allows renaming a running image; it is
 /// never overwritten in place. Any failure restores the
-/// original, and says plainly if even that failed.
-fn replace_exe(exe: &Path, staged: &Path) -> Result<(), String> {
+/// original, and says plainly if even that failed. The
+/// error flag marks a failed restore (exe may be absent,
+/// only `.old` remains): the journal must stay pending.
+fn replace_exe(exe: &Path, staged: &Path) -> Result<(), (String, bool)> {
     let old = old_exe_path(exe);
     let ours = marker_is_ours(exe);
     if old.exists() && !ours {
-        return Err(
+        return Err((
             "a previous-exe copy beside Pico was not left by an update; move or delete it, then retry. Nothing was changed"
                 .into(),
-        );
+            false,
+        ));
     }
     if old.exists() {
         std::fs::remove_file(&old).map_err(|e| {
-            format!(
-                "could not remove the previous update copy ({e}); close other Pico windows, then retry. Nothing was changed"
+            (
+                format!(
+                    "could not remove the previous update copy ({e}); close other Pico windows, then retry. Nothing was changed"
+                ),
+                false,
             )
         })?;
     }
     // Marker first: a crash after the rename still proves the
     // .old file is ours. Marker failure aborts before the exe
     // moves, never after.
-    write_old_marker(exe)?;
+    write_old_marker(exe).map_err(|e| (e, false))?;
     if let Err(e) = durable_rename(exe, &old, false) {
         if !ours {
             let _ = std::fs::remove_file(old_marker_path(exe));
         }
-        return Err(format!("could not move the current exe aside: {e}"));
+        return Err((format!("could not move the current exe aside: {e}"), false));
     }
     match durable_rename(staged, exe, true).or_else(|_| {
-        // Copy fallback (cross-volume staged file): the copy
-        // is fsynced before it counts as installed, so a
-        // power loss cannot leave a torn exe behind.
-        std::fs::copy(staged, exe).and_then(|_| {
-            std::fs::OpenOptions::new()
-                .write(true)
-                .open(exe)
-                .and_then(|f| f.sync_all())
-        })?;
+        // Copy fallback (cross-volume staged file): build
+        // beside the exe, fsync, then rename — copying
+        // straight onto `exe` would leave a torn partial
+        // exe at the launch path on failure/power loss.
+        let temp = free_suffixed_path(exe, ".new");
+        std::fs::copy(staged, &temp)
+            .and_then(|_| {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&temp)
+                    .and_then(|f| f.sync_all())
+            })
+            .and_then(|_| durable_rename(&temp, exe, true))
+            .inspect_err(|_| {
+                let _ = std::fs::remove_file(&temp);
+            })?;
         let _ = std::fs::remove_file(staged);
         Ok::<(), std::io::Error>(())
     }) {
@@ -728,12 +762,16 @@ fn replace_exe(exe: &Path, staged: &Path) -> Result<(), String> {
             match durable_rename(&old, exe, true) {
                 Ok(()) => {
                     let _ = std::fs::remove_file(old_marker_path(exe));
-                    Err(format!(
-                        "could not install the new exe, original restored: {e}"
+                    Err((
+                        format!("could not install the new exe, original restored: {e}"),
+                        false,
                     ))
                 }
-                Err(restore) => Err(format!(
-                    "could not install the new exe ({e}) and could not restore the original ({restore}); the previous exe is beside Pico with .old added to its name - rename it back to Pico.exe"
+                Err(restore) => Err((
+                    format!(
+                        "could not install the new exe ({e}) and could not restore the original ({restore}); the previous exe is beside Pico with .old added to its name - rename it back to Pico.exe"
+                    ),
+                    true,
                 )),
             }
         }
@@ -825,12 +863,16 @@ pub fn install_staged(staged: &Staged) -> Result<PathBuf, String> {
     );
     journal.blocked_version = blocked;
     write_journal(&journal)?;
-    if let Err(e) = replace_exe(&exe, &staged.path) {
+    if let Err((e, restore_failed)) = replace_exe(&exe, &staged.path) {
         // Swap refused before/without landing: the journal
-        // must not count attempts against the old exe.
-        let mut kept = journal.clone();
-        kept.pending = false;
-        let _ = write_journal(&kept);
+        // must not count attempts against the old exe. A
+        // failed restore is the exception: only `.old`
+        // may remain, so the pending record stays.
+        if !restore_failed {
+            let mut kept = journal.clone();
+            kept.pending = false;
+            let _ = write_journal(&kept);
+        }
         return Err(e);
     }
     let _ = std::fs::remove_dir(staging_dir(&exe).unwrap_or_default());
@@ -960,69 +1002,107 @@ pub fn launch_gate() -> LaunchGate {
             }
             LaunchGate::Run
         }
-        LaunchAction::CountAndRun => {
-            // A failed journal write still runs: availability
-            // over bookkeeping, and the next launch counts
-            // again.
-            journal.attempts = journal.attempts.saturating_add(1);
-            journal.last_attempt_ms = now_ms();
-            let _ = write_journal(&journal);
-            LaunchGate::Run
-        }
-        LaunchAction::Rollback => {
-            if rollback_to_old(&exe) {
-                journal.pending = false;
-                journal.confirmed = false;
-                journal.attempts = 0;
-                journal.last_attempt_ms = 0;
-                journal.blocked_version = journal.to_version.clone();
-                let _ = write_journal(&journal);
-                LaunchGate::RolledBack(exe)
+        action @ (LaunchAction::CountAndRun | LaunchAction::Rollback) => {
+            let rollback = if matches!(action, LaunchAction::CountAndRun) {
+                // Below the limit a failed journal write
+                // still runs (availability over bookkeeping,
+                // next launch counts again). At the limit
+                // it must not grant another uncounted
+                // launch of a crashing update forever:
+                // roll back now instead.
+                journal.attempts = journal.attempts.saturating_add(1);
+                journal.last_attempt_ms = now_ms();
+                write_journal(&journal).is_err() && journal.attempts >= MAX_UPDATE_ATTEMPTS
             } else {
-                // Nothing safe to roll back to: stop counting
-                // forever, keep the current exe, block the
-                // version from auto-offer.
-                journal.pending = false;
-                journal.attempts = 0;
-                journal.last_attempt_ms = 0;
-                journal.blocked_version = journal.to_version.clone();
-                let _ = write_journal(&journal);
-                LaunchGate::Run
+                true
+            };
+            if !rollback {
+                return LaunchGate::Run;
+            }
+            match rollback_to_old(&exe) {
+                RollbackOutcome::RolledBack => {
+                    journal.pending = false;
+                    journal.confirmed = false;
+                    journal.attempts = 0;
+                    journal.last_attempt_ms = 0;
+                    journal.blocked_version = journal.to_version.clone();
+                    let _ = write_journal(&journal);
+                    LaunchGate::RolledBack(exe)
+                }
+                RollbackOutcome::NoCopy => {
+                    // Nothing safe to roll back to: stop counting
+                    // forever, keep the current exe, block the
+                    // version from auto-offer.
+                    journal.pending = false;
+                    journal.attempts = 0;
+                    journal.last_attempt_ms = 0;
+                    journal.blocked_version = journal.to_version.clone();
+                    let _ = write_journal(&journal);
+                    LaunchGate::Run
+                }
+                RollbackOutcome::Failed => {
+                    // A rollback copy exists but a rename failed
+                    // (transient lock/AV race): keep the journal
+                    // pending and unblocked so the next launch
+                    // retries, instead of settling forever on
+                    // the crashing update.
+                    crate::log::info(
+                    "update: rollback rename failed; pending record kept for retry on next launch",
+                );
+                    LaunchGate::Run
+                }
             }
         }
     }
 }
 
+/// How a rollback attempt ended. `NoCopy` (no owned .old)
+/// and `Failed` (a rename failed transiently) must not
+/// be conflated: only the former may settle the journal.
+enum RollbackOutcome {
+    RolledBack,
+    NoCopy,
+    Failed,
+}
+
 /// Restore .old as the exe. Ownership first: an unmarked
 /// .old is the user's own file and is never moved. The
 /// failed exe is kept as .failed, never deleted blind.
-fn rollback_to_old(exe: &Path) -> bool {
+fn rollback_to_old(exe: &Path) -> RollbackOutcome {
     let old = old_exe_path(exe);
     if !marker_is_ours(exe) || !old.exists() {
-        return false;
+        return RollbackOutcome::NoCopy;
     }
-    let failed = {
-        let mut candidate = exe.as_os_str().to_os_string();
-        candidate.push(".failed");
-        let mut path = PathBuf::from(candidate);
-        let mut n = 2u32;
-        while path.exists() && n < 1000 {
-            let mut candidate = exe.as_os_str().to_os_string();
-            candidate.push(format!(".failed{n}"));
-            path = PathBuf::from(candidate);
-            n += 1;
-        }
-        path
-    };
+    let failed = free_suffixed_path(exe, ".failed");
     if durable_rename(exe, &failed, false).is_err() {
-        return false;
+        return RollbackOutcome::Failed;
     }
     if durable_rename(&old, exe, true).is_err() {
-        let _ = durable_rename(&failed, exe, true);
-        return false;
+        // Put the current exe back. If the rename stays
+        // locked, a synced temp copy can still restore a
+        // launchable exe (keeping the journal pending for
+        // a retry is useless with no exe to launch).
+        if durable_rename(&failed, exe, true).is_err() {
+            let temp = free_suffixed_path(exe, ".restore");
+            let restored = std::fs::copy(&failed, &temp)
+                .and_then(|_| {
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(&temp)
+                        .and_then(|f| f.sync_all())
+                })
+                .and_then(|_| durable_rename(&temp, exe, true));
+            if restored.is_err() {
+                let _ = std::fs::remove_file(&temp);
+                crate::log::info(
+                    "update: rollback failed and the current exe could not be restored; .failed and .old copies remain beside it",
+                );
+            }
+        }
+        return RollbackOutcome::Failed;
     }
     let _ = std::fs::remove_file(old_marker_path(exe));
-    true
+    RollbackOutcome::RolledBack
 }
 
 fn cleanup_old(exe: &Path) {
@@ -1184,6 +1264,36 @@ mod tests {
         assert!(hostile.contains("try again later"), "{hostile}");
         assert!(status_error(403, None).contains("try again later"));
         assert_eq!(status_error(404, None), "no GitHub release found yet");
+    }
+
+    #[test]
+    fn free_suffixed_path_probes_past_preexisting_user_files() {
+        let dir = std::env::temp_dir().join(format!("pico-updater-free-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let exe = dir.join("Pico.exe");
+        // Free plain names come back as-is.
+        assert_eq!(free_suffixed_path(&exe, ".new"), dir.join("Pico.exe.new"));
+        assert_eq!(
+            free_suffixed_path(&exe, ".restore"),
+            dir.join("Pico.exe.restore")
+        );
+        // Pre-existing user files at .new / .new2 /
+        // .restore push the probe to the next free name,
+        // and the user's bytes are untouched.
+        std::fs::write(dir.join("Pico.exe.new"), b"user new").expect("user .new");
+        std::fs::write(dir.join("Pico.exe.new2"), b"user new2").expect("user .new2");
+        std::fs::write(dir.join("Pico.exe.restore"), b"user restore").expect("user .restore");
+        assert_eq!(free_suffixed_path(&exe, ".new"), dir.join("Pico.exe.new3"));
+        assert_eq!(
+            free_suffixed_path(&exe, ".restore"),
+            dir.join("Pico.exe.restore2")
+        );
+        assert_eq!(
+            std::fs::read(dir.join("Pico.exe.new")).expect("read back"),
+            b"user new"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

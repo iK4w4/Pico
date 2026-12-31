@@ -281,12 +281,18 @@ fn cached_list_sane(text: &str) -> bool {
             continue;
         }
         lines += 1;
+        // Cosmetic/scriptlet family in every spelling
+        // (`##`, `#@#`, `#$#`, `#@$#`, `#?#`, `#@?#`):
+        // the two-char prefixes cover them all. Counting
+        // `#@$#` lines as network rules let a cosmetic-
+        // only cache pass as coverage compile_sane
+        // would reject.
         if line.starts_with('!')
             || line.starts_with('[')
             || line.contains("##")
-            || line.contains("#@#")
-            || line.contains("#$#")
-            || line.contains("#?#")
+            || line.contains("#@")
+            || line.contains("#$")
+            || line.contains("#?")
         {
             continue;
         }
@@ -349,12 +355,35 @@ fn load_cached_one(dir: &Path, src: &ListSource) -> Option<CachedList> {
 /// `None` comes back.
 fn prepare_one(dir: &Path, src: &ListSource, text: &str) -> Option<std::path::PathBuf> {
     use std::io::Write;
-    let tmp = dir.join(format!(".{}.{}.tmp", src.file_name, std::process::id()));
+    // create_new with a retrying suffix: the pid-only name
+    // is predictable, and File::create would truncate
+    // through a pre-planted symlink/hardlink at that path.
+    let mut tmp = dir.join(format!(".{}.{}.tmp", src.file_name, std::process::id()));
+    let mut attempt = 0u32;
+    let file = loop {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(f) => break Some(f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 100 => {
+                attempt += 1;
+                tmp = dir.join(format!(
+                    ".{}.{}.{}.tmp",
+                    src.file_name,
+                    std::process::id(),
+                    attempt
+                ));
+            }
+            Err(_) => break None,
+        }
+    };
+    let mut file = file?;
     let written = (|| -> std::io::Result<()> {
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(text.as_bytes())?;
-        f.sync_all()?;
-        drop(f);
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
         Ok(())
     })();
     if written.is_err() {
@@ -902,6 +931,20 @@ mod tests {
     /// A full four-list set whose COMBINED compile clears
     /// the sanity floors: ~12k lines, ~12k network rules,
     /// and 150 generic cosmetics in the first list.
+    #[test]
+    fn cached_cosmetic_only_list_is_not_sane() {
+        let mut text = String::from("! header\n");
+        for i in 0..1000 {
+            text.push_str(&format!("example{i}.com#@$#scriptlet\n"));
+        }
+        assert!(!cached_list_sane(&text));
+        let mut real = String::from("! header\n");
+        for i in 0..1000 {
+            real.push_str(&format!("||ads{i}.example.com^\n"));
+        }
+        assert!(cached_list_sane(&real));
+    }
+
     fn sane_set() -> Vec<String> {
         // Every list carries cosmetics so any ONE of them
         // clears the partial-coverage sanity floors alone.

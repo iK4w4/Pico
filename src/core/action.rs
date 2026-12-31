@@ -224,6 +224,9 @@ pub fn open_mode(source: &ActionSource) -> OpenMode {
     match source {
         ActionSource::Url(_) => OpenMode::SameTab,
         ActionSource::Ipc(body) => {
+            if body.len() > MAX_ACTION_BODY_BYTES {
+                return OpenMode::SameTab;
+            }
             let Ok(v) = serde_json::from_str::<serde_json::Value>(body) else {
                 return OpenMode::SameTab;
             };

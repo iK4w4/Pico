@@ -197,6 +197,31 @@ fn migration_excluded_top(name: &std::ffi::OsStr) -> bool {
         || (name.starts_with("state.json.") && name.ends_with(".tmp"))
 }
 
+/// Must an excluded source state temp withhold source
+/// removal? The temp is not copied, so removal is safe
+/// only when the main `state.json` provably supersedes
+/// it: the main file exists, parses as a `PersistState`,
+/// and is at least as new as the temp. A temp newer than
+/// the main may hold the newest state (the loader
+/// recovers exactly such temps); a temp older than or
+/// equal to a CORRUPT main may be the only parseable
+/// copy, however old it is. Any metadata failure —
+/// temp or main unreadable, main missing — also
+/// withholds: supersession that cannot be proven is
+/// not supersession.
+fn state_temp_must_withhold(tmp: &Path, main: &Path) -> bool {
+    let Ok(tmp_mtime) = std::fs::metadata(tmp).and_then(|m| m.modified()) else {
+        return true;
+    };
+    let Ok(main_mtime) = std::fs::metadata(main).and_then(|m| m.modified()) else {
+        return true;
+    };
+    if tmp_mtime > main_mtime {
+        return true;
+    }
+    !read_state_text(main).is_ok_and(|text| serde_json::from_str::<PersistState>(&text).is_ok())
+}
+
 /// Perform a planned migration. Best-effort per file — a
 /// file that cannot be read or written (locked, vanished
 /// mid-copy) is counted and itemized, never fatal. Must
@@ -248,6 +273,23 @@ pub fn perform_migration(plan: &MigrationPlan) -> MigrationReport {
                 continue;
             };
             if name == "state.json" || migration_excluded_top(name) {
+                // A source state temp is excluded from
+                // the copy, so count it uncopied whenever
+                // the main state.json does not provably
+                // supersede it (see
+                // `state_temp_must_withhold`): source
+                // removal after a "full verified" migration
+                // must not delete its only copy.
+                let name_str = name.to_string_lossy();
+                if name_str.starts_with("state.json.")
+                    && name_str.ends_with(".tmp")
+                    && state_temp_must_withhold(&src, &from.join("state.json"))
+                {
+                    report.note_skip(
+                        "state temp (not superseded by valid state.json)",
+                        migration_rel(from, &src),
+                    );
+                }
                 continue;
             }
             // A tree-only fill over a LIVE destination
@@ -1437,5 +1479,70 @@ mod tests {
         std::fs::write(&path, r#"{"version":3,"theme":"dark","recents":[]}"#).unwrap();
         assert!(matches!(classify_destination(&path), DestState::Live));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+
+    #[test]
+    fn newer_state_temp_counts_uncopied() {
+        let base = std::env::temp_dir().join(format!("pico-migrate-temp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let from = base.join("from");
+        let to = base.join("to");
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::write(from.join("state.json"), "{}").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(from.join("state.json.123.tmp"), "{\"newer\":true}").unwrap();
+        let report = perform_migration(&MigrationPlan::Copy { from, to });
+        assert!(
+            report.uncopied >= 1,
+            "newer temp must withhold source removal"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn older_temp_beside_corrupt_main_counts_uncopied() {
+        let base =
+            std::env::temp_dir().join(format!("pico-migrate-corrupt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let from = base.join("from");
+        let to = base.join("to");
+        std::fs::create_dir_all(&from).unwrap();
+        // Temp first (older), then a corrupt main: the
+        // temp may be the only parseable state, so its
+        // age does not make it disposable.
+        std::fs::write(from.join("state.json.123.tmp"), "{\"theme\":\"dark\"}").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(from.join("state.json"), "{torn").unwrap();
+        let report = perform_migration(&MigrationPlan::Copy { from, to });
+        assert!(
+            report.uncopied >= 1,
+            "older temp beside a corrupt main must withhold source removal"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn older_temp_beside_valid_newer_main_is_superseded() {
+        let base = std::env::temp_dir().join(format!("pico-migrate-valid-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let tmp = base.join("state.json.123.tmp");
+        let main = base.join("state.json");
+        std::fs::write(&tmp, "{\"theme\":\"dark\"}").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&main, "{\"version\":3,\"theme\":\"dark\",\"recents\":[]}").unwrap();
+        assert!(
+            !state_temp_must_withhold(&tmp, &main),
+            "a valid main at least as new supersedes the temp"
+        );
+        // Metadata failure (either side missing) withholds.
+        assert!(state_temp_must_withhold(&base.join("gone.tmp"), &main));
+        assert!(state_temp_must_withhold(&tmp, &base.join("gone.json")));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

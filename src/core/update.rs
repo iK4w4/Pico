@@ -84,7 +84,19 @@ pub fn normalize_version(s: &str) -> &str {
 
 pub fn versions_equal(a: &str, b: &str) -> bool {
     let (a, b) = (normalize_version(a), normalize_version(b));
-    !a.is_empty() && a == b
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    // Parsed equality, matching `version_cmp`: 1.0 and
+    // 1.0.0 are the same version, so an equivalent-form
+    // tag cannot slip a rolled-back version past the
+    // staged-install guard. Unparseable strings keep the
+    // exact-string rule.
+    match version_cmp(a, b) {
+        Some(std::cmp::Ordering::Equal) => true,
+        Some(_) => false,
+        None => a == b,
+    }
 }
 
 /// A release is a prerelease when GitHub flags it OR its tag
@@ -1095,7 +1107,12 @@ pub fn corrupt_journal_refusal(kind: JournalReadKind) -> Option<&'static str> {
 /// rename onto it would simply fail and leave the corrupt
 /// journal in place to be re-read forever).
 pub fn next_quarantine_name(existing: &[String]) -> String {
-    for n in 0..1000u32 {
+    // Probe until a FREE name: the old capped loop
+    // returned corrupt-1000 unchecked, which could
+    // already exist and make quarantine fail, leaving
+    // the corrupt journal in place.
+    let mut n = 0u32;
+    loop {
         let name = if n == 0 {
             "update.json.corrupt".to_string()
         } else {
@@ -1104,8 +1121,8 @@ pub fn next_quarantine_name(existing: &[String]) -> String {
         if !existing.iter().any(|e| e.eq_ignore_ascii_case(&name)) {
             return name;
         }
+        n = n.saturating_add(1);
     }
-    "update.json.corrupt-1000".to_string()
 }
 
 /// Auto-check throttle: at most one automatic check per
@@ -1138,5 +1155,29 @@ mod audit_tests {
         ));
         assert!(!update_url_allowed("https://github.com@evil.example/x"));
         assert!(!update_url_allowed("https://github.com.evil.example/x"));
+    }
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+
+    #[test]
+    fn versions_equal_uses_parsed_equality() {
+        assert!(versions_equal("1.0", "1.0.0"));
+        assert!(versions_equal("v0.45.3", "0.45.3"));
+        assert!(!versions_equal("1.0", "1.0.1"));
+        assert!(!versions_equal("", ""));
+        assert!(versions_equal("nightly", "nightly"));
+        assert!(!versions_equal("nightly", "stable"));
+    }
+
+    #[test]
+    fn quarantine_name_probes_past_1000() {
+        let mut existing = vec!["update.json.corrupt".to_string()];
+        for n in 1..=1000 {
+            existing.push(format!("update.json.corrupt-{n}"));
+        }
+        assert_eq!(next_quarantine_name(&existing), "update.json.corrupt-1001");
     }
 }

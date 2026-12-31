@@ -695,6 +695,16 @@ pub fn merge_state_for_save_at(
     prune_recents_tombstones(&mut tombstones);
     let tombstoned: std::collections::HashSet<&str> =
         tombstones.iter().map(|t| t.path.as_str()).collect();
+    // The disk side's OWN tombstones: a peer that re-added
+    // a path after our baseline saved it WITHOUT its
+    // tombstone (its fresh-addition rule cleared it), so
+    // disk-entry + no-disk-tombstone + absent-from-baseline
+    // is a peer-fresh addition, not a stale copy.
+    let disk_tombstoned: std::collections::HashSet<String> = disk
+        .recents_tombstones
+        .iter()
+        .map(|t| normalized_recents_tombstone_path(&t.path))
+        .collect();
     // Candidates: ours first (this process's newest
     // activity leads), then the peer's additions — disk
     // entries that are not in our baseline — in disk
@@ -709,16 +719,24 @@ pub fn merge_state_for_save_at(
         }
     }
     // Tombstone filter: a tombstoned candidate survives
-    // only as a fresh addition by THIS process (present
-    // in ours, absent from baseline); such an addition
-    // also clears its tombstone below. Every other
-    // tombstoned copy — carried in ours since baseline,
-    // or arriving from disk — is a stale copy of a
-    // removed entry and drops.
+    // only as a fresh addition — by THIS process (present
+    // in ours, absent from baseline) or by the peer
+    // (present on disk, absent from baseline, and the
+    // disk side carries no tombstone for it; see
+    // `disk_tombstoned`). Such an addition also clears
+    // its tombstone below. Every other tombstoned copy
+    // is a stale copy of a removed entry and drops.
+    // Without the peer arm, our unchanged save reimposed
+    // the baseline tombstone and deleted the peer's
+    // re-added recent.
     let mut recents: Vec<String> = Vec::with_capacity(candidates.len());
     for r in candidates {
+        let hash = recents_tombstone_hash(&r);
         let fresh_ours = ours.recents.contains(&r) && !baseline.recents.contains(&r);
-        if tombstoned.contains(recents_tombstone_hash(&r).as_str()) && !fresh_ours {
+        let fresh_peer = disk.recents.contains(&r)
+            && !baseline.recents.contains(&r)
+            && !disk_tombstoned.contains(&hash);
+        if tombstoned.contains(hash.as_str()) && !fresh_ours && !fresh_peer {
             continue;
         }
         recents.push(r);
@@ -735,8 +753,31 @@ pub fn merge_state_for_save_at(
         .iter()
         .filter(|r| !baseline.recents.contains(r))
         .map(|r| recents_tombstone_hash(r))
+        .chain(
+            disk.recents
+                .iter()
+                .filter(|r| !baseline.recents.contains(r))
+                .map(|r| recents_tombstone_hash(r))
+                .filter(|h| !disk_tombstoned.contains(h)),
+        )
         .collect();
     tombstones.retain(|t| !fresh_hashes.contains(&t.path));
+    // Clear-all (ours empty, baseline non-empty) also
+    // removes peer additions made since the baseline:
+    // they have no tombstone, so the fresh-peer arm
+    // above re-added entries the user just cleared.
+    // Stamp them after the fresh-addition retain, which
+    // would otherwise clear their tombstones again.
+    if ours.recents.is_empty() && !baseline.recents.is_empty() {
+        out.recents = Vec::new();
+        for r in &disk.recents {
+            tombstones.push(RecentsTombstone {
+                path: recents_tombstone_hash(r),
+                removed_at_ms: now_ms,
+            });
+        }
+        prune_recents_tombstones(&mut tombstones);
+    }
     out.recents_tombstones = tombstones;
     // Scalars: the baseline rule.
     out.theme = pick(&baseline.theme, &disk.theme, &ours.theme);
@@ -1260,9 +1301,36 @@ fn quarantine_corrupt(path: &Path) {
     let _ = std::fs::rename(path, &target);
 }
 
+/// Re-read `path` and load it if it now parses as a
+/// valid state different from `seen` (when a previous
+/// read is known): a peer may have replaced the file
+/// since the check that condemned it, and a valid
+/// replacement loads instead of being quarantined as
+/// the corrupt evidence. The capped read means an
+/// oversized replacement simply fails here and the
+/// caller quarantines as before.
+fn valid_replacement(path: &Path, seen: Option<&str>) -> Option<PersistState> {
+    let text = read_state_text(path).ok()?;
+    if seen.is_some_and(|seen| seen == text) {
+        return None;
+    }
+    serde_json::from_str::<PersistState>(&text)
+        .ok()
+        .map(|state| state.sanitized())
+}
+
 pub fn load_from_checked(path: &Path) -> LoadOutcome {
     match std::fs::metadata(path) {
         Ok(meta) if meta.len() > MAX_STATE_BYTES => {
+            // Same replacement parity as the corrupt
+            // branch below: the oversized snapshot may
+            // already be gone, replaced by a peer's valid
+            // state — load that instead of quarantining
+            // the good file as oversized evidence.
+            if let Some(state) = valid_replacement(path, None) {
+                clean_stale_temps(path);
+                return LoadOutcome::Loaded(Box::new(state));
+            }
             if let Some(recovered) = recover_from_temp(path) {
                 return LoadOutcome::Loaded(Box::new(recovered));
             }
@@ -1314,7 +1382,15 @@ pub fn load_from_checked(path: &Path) -> LoadOutcome {
                 // Whether or not a temp rescues this startup,
                 // the corrupt bytes are preserved as
                 // `state.json.corrupt` and no same-startup
-                // save can destroy the evidence.
+                // save can destroy the evidence. But a peer
+                // may have replaced the file with a valid
+                // state since the parse: a changed, valid
+                // replacement loads instead of being
+                // renamed away as the corrupt evidence.
+                if let Some(state) = valid_replacement(path, Some(&text)) {
+                    clean_stale_temps(path);
+                    return LoadOutcome::Loaded(Box::new(state));
+                }
                 quarantine_corrupt(path);
                 match recover_from_temp(path) {
                     Some(recovered) => LoadOutcome::Loaded(Box::new(recovered)),
@@ -1424,8 +1500,44 @@ pub fn save_to(path: &Path, state: &PersistState) -> std::io::Result<()> {
         |n| n.to_string_lossy().into_owned(),
     );
     let tmp = path.with_file_name(format!("{name}.{}.tmp", std::process::id()));
-    let text = serde_json::to_string_pretty(state)
+    let mut text = serde_json::to_string_pretty(state)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    // Never write a state the loader would quarantine as
+    // implausibly large. The per-list caps do not bound
+    // the total (four 512-entry origin lists at the origin
+    // length cap pretty-print past 1 MiB), and refusing
+    // every save would silently freeze settings at the
+    // last good file. Evict optional per-site entries
+    // from the tail instead — zoom/exemptions first,
+    // permission answers last — until it fits.
+    if text.len() as u64 > MAX_STATE_BYTES {
+        let mut trimmed = state.clone();
+        while text.len() as u64 > MAX_STATE_BYTES {
+            let before = trimmed.zoom_by_origin.len()
+                + trimmed.shield_exempt_origins.len()
+                + trimmed.lite_exempt_origins.len()
+                + trimmed.permission_answers.len();
+            if before == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "serialized state exceeds the loader byte cap",
+                ));
+            }
+            // Halve each optional list (tail eviction).
+            let z = trimmed.zoom_by_origin.len() / 2;
+            trimmed.zoom_by_origin.truncate(z);
+            let s = trimmed.shield_exempt_origins.len() / 2;
+            trimmed.shield_exempt_origins.truncate(s);
+            let l = trimmed.lite_exempt_origins.len() / 2;
+            trimmed.lite_exempt_origins.truncate(l);
+            if z + s + l == 0 {
+                let p = trimmed.permission_answers.len() / 2;
+                trimmed.permission_answers.truncate(p);
+            }
+            text = serde_json::to_string_pretty(&trimmed)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        }
+    }
     {
         use std::io::Write;
         let mut f = std::fs::File::create(&tmp)?;
@@ -1648,6 +1760,31 @@ mod remaster_merge_tests {
 
     fn base() -> PersistState {
         PersistState::default()
+    }
+
+    #[test]
+    fn save_to_evicts_optional_lists_instead_of_refusing() {
+        // Four near-cap origin lists pretty-print past
+        // the loader cap; save must trim, not refuse.
+        let mut state = base();
+        let origin = |i: usize| format!("https://{}.example", "a".repeat(480) + &i.to_string());
+        state.zoom_by_origin = (0..512).map(|i| (origin(i), 1500)).collect();
+        state.shield_exempt_origins = (0..512).map(origin).collect();
+        state.lite_exempt_origins = (0..512).map(origin).collect();
+        state.permission_answers = (0..512)
+            .map(|i| (origin(i), "camera".to_string(), true))
+            .collect();
+        let dir = std::env::temp_dir().join(format!("pico-state-budget-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("state.json");
+        save_to(&path, &state).expect("trimmed save succeeds");
+        let len = std::fs::metadata(&path).expect("saved").len();
+        assert!(len <= MAX_STATE_BYTES, "saved {len} bytes");
+        match load_from_checked(&path) {
+            LoadOutcome::Loaded(_) => {}
+            _ => panic!("trimmed state loads"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // The delta merge replaces it: from a zero baseline both
@@ -1909,6 +2046,18 @@ mod remaster_merge_tests {
             .all(|t| t.removed_at_ms == NOW));
         let again = merge_state_for_save_at(&merged, &merged, &merged, NOW + 1);
         assert!(again.recents.is_empty(), "the clear stays cleared");
+    }
+
+    #[test]
+    fn merge_recents_clear_all_drops_peer_addition() {
+        // User cleared all; a peer entry added since the
+        // baseline has no tombstone and must not rejoin.
+        let baseline = with_recents(&["/tmp/a"]);
+        let disk = with_recents(&["/tmp/peer", "/tmp/a"]);
+        let ours = with_recents(&[]);
+        let merged = merge_state_for_save_at(&baseline, &disk, &ours, NOW);
+        assert!(merged.recents.is_empty(), "clear-all clears peer too");
+        assert_eq!(merged.recents_tombstones.len(), 2);
     }
 
     #[test]
@@ -2270,5 +2419,78 @@ mod remaster_merge_tests {
             s2.sanitized().shield_exempt_origins,
             vec!["https://example.com:8443"]
         );
+    }
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+
+    #[test]
+    fn peer_fresh_recent_readd_survives_our_save() {
+        let path = "C:/docs/a.txt".to_string();
+        let baseline = PersistState {
+            recents_tombstones: vec![RecentsTombstone {
+                path: recents_tombstone_hash(&path),
+                removed_at_ms: 100,
+            }],
+            ..PersistState::default()
+        };
+        // Peer re-added it and saved without the tombstone.
+        let disk = PersistState {
+            recents: vec![path.clone()],
+            ..PersistState::default()
+        };
+        // We changed nothing since baseline.
+        let ours = baseline.clone();
+        let merged = merge_state_for_save_at(&baseline, &disk, &ours, 200);
+        assert_eq!(merged.recents, vec![path]);
+        assert!(merged.recents_tombstones.is_empty());
+    }
+
+    #[test]
+    fn valid_replacement_loads_only_a_changed_parseable_state() {
+        let dir = std::env::temp_dir().join(format!("pico-state-repl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.json");
+        // The peer's valid replacement loads.
+        std::fs::write(&path, "{\"version\":3,\"theme\":\"dark\",\"recents\":[]}").unwrap();
+        assert!(valid_replacement(&path, Some("{torn")).is_some());
+        assert!(valid_replacement(&path, None).is_some());
+        // The very bytes already condemned do not.
+        let seen = std::fs::read_to_string(&path).unwrap();
+        assert!(valid_replacement(&path, Some(&seen)).is_none());
+        // A still-oversized file fails the capped read:
+        // the oversized branch then quarantines as before.
+        std::fs::write(&path, " ".repeat((MAX_STATE_BYTES as usize) + 16)).unwrap();
+        assert!(valid_replacement(&path, None).is_none());
+        match load_from_checked(&path) {
+            LoadOutcome::Corrupt(_) => {}
+            other => panic!("oversized state must stay corrupt, got {other:?}"),
+        }
+        assert!(
+            dir.join("state.json.corrupt").exists(),
+            "the oversized file was quarantined"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_refuses_state_over_loader_cap() {
+        let state = PersistState {
+            recents: (0..400)
+                .map(|i| format!("C:/{}/{i}.txt", "x".repeat(3000)))
+                .collect(),
+            ..PersistState::default()
+        };
+        let dir = std::env::temp_dir().join(format!("pico-state-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.json");
+        std::fs::write(&path, "{\"keep\":true}").unwrap();
+        assert!(save_to(&path, &state).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"keep\":true}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

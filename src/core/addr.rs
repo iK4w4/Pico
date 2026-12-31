@@ -90,6 +90,86 @@ pub fn is_unc_address(s: &str) -> bool {
     b.len() >= 2 && (b[0] == b'\\' || b[0] == b'/') && (b[1] == b'\\' || b[1] == b'/')
 }
 
+/// Lexically normalize a path spelling: drop `.` components,
+/// pop the previous component on `..`, and refuse (`None`) a
+/// `..` that would pop past the root — the rooted `\`, a drive
+/// root (`C:\`, `/C:/`), a verbatim prefix (`\\?\C:\`), or a
+/// UNC server/share pair. A relative path keeps leading `..`
+/// components it cannot resolve (`a/../../b` -> `../b`).
+/// Both separators split; `sep` joins the result. Purely
+/// lexical: no filesystem call, so it is safe on a hostile
+/// spelling. This must run BEFORE the namespace gate: the
+/// gate judges the first components, and `\.\device\...` or
+/// `/x/../../Device/...` only name the namespace once the
+/// dot components are folded away.
+fn normalize_lexical(s: &str, sep: char) -> Option<String> {
+    let bytes = s.as_bytes();
+    let leading = bytes
+        .iter()
+        .take_while(|&&b| b == b'/' || b == b'\\')
+        .count();
+    let rooted = leading >= 1;
+    let double = leading >= 2;
+    let comps: Vec<&str> = s.split(['/', '\\']).filter(|c| !c.is_empty()).collect();
+    let is_drive =
+        |c: &str| c.len() == 2 && c.as_bytes()[0].is_ascii_alphabetic() && c.as_bytes()[1] == b':';
+    // Components a `..` may never pop: the verbatim/device
+    // marker plus what follows it (`\\?\C:`, `\\.\pipe`'s
+    // marker), a UNC server/share pair, or a drive root.
+    let anchor = if double {
+        if comps.first().is_some_and(|c| *c == "." || *c == "?") {
+            if comps.first().is_some_and(|c| *c == "?") {
+                2
+            } else {
+                1
+            }
+        } else {
+            2
+        }
+    } else if comps.first().is_some_and(|c| is_drive(c)) {
+        1
+    } else {
+        0
+    };
+    let mut stack: Vec<&str> = Vec::new();
+    for comp in comps {
+        match comp {
+            "." => {}
+            ".." => {
+                if stack.len() > anchor && stack.last().is_some_and(|last| *last != "..") {
+                    stack.pop();
+                } else if rooted || anchor > 0 {
+                    // Popping past the root (or into the
+                    // anchor) is refused, never clamped: a
+                    // clamped `/x/../../Device` would land
+                    // in the namespace the gate exists to
+                    // refuse, and a verbatim `\\?\UNC\..\C:`
+                    // must not launder into a local drive.
+                    return None;
+                } else {
+                    stack.push(comp);
+                }
+            }
+            _ => stack.push(comp),
+        }
+    }
+    let mut out = String::new();
+    if double {
+        out.push(sep);
+        out.push(sep);
+    } else if rooted {
+        out.push(sep);
+    }
+    out.push_str(&stack.join(&sep.to_string()));
+    // A drive root keeps its trailing separator when the
+    // spelling had one (`/C:/`, `C:\`, `\\?\C:\`): the
+    // drive-form detection below keys on it.
+    if stack.len() == anchor && anchor > 0 && s.ends_with(['/', '\\']) && !out.ends_with(sep) {
+        out.push(sep);
+    }
+    Some(out)
+}
+
 /// Whether `path` is safe to hand to filesystem APIs as a *local*
 /// path. Allows ordinary absolute/relative paths and the local
 /// verbatim-drive form Windows canonicalisation produces
@@ -100,7 +180,13 @@ pub fn is_safe_local_path(path: &Path) -> bool {
     if s.chars().any(|c: char| c.is_control()) {
         return false;
     }
-    let lower = s.to_ascii_lowercase();
+    // Gate the lexically normalized spelling, so dot
+    // components cannot hide a namespace (`\.\device\...`,
+    // `/x/../../Device/...`) from the prefix checks below.
+    let Some(normalized) = normalize_lexical(&s, '\\') else {
+        return false;
+    };
+    let lower = normalized.to_ascii_lowercase();
     // The namespace and UNC classification
     // below runs on a separator-squashed view of the path.
     // Windows (and std's prefix parser) treat `/` and `\` as
@@ -116,6 +202,11 @@ pub fn is_safe_local_path(path: &Path) -> bool {
     if squashed.starts_with("\\??\\")
         || squashed.starts_with("\\device\\")
         || squashed.starts_with("\\globalroot\\")
+        // Bare namespace roots (no trailing separator)
+        // name the same NT namespaces on Windows.
+        || squashed == "\\??"
+        || squashed == "\\device"
+        || squashed == "\\globalroot"
     {
         return false;
     }
@@ -127,7 +218,7 @@ pub fn is_safe_local_path(path: &Path) -> bool {
             && b[1] == b':'
             && (b.len() == 2 || b[2] == b'\\' || b[2] == b'/');
     }
-    let b = s.as_bytes();
+    let b = normalized.as_bytes();
     !(b.len() >= 2 && (b[0] == b'\\' || b[0] == b'/') && (b[1] == b'\\' || b[1] == b'/'))
 }
 
@@ -539,6 +630,15 @@ pub fn route_new_window(raw_url: &str) -> NewWindowRoute {
 /// or control characters never match, so an obfuscated
 /// spelling cannot slip through as a different scheme.
 pub fn is_external_protocol(url: &str) -> bool {
+    // No control / whitespace / invisible-format character
+    // anywhere: the remainder is handed to the OS handler
+    // unchanged, so it must not carry smuggled controls.
+    if url
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || crate::core::redact::is_invisible_format(c))
+    {
+        return false;
+    }
     let lower = url.get(..7).map(str::to_ascii_lowercase);
     matches!(lower.as_deref(), Some("mailto:"))
         || url.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("tel:"))
@@ -980,6 +1080,39 @@ pub fn file_url_to_path(url: &str) -> Option<PathBuf> {
     if decoded.starts_with("//") {
         return None;
     }
+    // Lexically normalize the decoded components before
+    // any gate or component check: dot components must
+    // not hide a namespace (`file:///./??/UNC/host/share`,
+    // `file:///x/../../Device/...`), and a `..` popping
+    // past the root (or the drive root) is refused, never
+    // clamped into the namespace. The normalized path is
+    // also the path handed out, so what was gated is
+    // exactly what the caller opens.
+    let decoded = normalize_lexical(&decoded, '/')?;
+    // Rooted NT/device namespace (file:///??/UNC/host,
+    // file:///Device/..., file:///GlobalRoot/...): the
+    // constructed path must pass the same gate every
+    // other local path passes.
+    if !is_safe_local_path(Path::new(&decoded)) {
+        return None;
+    }
+    // Win32 component tricks the namespace gate does not
+    // judge: an ADS colon (`file.txt:stream`), or a
+    // trailing dot/space Windows silently strips
+    // (`secret.txt.` opens `secret.txt`). The drive
+    // colon in the first component is the one exception.
+    for (i, comp) in decoded.split('/').enumerate() {
+        let drive = i == 1
+            && comp.len() == 2
+            && comp.as_bytes()[0].is_ascii_alphabetic()
+            && comp.as_bytes()[1] == b':';
+        if comp.is_empty() || comp == "." || comp == ".." || drive {
+            continue;
+        }
+        if comp.contains(':') || comp.ends_with(['.', ' ']) {
+            return None;
+        }
+    }
     let bytes = decoded.as_bytes();
     if bytes.len() >= 4
         && bytes[0] == b'/'
@@ -988,15 +1121,15 @@ pub fn file_url_to_path(url: &str) -> Option<PathBuf> {
         && (bytes[3] == b'/' || bytes[3] == b'\\')
     {
         #[cfg(windows)]
-        {
-            return Some(PathBuf::from(decoded[1..].replace('/', "\\")));
-        }
+        let out = PathBuf::from(decoded[1..].replace('/', "\\"));
         #[cfg(not(windows))]
-        {
-            return Some(PathBuf::from(&decoded[1..]));
-        }
+        let out = PathBuf::from(&decoded[1..]);
+        // Validate the exact path handed out, not only
+        // the URL spelling it was derived from.
+        return is_safe_local_path(&out).then_some(out);
     }
-    Some(PathBuf::from(decoded))
+    let out = PathBuf::from(decoded);
+    is_safe_local_path(&out).then_some(out)
 }
 
 #[cfg(test)]
@@ -1228,5 +1361,59 @@ mod tests {
             parse_input("https://münchen.de/"),
             Some(Target::Url("https://münchen.de/".to_string()))
         );
+    }
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+
+    #[test]
+    fn file_url_namespace_forms_refused() {
+        assert!(file_url_to_path("file:///??/UNC/host/share/x.html").is_none());
+        assert!(file_url_to_path("file:///Device/HarddiskVolume1/x").is_none());
+        assert!(file_url_to_path("file:///GlobalRoot/Device/x").is_none());
+        assert!(file_url_to_path("file:///tmp/x.html").is_some());
+    }
+
+    #[test]
+    fn dot_components_cannot_hide_a_namespace() {
+        // Dot components fold away BEFORE the namespace
+        // gate, so these name the same NT/device paths as
+        // their plain spellings and are refused the same.
+        assert!(file_url_to_path("file:///./??/UNC/host/share/x").is_none());
+        assert!(file_url_to_path("file:///x/../../Device/HarddiskVolume1/x").is_none());
+        assert!(file_url_to_path("file:///./Device/x").is_none());
+        assert!(file_url_to_path("file:///C:/a/../../Device/x").is_none());
+        // A `..` that stays inside the drive still resolves.
+        assert!(file_url_to_path("file:///C:/a/../ok.html").is_some());
+        assert!(file_url_to_path("file:///tmp/a/../ok.html").is_some());
+        // The typed single-separator spelling reaches the
+        // same gate through is_safe_local_path / parse_input.
+        assert!(!is_safe_local_path(Path::new(
+            r"\.\device\HarddiskVolume1\x"
+        )));
+        assert!(!is_safe_local_path(Path::new(r"\x\..\..\device\x")));
+        assert_eq!(parse_input(r"\.\device\HarddiskVolume1\x"), None);
+        // Ordinary dot-component paths stay safe.
+        assert!(is_safe_local_path(Path::new(r"C:\a\..\ok.html")));
+        assert!(is_safe_local_path(Path::new("../ok.html")));
+        assert!(is_safe_local_path(Path::new(r"\\?\C:\a\..\ok.html")));
+    }
+
+    #[test]
+    fn file_url_ads_and_trailing_tricks_refused() {
+        assert!(file_url_to_path("file:///C:/x.txt:stream").is_none());
+        assert!(file_url_to_path("file:///C:/secret.txt.").is_none());
+        assert!(file_url_to_path("file:///C:/secret.txt%20").is_none());
+        assert!(file_url_to_path("file:///C:/ok.html").is_some());
+    }
+
+    #[test]
+    fn external_protocol_rejects_controls() {
+        assert!(is_external_protocol("mailto:a@example.com"));
+        assert!(!is_external_protocol("mailto:a@example.com\u{7}"));
+        assert!(!is_external_protocol("tel:+1 23"));
+        assert!(!is_external_protocol("mailto:a\u{200b}@example.com"));
     }
 }

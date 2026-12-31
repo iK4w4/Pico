@@ -669,15 +669,19 @@ impl<B: DlBackend> Coordinator<B> {
             .any(|c| c.tab == tab && c.phase == CapturePhase::AwaitingCookies)
     }
 
-    /// Forget every capture record belonging to `tab`
-    /// (records are keyed by capture token; each record
-    /// carries its tab). The shell calls this when a tab
-    /// closes, so a record whose captured navigation's
-    /// finish will never arrive — or whose tab is simply
-    /// gone — does not sit in the map for the process
-    /// lifetime. Other tabs' records are untouched.
+    /// Forget `tab`'s LANDED capture records (records are
+    /// keyed by capture token; each record carries its
+    /// tab). The shell calls this when a tab closes. An
+    /// `AwaitingCookies` record is KEPT: its download was
+    /// accepted and must still land when the cookie answer
+    /// or timeout arrives — dropping it here silently
+    /// lost the download; `land` revalidates the tab fate
+    /// against the landing facts. Other tabs' records are
+    /// untouched.
     pub fn forget_tab(&mut self, tab: u64) {
-        self.captures.retain(|_, capture| capture.tab != tab);
+        self.captures.retain(|_, capture| {
+            capture.tab != tab || capture.phase == CapturePhase::AwaitingCookies
+        });
     }
 
     /// The current data shape, pulled fresh from the
@@ -1065,6 +1069,13 @@ impl<B: DlBackend> Coordinator<B> {
                 // and from a coordinator-created
                 // already-final record.)
                 let first_sight = prev.is_none() && !self.seen_ids.contains(&view.id);
+                // Undrained refinalize: Resume/Restart/
+                // Refresh cleared the seen mark, but the
+                // task re-finalized before any drain saw it
+                // active, so `prev` still shows the OLD final
+                // status. The cleared mark is the new-attempt
+                // signal — its final state is newly final.
+                let refinalized = prev.is_some() && !self.seen_ids.contains(&view.id);
                 match view.status {
                     TaskStatus::Complete => {
                         let was_active = prev.is_some_and(|p| {
@@ -1073,21 +1084,26 @@ impl<B: DlBackend> Coordinator<B> {
                                 TaskStatus::Queued | TaskStatus::Downloading | TaskStatus::Paused
                             )
                         });
-                        if (was_active || first_sight) && finished_pick.is_none() {
+                        // Newest by added_ms wins the notice,
+                        // never backend vec order.
+                        if (was_active || first_sight || refinalized)
+                            && finished_pick.is_none_or(|p| view.added_ms > p.added_ms)
+                        {
                             finished_pick = Some(view);
                         }
                     }
                     TaskStatus::Failed if !view.retry_pending => {
-                        let newly_final = match prev {
-                            Some(p) => {
-                                p.status != TaskStatus::Failed
-                                    || (p.retry_pending && !view.retry_pending)
-                            }
-                            None => first_sight,
-                        };
+                        let newly_final = refinalized
+                            || match prev {
+                                Some(p) => {
+                                    p.status != TaskStatus::Failed
+                                        || (p.retry_pending && !view.retry_pending)
+                                }
+                                None => first_sight,
+                            };
                         if newly_final {
                             self.unseen_failed_ids.insert(view.id);
-                            if failed_pick.is_none() {
+                            if failed_pick.is_none_or(|p| view.added_ms > p.added_ms) {
                                 failed_pick = Some(view);
                             }
                         }

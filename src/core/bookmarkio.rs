@@ -49,7 +49,12 @@ fn unescape_html(s: &str) -> String {
     while let Some(at) = rest.find('&') {
         out.push_str(&rest[..at]);
         rest = &rest[at..];
-        let Some(end) = rest.find(';').filter(|&e| e <= 12) else {
+        // Bounded window: a reference is at most 12 bytes,
+        // so searching the whole remainder per '&' made a
+        // crafted file quadratic. Byte scan is boundary-safe
+        // (';' is ASCII, never inside a multibyte char).
+        let window = &rest.as_bytes()[..rest.len().min(13)];
+        let Some(end) = window.iter().position(|&b| b == b';') else {
             out.push('&');
             rest = &rest[1..];
             continue;
@@ -143,7 +148,76 @@ pub fn import_bookmarks_html(html: &str) -> Vec<(String, String)> {
         let Some(tag_start) = tag_start else {
             break;
         };
-        let Some(tag_end_rel) = html[tag_start..].find('>') else {
+        // Quote-aware tag end: a '>' inside a quoted
+        // attribute value (TITLE="1 > 0") does not close
+        // the tag — the plain find('>') silently dropped
+        // such bookmarks on import. A quote only OPENS a
+        // value when it starts one: preceded by '=' with
+        // only spaces between (TITLE = "1 > 0"). An
+        // apostrophe inside an unquoted value
+        // (TITLE=don't) is text, not a quote opener —
+        // entering quote state on it swallowed the tag
+        // end and every following anchor until the next
+        // apostrophe in the file. A quote that never
+        // closes within a sane bound (twice the longest
+        // usable href) falls back to the first '>' inside
+        // it, so one malformed anchor cannot swallow the
+        // rest of the file either.
+        const MAX_QUOTED_VALUE: usize = 16 * 1024;
+        let tag_bytes = &html.as_bytes()[tag_start..];
+        let mut quote: Option<(u8, usize, Option<usize>)> = None;
+        let mut tag_end_rel: Option<usize> = None;
+        for (i, &b) in tag_bytes.iter().enumerate() {
+            match quote {
+                Some((q, start, first_gt)) => {
+                    if b == q {
+                        if i - start > MAX_QUOTED_VALUE {
+                            if let Some(gt) = first_gt {
+                                tag_end_rel = Some(gt);
+                                break;
+                            }
+                        }
+                        quote = None;
+                    } else if b == b'>' && first_gt.is_none() {
+                        quote = Some((q, start, Some(i)));
+                    } else if i - start > MAX_QUOTED_VALUE {
+                        if let Some(gt) = first_gt {
+                            tag_end_rel = Some(gt);
+                            break;
+                        }
+                    }
+                }
+                None if b == b'"' || b == b'\'' => {
+                    // Bounded lookback: an '=' buried under
+                    // more than a kilobyte of spaces is not
+                    // an attribute assignment worth honouring,
+                    // and an unbounded scan per quote would
+                    // let a crafted file go quadratic.
+                    let opens_value = tag_bytes[..i]
+                        .iter()
+                        .rev()
+                        .take(1024)
+                        .find(|&&p| !p.is_ascii_whitespace())
+                        .is_some_and(|&p| p == b'=');
+                    if opens_value {
+                        quote = Some((b, i, None));
+                    }
+                }
+                None if b == b'>' => {
+                    tag_end_rel = Some(i);
+                    break;
+                }
+                None => {}
+            }
+        }
+        if tag_end_rel.is_none() {
+            // EOF inside a quote: the first '>' it swallowed
+            // is the tag end, if it swallowed one.
+            if let Some((_, _, Some(gt))) = quote {
+                tag_end_rel = Some(gt);
+            }
+        }
+        let Some(tag_end_rel) = tag_end_rel else {
             break;
         };
         let tag = &html[tag_start..tag_start + tag_end_rel];
@@ -278,5 +352,47 @@ mod tests {
         assert_eq!(got.len(), 2);
         assert_eq!(got[0].0, "https://single.example/");
         assert_eq!(got[1].0, "https://bare.example/");
+    }
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+
+    #[test]
+    fn quoted_gt_in_attribute_does_not_drop_bookmark() {
+        let html = "<DL><p>\n<DT><A TITLE=\"1 > 0\" HREF=\"https://example.com/\">x</A>\n</DL>";
+        let got = import_bookmarks_html(html);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0, "https://example.com/");
+    }
+
+    #[test]
+    fn unquoted_apostrophe_does_not_swallow_following_anchors() {
+        // TITLE=don't: the apostrophe is inside an unquoted
+        // value, not a quote opener. Both anchors import.
+        let html = "<DL><p>\n\
+            <DT><A TITLE=don't HREF=\"https://one.example/\">one</A>\n\
+            <DT><A HREF=\"https://two.example/\">two</A>\n</DL>";
+        let got = import_bookmarks_html(html);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].0, "https://one.example/");
+        assert_eq!(got[1].0, "https://two.example/");
+        // A quoted value (spaces around '=' included) still
+        // shields its '>' from closing the tag.
+        let html = "<DL><p>\n\
+            <DT><A TITLE = '1 > 0' HREF=\"https://one.example/\">one</A>\n\
+            <DT><A HREF=\"https://two.example/\">two</A>\n</DL>";
+        let got = import_bookmarks_html(html);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].0, "https://one.example/");
+        assert_eq!(got[1].0, "https://two.example/");
+    }
+
+    #[test]
+    fn unescape_ampersand_flood_stays_literal() {
+        let s = "&".repeat(100_000);
+        assert_eq!(unescape_html(&s), s);
+        assert_eq!(unescape_html("a &amp; b &#8217;"), "a & b \u{2019}");
     }
 }

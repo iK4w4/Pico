@@ -85,6 +85,11 @@ const HEADER_TIMEOUT: Duration = Duration::from_secs(3);
 const HEAD_TOTAL_DEADLINE: Duration = Duration::from_secs(5);
 const KEEPALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Absolute keep-alive connection lifetime: the per-head
+/// deadlines reset every request, so without this a client
+/// sending one request per idle window holds a connection
+/// slot for MAX_REQUESTS_PER_CONNECTION idle windows.
+const MAX_CONNECTION_LIFETIME: Duration = Duration::from_secs(120);
 
 /// The tag injected into served HTML for root `root_id`: a
 /// `src` reference to the reload client served by this server
@@ -653,8 +658,11 @@ pub fn is_served_url(url: &str, port: u16) -> bool {
     if !scheme.eq_ignore_ascii_case("http") {
         return false;
     }
+    // Backslash ends the authority in WHATWG parsing:
+    // `http://evil.example\@127.0.0.1:<port>/r/x` connects
+    // to evil.example, so it must not classify as served.
     let auth_end = rest
-        .find(|c| ['/', '?', '#'].contains(&c))
+        .find(|c| ['/', '\\', '?', '#'].contains(&c))
         .unwrap_or(rest.len());
     let authority = &rest[..auth_end];
     let path = &rest[auth_end..];
@@ -1366,8 +1374,12 @@ fn handle_conn(
     let mut reader = BufReader::with_capacity(4096, read_half);
     let mut writer = stream;
     let mut served = 0usize;
+    let accepted_at = Instant::now();
 
     loop {
+        if accepted_at.elapsed() >= MAX_CONNECTION_LIFETIME {
+            return;
+        }
         // The first head gets the strict header timeout;
         // subsequent heads on a keep-alive connection get the
         // idle timeout. Both are bounded by a total deadline (L1).
@@ -1963,23 +1975,54 @@ fn is_sensitive_path_ctx(segments: &[String], root_context: &[String]) -> bool {
     // same contents (`credentials.json.bak`,
     // `wp-config.php.old`, `.npmrc~`): judge the name
     // with backup suffixes stripped, repeatedly.
-    let mut judged = lower.as_str();
+    fn strip_backup_suffixes(mut name: &str) -> &str {
+        loop {
+            let stripped = [".bak", ".old", ".orig", ".save", ".swp", ".tmp", "~"]
+                .iter()
+                .find_map(|suffix| name.strip_suffix(suffix));
+            match stripped {
+                Some(rest) if !rest.is_empty() => name = rest,
+                _ => return name,
+            }
+        }
+    }
+    let judged = strip_backup_suffixes(&lower);
+    if judged == ".env" || judged.starts_with(".env.") || DENIED_BASENAMES.contains(&judged) {
+        return true;
+    }
+    // SQLite sidecars of a denied database carry the
+    // same rows mid-transaction (`places.sqlite-wal`,
+    // `cookies.sqlite-journal`, ...). A backup suffix
+    // BEFORE the sidecar (`places.sqlite.bak-wal`) is
+    // the same store again, so sidecar and backup
+    // suffixes strip alternately until neither applies.
+    let mut sqlite_base = judged;
     loop {
-        let stripped = [".bak", ".old", ".orig", ".save", ".swp", ".tmp", "~"]
+        let stripped = ["-wal", "-shm", "-journal"]
             .iter()
-            .find_map(|suffix| judged.strip_suffix(suffix));
+            .find_map(|suffix| sqlite_base.strip_suffix(suffix))
+            .map(strip_backup_suffixes);
         match stripped {
-            Some(rest) if !rest.is_empty() => judged = rest,
+            Some(rest) if !rest.is_empty() && rest != sqlite_base => sqlite_base = rest,
             _ => break,
         }
     }
-    if judged == ".env" || judged.starts_with(".env.") || DENIED_BASENAMES.contains(&judged) {
+    if DENIED_BASENAMES.contains(&sqlite_base) {
+        return true;
+    }
+    // Firefox session backups hold the same open-tab /
+    // session history as the denied sessionstore file.
+    if root_context
+        .iter()
+        .chain(segments[..segments.len() - 1].iter())
+        .any(|seg| seg.eq_ignore_ascii_case("sessionstore-backups"))
+    {
         return true;
     }
     // Chromium journal siblings of the login store carry
     // the same rows mid-transaction.
     if matches!(
-        lower.as_str(),
+        judged,
         "login data-journal" | "login data for account-journal"
     ) {
         return true;
@@ -1996,8 +2039,12 @@ fn is_sensitive_path_ctx(segments: &[String], root_context: &[String]) -> bool {
     let parent = ancestors.last().map(|s| s.as_str());
     // Chromium cookie store (`<Profile>/Network/Cookies`):
     // denied in profile context, allowed as a project's
-    // own extensionless `Cookies` file elsewhere.
-    if matches!(lower.as_str(), "cookies" | "cookies-journal")
+    // own extensionless `Cookies` file elsewhere. Its
+    // SQLite sidecars (`Cookies-wal`/`-shm`/`-journal`,
+    // backup suffix before the sidecar included) carry
+    // the same rows and judge by the same base name;
+    // `cookies.txt` is a different name and still serves.
+    if sqlite_base == "cookies"
         && (parent.is_some_and(|p| p.eq_ignore_ascii_case("Network"))
             || ancestors.iter().any(|seg| {
                 [
@@ -2017,7 +2064,7 @@ fn is_sensitive_path_ctx(segments: &[String], root_context: &[String]) -> bool {
     // GitHub CLI token file (`~/.config/gh/hosts.yml`
     // holds the OAuth token): denied under a `gh`
     // parent, allowed elsewhere.
-    if lower == "hosts.yml" && parent.is_some_and(|p| p.eq_ignore_ascii_case("gh")) {
+    if judged == "hosts.yml" && parent.is_some_and(|p| p.eq_ignore_ascii_case("gh")) {
         return true;
     }
     // Pico's own data files under their working names:
@@ -2059,7 +2106,10 @@ fn is_sensitive_path_ctx(segments: &[String], root_context: &[String]) -> bool {
     {
         return true;
     }
-    match lower.rsplit_once('.') {
+    // Extension judged on the backup-stripped name:
+    // `backup.pem.bak` / `vault.kdbx~` carry the same
+    // contents as the denied original.
+    match judged.rsplit_once('.') {
         Some((_, ext)) => DENIED_EXTS.contains(&ext),
         None => false,
     }
@@ -2740,6 +2790,42 @@ mod tests {
     }
 
     #[test]
+    fn sensitive_backup_sidecar_and_session_backup_forms_denied() {
+        for denied in [
+            "backup.pem.bak",
+            "vault.kdbx~",
+            "prod.env.old",
+            "Network/Cookies.bak",
+            "gh/hosts.yml.bak",
+            "Firefox/Profiles/x/places.sqlite-wal",
+            "Firefox/Profiles/x/cookies.sqlite-journal",
+            // Backup suffix before the sidecar is the
+            // same store (`places.sqlite.bak-wal`).
+            "Firefox/Profiles/x/places.sqlite.bak-wal",
+            "Firefox/Profiles/x/places.sqlite.old-shm",
+            "Firefox/Profiles/x/cookies.sqlite.bak-journal",
+            // Chromium cookie-store sidecars in context.
+            "Default/Network/Cookies-wal",
+            "Default/Network/Cookies-shm",
+            "Default/Network/Cookies-journal",
+            "Default/Network/Cookies.bak-wal",
+            "Firefox/Profiles/x/sessionstore-backups/recovery.jsonlz4",
+            "Firefox/Profiles/x/sessionstore-backups/previous.jsonlz4",
+        ] {
+            assert!(is_sensitive_path(&segs(denied)), "denied: {denied}");
+        }
+        assert!(!is_sensitive_path(&segs("site/notes.txt.bak")));
+        assert!(!is_sensitive_path(&segs("site/cookies.txt")));
+        assert!(!is_sensitive_path(&segs("site/notes.txt")));
+        assert!(!is_sensitive_path(&segs("site/notes.bak-wal")));
+        // Context-bound: the same sidecar name outside a
+        // profile/Network context, and a plain text file
+        // inside one, still serve.
+        assert!(!is_sensitive_path(&segs("site/Cookies-wal")));
+        assert!(!is_sensitive_path(&segs("Default/Network/cookies.txt")));
+    }
+
+    #[test]
     fn sensitive_deny_list_covers_credential_stores() {
         for denied in [
             ".ssh/id_rsa",
@@ -2843,6 +2929,15 @@ mod tests {
         assert!(!validate_host_header("localhost.:9999", 8080));
         assert!(!validate_host_header("evil.example.:8080", 8080));
         assert!(validate_host_header("localhost:8080", 8080));
+    }
+
+    #[test]
+    fn served_url_backslash_authority_is_remote() {
+        assert!(!is_served_url(
+            r"http://evil.example\@127.0.0.1:8080/r/1/x",
+            8080
+        ));
+        assert!(is_served_url("http://127.0.0.1:8080/r/1/x", 8080));
     }
 
     fn temp_root(tag: &str) -> PathBuf {

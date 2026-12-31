@@ -11756,6 +11756,22 @@ impl App {
     // -- command processing ------------------------------------------------
 
     fn on_chrome_cmd(&mut self, raw: &str, control_flow: &mut ControlFlow) {
+        // Entry cap, before any verb parse (the dl/nav/tab
+        // prefilters and the shell-notice JSON reads below
+        // all parse the body): no legitimate chrome body
+        // exceeds it — dl/nav/tab bodies cap at 8 KiB in
+        // their own parsers and the command parser's own
+        // cap is this same 64 KiB — so nothing real is
+        // lost, and an oversize body is refused on length
+        // alone. The log line carries the length only,
+        // never the body.
+        if raw.len() > pico_core::core::ipc::MAX_COMMAND_BODY_BYTES {
+            log::info(&format!(
+                "ipc: rejected oversize chrome command ({} bytes)",
+                raw.len()
+            ));
+            return;
+        }
         // Route them to the coordinator before the command
         // parser sees the body; the dl handler applies the
         // envelope dedupe itself.

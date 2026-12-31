@@ -3,6 +3,28 @@
 All notable changes to Pico are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## What's different since 0.45.3
+
+### Changed
+
+- **External links are stricter** — mail and phone links containing spaces or invisible characters are refused instead of being handed to Windows.
+
+### Fixed
+
+- **Update swap and rollback cannot strand you** — copy fallbacks go through a synced temporary file, a failed restore keeps the update record pending for the next launch, attempt counting rolls back even when its record cannot be written, and temporary names never overwrite your own files.
+- **Download restart, retry and refresh respect pause** — a pause or shutdown during restart preparation is no longer overridden, queued state is saved, and a retired run always hands its slot to the next download.
+- **Download records keep their progress** — finalizing journals the real final name with its saved progress, completed segments survive a reload, and failed records keep their place in the registry when a partial file cannot be removed.
+- **Download claims and cookies stay exact** — stale claims can be reaped safely, heartbeats re-verify ownership, cookie paths ignore query slashes, and look-alike authorities are refused.
+- **Local server denies more spellings** — backup and database sidecar forms of credential stores are denied, session backups are never served, backslash spellings cannot pose as local addresses, and idle keep-alive connections are capped.
+- **Shield lists cannot be poisoned by a stub** — list files are created without following planted links, and a cached list of only cosmetic rules no longer counts as complete.
+- **Secrets stay out of the log** — credential-shaped addresses in every separator spelling are screened from navigation, session and Shield reports, and Copy Clean Link strips credentials and trackers even from malformed addresses.
+- **Local file paths are judged as opened** — namespace, alternate-stream, trailing dot and dot-segment spellings of local paths are refused, and a non-Unicode file name is refused instead of opening a look-alike file.
+- **History and state survive peers and crashes** — entries another window added are kept, clearing history also clears peer additions, oversized state sheds optional lists instead of refusing to save, and a valid replacement state is loaded instead of quarantined.
+- **Migration never deletes the only copy** — a recoverable state temporary beside a damaged or older main file keeps the source folder in place.
+- **Bookmark import is forgiving and fast** — quoted attributes containing angle brackets import correctly, an apostrophe in an unquoted title no longer swallows following bookmarks, and entity decoding no longer slows down on large files.
+- **Chrome commands are size-capped** — oversized page-forged command bodies are refused before parsing, in every command family.
+- **Download notices land once** — a download waiting on cookies survives its tab closing, and finished-download notices pick the newest record exactly once.
+
 ## What's different since 0.45.2
 
 ### Changed

@@ -408,6 +408,9 @@ pub fn looks_like_tab_body(body: &str) -> bool {
 /// without parsing (closed words only — the value comes
 /// from the table or is `unknown`).
 pub fn action_label(body: &str) -> &'static str {
+    if body.len() > MAX_TAB_BODY_BYTES {
+        return "unknown";
+    }
     #[derive(Deserialize)]
     struct Label {
         action: Option<String>,

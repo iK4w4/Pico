@@ -317,8 +317,19 @@ pub fn clean_link(url: &str) -> String {
     if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
         return url.to_string();
     }
+    // Extra separators after `://` are separators too
+    // (WHATWG): `https:////user:pass@example.com/` is
+    // credentialed to the webview, so the authority scan
+    // starts after them — the plain scan saw an empty
+    // authority and returned the link uncleaned.
+    let rest = rest.trim_start_matches(['/', '\\']);
+    // Backslash ends the authority too: WHATWG parsing
+    // treats `https://example.com\@evil.example/` as host
+    // example.com with path `/@evil.example/`, so scanning
+    // past the `\` for `@` would rewrite the copied link
+    // onto the attacker's host.
     let auth_len = rest
-        .find(|c| ['/', '?', '#'].contains(&c))
+        .find(|c| ['/', '\\', '?', '#'].contains(&c))
         .unwrap_or(rest.len());
     let (authority, tail) = rest.split_at(auth_len);
     if authority.is_empty() {
@@ -1008,6 +1019,22 @@ mod tests {
         assert_eq!(
             clean_link("https://user:pass@example.com/a?x=1"),
             "https://example.com/a?x=1"
+        );
+        // Extra separators after `://` do not hide the
+        // authority: credentials and trackers still go.
+        assert_eq!(
+            clean_link("https:////user:pass@example.com/?utm_source=x"),
+            "https://example.com/"
+        );
+        assert_eq!(
+            clean_link(r"https://\\user:pass@example.com/?utm_source=x"),
+            "https://example.com/"
+        );
+        // Backslash ends the authority (WHATWG): the @ is
+        // in the path, the host stays example.com.
+        assert_eq!(
+            clean_link(r"https://example.com\@evil.example/"),
+            r"https://example.com\@evil.example/"
         );
         // Case and percent-escapes do not hide a tracker.
         assert_eq!(

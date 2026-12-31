@@ -1356,13 +1356,16 @@ fn forget_tab_drops_only_that_tabs_captures() {
 
     coord.forget_tab(42);
 
+    // An AwaitingCookies capture SURVIVES forget_tab: the
+    // accepted download must still land when its cookie
+    // answer arrives, even though the tab closed.
     assert!(
-        !coord.has_pending_capture(42),
-        "the forgotten tab's capture is gone"
+        coord.has_pending_capture(42),
+        "the awaiting capture is kept so the download can land"
     );
     assert!(
-        !coord.navigation_finished(42, FILE),
-        "no record remains to swallow the forgotten tab's finish"
+        coord.navigation_finished(42, FILE),
+        "its finish is still swallowed once"
     );
     assert!(
         coord.has_pending_capture(43),

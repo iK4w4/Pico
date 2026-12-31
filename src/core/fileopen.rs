@@ -56,9 +56,16 @@ pub fn resolve_open_target(path: &Path) -> Result<ResolvedOpen, OpenResolveError
     let (folder, rel) = if canonical.is_dir() {
         (canonical, "index.html".to_string())
     } else if let Some(parent) = canonical.parent() {
-        let name = canonical
-            .file_name()
-            .map_or_default(|n| n.to_string_lossy().into_owned());
+        // Never lossy-convert the name: a non-Unicode name
+        // would reconstruct a DIFFERENT file (the sibling
+        // literally named with replacement characters).
+        // Refuse honestly instead of serving the wrong file.
+        let name = match canonical.file_name() {
+            Some(n) => n.to_str().map(str::to_owned).ok_or_else(|| {
+                OpenResolveError::CannotResolve("non-Unicode file name".to_string())
+            })?,
+            None => String::new(),
+        };
         (parent.to_path_buf(), name)
     } else {
         return Err(OpenResolveError::NoParent);

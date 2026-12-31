@@ -393,7 +393,13 @@ fn allowed_command_keys(t: &str) -> Option<&'static [&'static str]> {
 pub fn url_has_userinfo(url: &str) -> bool {
     match url.split_once("://") {
         Some((_, rest)) => {
-            let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+            // WHATWG special-scheme parsing treats extra
+            // slashes/backslashes after "://" as separators
+            // too: https:////user:pass@host/ is credentialed
+            // to the webview, so it must read credentialed
+            // here (the plain split saw an empty authority).
+            let rest = rest.trim_start_matches(['/', '\\']);
+            let authority = rest.split(['/', '?', '#', '\\']).next().unwrap_or_default();
             authority.contains('@')
         }
         None => false,
@@ -1086,9 +1092,12 @@ pub fn parse_shield_prune(body: &str) -> Option<Vec<PruneItem>> {
         // redactor's stated law that no log line carries
         // userinfo. An item whose path is a URL with userinfo
         // is dropped whole.
-        let has_url_userinfo = path
-            .split_once("://")
-            .is_some_and(|(_, rest)| rest.split('/').next().unwrap_or(rest).contains('@'));
+        // Reuse the navigation guard's own check: the
+        // hand-split version missed the extra-separator
+        // spellings (`https:////user:pass@host/`) that
+        // `url_has_userinfo` was fixed for, and the
+        // credential-shaped head below stops at `https:`.
+        let has_url_userinfo = url_has_userinfo(&path);
         // The `://` check above misses CREDENTIAL-SHAPED
         // HEADS with no scheme —
         // `user:pass@evil.example`, `//user:pass@…`,
@@ -1106,7 +1115,34 @@ pub fn parse_shield_prune(body: &str) -> Option<Vec<PruneItem>> {
             .split(['/', '\\'])
             .next()
             .unwrap_or_default();
-        let has_credential_head = head.contains('@');
+        // The head check above stops at the scheme colon:
+        // `https:\\user:pass@example.com/x` (backslashes
+        // where `url_has_userinfo` expects `://`) has head
+        // `https:` and slipped through. Strip a leading
+        // `scheme:` prefix, trim separators, and run the
+        // same head-@ check on the remainder.
+        let after_scheme = match path.split_once(':') {
+            Some((scheme, rest))
+                if !scheme.is_empty()
+                    && scheme.len() <= 32
+                    && scheme
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphabetic())
+                    && scheme
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) =>
+            {
+                rest
+            }
+            _ => path.as_str(),
+        };
+        let scheme_head = after_scheme
+            .trim_start_matches(['/', '\\'])
+            .split(['/', '\\'])
+            .next()
+            .unwrap_or_default();
+        let has_credential_head = head.contains('@') || scheme_head.contains('@');
         if item.n == 0
             || path.is_empty()
             || path.len() > 256
@@ -1182,6 +1218,14 @@ pub const NAV_OBSERVER_SCRIPT: &str = r#"
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shield_prune_drops_extra_separator_credential_url() {
+        let body = r#"{"kind":"shield_prune","items":[{"p":"https:////user:pass@example.com/x","n":1},{"p":"navigator.userAgent","n":2}]}"#;
+        let items = parse_shield_prune(body).expect("parses");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].path, "navigator.userAgent");
+    }
 
     #[test]
     fn ctx_pick_parses_for_every_whitelisted_id() {
@@ -1291,5 +1335,54 @@ mod tests {
         assert_eq!(parse_paint_ack("paintack"), None);
         // The pre-filter does not claim sibling kinds.
         assert!(!looks_like_paint_ack(r#"{"kind":"lite_chosen"}"#));
+    }
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+
+    #[test]
+    fn shield_prune_drops_backslash_scheme_credential_url() {
+        // `https:\\user:pass@...` evades url_has_userinfo
+        // (no `://`) and the plain head check (head is
+        // `https:`); the scheme-stripped head check drops
+        // it, and its separator variants, whole.
+        for p in [
+            r"https:\\user:pass@example.com/x",
+            r"https:\user:pass@example.com/x",
+            "https:user:pass@example.com/x",
+            r"https:/\user:pass@example.com/x",
+        ] {
+            let body = format!(
+                r#"{{"kind":"shield_prune","items":[{{"p":{},"n":1}},{{"p":"navigator.userAgent","n":2}}]}}"#,
+                serde_json::to_string(p).expect("json string")
+            );
+            let items = parse_shield_prune(&body).expect("parses");
+            assert_eq!(items.len(), 1, "{p} dropped");
+            assert_eq!(items[0].path, "navigator.userAgent");
+        }
+    }
+
+    #[test]
+    fn chrome_body_cap_covers_every_legitimate_body() {
+        // The on_chrome_cmd entry cap is this 64 KiB: the
+        // command parser's own cap, with the dl/nav/tab
+        // bodies it also routes capped well under it, so
+        // the entry refusal loses no legitimate body.
+        assert_eq!(MAX_COMMAND_BODY_BYTES, 64 * 1024);
+        const _: () = assert!(crate::core::dlcmd::MAX_DL_BODY_BYTES <= MAX_COMMAND_BODY_BYTES);
+        const _: () = assert!(crate::core::navcmd::MAX_NAV_BODY_BYTES <= MAX_COMMAND_BODY_BYTES);
+        const _: () = assert!(crate::core::tabcmd::MAX_TAB_BODY_BYTES <= MAX_COMMAND_BODY_BYTES);
+        let oversize = "x".repeat(MAX_COMMAND_BODY_BYTES + 1);
+        assert!(parse_command(&oversize).is_err());
+    }
+
+    #[test]
+    fn userinfo_extra_separator_forms_detected() {
+        assert!(url_has_userinfo("https:////user:pass@example.com/"));
+        assert!(url_has_userinfo("https://user:pass@example.com/"));
+        assert!(!url_has_userinfo("https://example.com/path@x"));
+        assert!(!url_has_userinfo("https://example.com/"));
     }
 }

@@ -260,6 +260,15 @@ struct TaskRuntime {
     retry_restart: bool,
     /// A `refresh_link` probe is in flight for this task.
     refreshing: bool,
+    /// A restart / auto-retry / refresh window parked this
+    /// task as Paused only to keep it non-schedulable while
+    /// the `.part` removal + persist finish outside the
+    /// lock, and intends to flip it back to Queued. A user
+    /// pause (or shutdown) in that window clears the flag,
+    /// so the flip cannot override the pause: the Paused
+    /// status alone cannot tell a window park from a real
+    /// user park.
+    pending_queue: bool,
     /// Cross-process ownership: true when another live
     /// process holds this task's claim. A foreign task is
     /// visible (views/snapshot) but every mutating verb and
@@ -488,6 +497,7 @@ impl DownloadManager {
                     // needs no fresh fsync. Only progress
                     // past this watermark must sync first.
                     synced_downloaded: live_downloaded,
+                    pending_queue: false,
                 },
             );
             if !foreign {
@@ -733,6 +743,7 @@ impl DownloadManager {
                 refreshing: false,
                 foreign: false,
                 synced_downloaded: 0,
+                pending_queue: false,
             },
         );
         inner.order.push(id);
@@ -763,6 +774,15 @@ impl DownloadManager {
         // the record must reload as itself instead of being
         // quarantined for a non-downloadable URL. The name
         // and host below still derive from the original.
+        // Mirror `add`'s cap: an overlong downloadable
+        // URL persisted intact can exceed the task-file
+        // loader cap and quarantine the record. (A
+        // non-downloadable URI stores only its redacted
+        // scheme+host, however long the original was.)
+        if is_downloadable_url(url) && url.chars().count() > MAX_TASK_URL_CHARS {
+            crate::log::info("download rejected record refused: URL too long");
+            return None;
+        }
         let stored_url = if is_downloadable_url(url) {
             url.to_string()
         } else {
@@ -871,6 +891,7 @@ impl DownloadManager {
                 refreshing: false,
                 foreign: false,
                 synced_downloaded: 0,
+                pending_queue: false,
             },
         );
         inner.order.push(id);
@@ -909,36 +930,53 @@ impl DownloadManager {
             // the heartbeat can flip ownership between a
             // separate check and the mutation.
             if let Some(rt) = inner.tasks.get_mut(&id).filter(|rt| !rt.foreign) {
-                match rt.state.status {
-                    TaskStatus::Queued => {
-                        rt.state.status = TaskStatus::Paused;
-                        park_now = Some(rt.state.clone());
-                    }
-                    TaskStatus::Downloading => {
-                        rt.gate.invalidate();
-                        rt.live_gen.store(rt.gate.current(), Ordering::SeqCst);
-                        rt.control = Control::Pause;
-                        if let Some(planner) = rt.live_planner.take() {
-                            lock(&planner).sync_into(&mut rt.state);
+                if rt.pending_queue && matches!(rt.state.status, TaskStatus::Paused) {
+                    // A restart / retry / refresh window
+                    // parked the task Paused only while it
+                    // finishes outside the lock and means to
+                    // flip it Queued. This pause is the
+                    // user's word over that flip: clear the
+                    // flag the flip requires and park for
+                    // real.
+                    rt.pending_queue = false;
+                    rt.control = Control::Pause;
+                    park_now = Some(rt.state.clone());
+                } else {
+                    // Any other pause also retires a stale
+                    // window flag, so it can never flip a
+                    // later Paused park back to Queued.
+                    rt.pending_queue = false;
+                    match rt.state.status {
+                        TaskStatus::Queued => {
+                            rt.state.status = TaskStatus::Paused;
+                            park_now = Some(rt.state.clone());
                         }
-                        rt.state.status = TaskStatus::Paused;
-                        rt.live_downloaded = rt.state.downloaded();
-                        park_now = Some(rt.state.clone());
+                        TaskStatus::Downloading => {
+                            rt.gate.invalidate();
+                            rt.live_gen.store(rt.gate.current(), Ordering::SeqCst);
+                            rt.control = Control::Pause;
+                            if let Some(planner) = rt.live_planner.take() {
+                                lock(&planner).sync_into(&mut rt.state);
+                            }
+                            rt.state.status = TaskStatus::Paused;
+                            rt.live_downloaded = rt.state.downloaded();
+                            park_now = Some(rt.state.clone());
+                        }
+                        // A Failed task with a pending
+                        // auto-retry can be paused too — the retry
+                        // is cancelled and the row shows as Paused,
+                        // not Failed (its error is cleared with the
+                        // retry). A Failed task WITHOUT a pending
+                        // retry keeps the existing no-op.
+                        TaskStatus::Failed if rt.retry_not_before != 0 => {
+                            set_runtime_retry(rt, 0, false);
+                            rt.state.status = TaskStatus::Paused;
+                            rt.state.error = None;
+                            rt.state.error_hint = None;
+                            park_now = Some(rt.state.clone());
+                        }
+                        _ => {}
                     }
-                    // A Failed task with a pending
-                    // auto-retry can be paused too — the retry
-                    // is cancelled and the row shows as Paused,
-                    // not Failed (its error is cleared with the
-                    // retry). A Failed task WITHOUT a pending
-                    // retry keeps the existing no-op.
-                    TaskStatus::Failed if rt.retry_not_before != 0 => {
-                        set_runtime_retry(rt, 0, false);
-                        rt.state.status = TaskStatus::Paused;
-                        rt.state.error = None;
-                        rt.state.error_hint = None;
-                        park_now = Some(rt.state.clone());
-                    }
-                    _ => {}
                 }
             }
         }
@@ -979,6 +1017,7 @@ impl DownloadManager {
                     )
                 {
                     set_runtime_retry(rt, 0, false);
+                    rt.pending_queue = false;
                     rt.live_downloaded = rt.state.downloaded();
                     reconciled = Some(rt.state.clone());
                 } else if matches!(rt.state.status, TaskStatus::Paused | TaskStatus::Failed)
@@ -998,6 +1037,7 @@ impl DownloadManager {
                     rt.state.error_hint = None;
                     rt.state.auto_retries = 0;
                     set_runtime_retry(rt, 0, false);
+                    rt.pending_queue = false;
                     rt.control = Control::Run;
                     queued = Some(rt.state.clone());
                 }
@@ -1060,7 +1100,12 @@ impl DownloadManager {
                     rt.state.etag = None;
                     rt.state.last_modified = None;
                     rt.state.sha256 = None;
-                    rt.state.status = TaskStatus::Queued;
+                    // Non-schedulable until the old .part
+                    // is removed and the reset persisted:
+                    // Queued here let a concurrent
+                    // schedule() start the new run, whose
+                    // part the removal below then deleted.
+                    rt.state.status = TaskStatus::Paused;
                     rt.state.error = None;
                     rt.state.error_hint = None;
                     rt.state.auto_retries = 0;
@@ -1068,6 +1113,7 @@ impl DownloadManager {
                     rt.live_downloaded = 0;
                     rt.synced_downloaded = 0;
                     rt.live_planner = None;
+                    rt.pending_queue = true;
                     rt.control = Control::Run;
                     work = Some((rt.state.clone(), part));
                 }
@@ -1077,6 +1123,10 @@ impl DownloadManager {
             let state_dir = lock(&self.shared.inner).state_dir.clone();
             remove_part_file(&state_dir, &part);
             persist_task(&self.shared, &state);
+            // Flip to Queued only if the window flag
+            // survived: a user pause (or shutdown) in the
+            // window cleared it and must not be overridden.
+            flip_pending_queue(&self.shared, id, state.progress_epoch);
             log_host(&self.shared, id, "download restarted");
             bump_and_notify(&self.shared);
             schedule(&self.shared);
@@ -1700,6 +1750,15 @@ impl DownloadManager {
                     continue;
                 }
                 owned_claims.push((rt.state.id, rt.state.file_name.clone()));
+                if rt.pending_queue {
+                    // A window park must not flip back to
+                    // Queued after the shutdown snapshot:
+                    // clear its flag and park the control.
+                    // (The flip also refuses while
+                    // `shutting_down` is set.)
+                    rt.pending_queue = false;
+                    rt.control = Control::Pause;
+                }
                 if matches!(rt.state.status, TaskStatus::Downloading) {
                     rt.control = Control::Pause;
                     // Invalidate the run
@@ -1981,7 +2040,14 @@ fn unregister_orphan_part(state_dir: &Path, part_name: &str) {
 /// every path that deletes a part goes through here, so the
 /// registry never vouches for a file Pico already removed.
 fn remove_part_file(state_dir: &Path, part: &Path) {
-    let _ = std::fs::remove_file(part);
+    match std::fs::remove_file(part) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        // Removal failed (locked by another process): keep
+        // the registry entry, or the leftover part becomes
+        // permanently untracked and unsweepable.
+        Err(_) => return,
+    }
     if let Some(name) = part.file_name().and_then(|n| n.to_str()) {
         unregister_orphan_part(state_dir, name);
     }
@@ -2189,13 +2255,17 @@ fn try_claim(state_dir: &Path, path: &Path, token: &str, id: u64, name: &str) ->
             let _ = std::fs::write(path, claim_content(token, now, id, name));
             true
         }
-        Some(info) if info.token == token => {
+        Some(info) if info.token == token && !heartbeat_stale(info.heartbeat_ms, now) => {
             // Our process holds this claim for a DIFFERENT
             // task — the same-process same-name race: two
             // concurrent adds both saw the name free, and
             // the token alone would let both succeed and
             // share one `.part`. Refuse; the caller dedupes
-            // to the next candidate name.
+            // to the next candidate name. A STALE same-token
+            // claim is not a live sibling: it is a leftover
+            // (cancelled task, heartbeat race) and falls
+            // through to the guarded stale-reap below
+            // instead of blocking the name forever.
             false
         }
         Some(info) if !heartbeat_stale(info.heartbeat_ms, now) => false,
@@ -2435,7 +2505,24 @@ fn claim_heartbeat_beat(shared: &Arc<Shared>) {
                     let due = !matches!(status, TaskStatus::Complete)
                         || info.heartbeat_ms > now.saturating_add(CLAIM_CLOCK_SKEW_MS)
                         || now.saturating_sub(info.heartbeat_ms) > CLAIM_STALE_MS / 2;
-                    if due {
+                    // Re-verify the task still exists and
+                    // owns this claim before writing: the
+                    // snapshot is a second old, and a cancel
+                    // in between released the claim on
+                    // purpose — fs::write would resurrect
+                    // it, and a same-token/different-id name
+                    // claim then blocks dedupe. (The None
+                    // arm below already re-verifies.)
+                    let still_ours = {
+                        let inner = lock(&shared.inner);
+                        inner.tasks.get(id).is_some_and(|rt| {
+                            !rt.foreign
+                                && (!is_name_claim
+                                    || (rt.state.file_name == *name
+                                        && !matches!(rt.state.status, TaskStatus::Complete)))
+                        })
+                    };
+                    if due && still_ours {
                         let _ = std::fs::write(
                             &path,
                             claim_content(&shared.process_token, now, *id, name),
@@ -3019,6 +3106,110 @@ fn run_current(shared: &Arc<Shared>, id: u64, tok: u64) -> bool {
 }
 
 /// Called after every mutation and at every supervisor exit.
+/// Finish a restart / auto-retry / refresh window: flip
+/// its Paused park back to Queued and persist the Queued
+/// record (the window persisted Paused, so without this a
+/// crash in the flip's wake leaves the task parked with
+/// no sign it meant to run). The flip requires the
+/// window's `pending_queue` flag to have survived — a
+/// user pause or shutdown in the window clears it — and
+/// refuses once shutdown has begun. A newer window (a
+/// different progress epoch) owns the flag now, so an
+/// epoch mismatch touches nothing. Returns the persisted
+/// Queued state, or `None` when the flip did not land.
+fn flip_pending_queue(shared: &Arc<Shared>, id: u64, epoch: u64) -> Option<TaskState> {
+    let queued = {
+        let mut inner = lock(&shared.inner);
+        match inner.tasks.get_mut(&id) {
+            Some(rt) if rt.state.progress_epoch == epoch => {
+                let was_pending = rt.pending_queue;
+                rt.pending_queue = false;
+                if was_pending
+                    && !rt.foreign
+                    && rt.control == Control::Run
+                    && matches!(rt.state.status, TaskStatus::Paused)
+                    && !shared.shutting_down.load(Ordering::SeqCst)
+                {
+                    rt.state.status = TaskStatus::Queued;
+                    Some(rt.state.clone())
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    };
+    if let Some(state) = &queued {
+        persist_task(shared, state);
+    }
+    queued
+}
+
+/// Journal the actual final name into the surviving
+/// record after the finalize rename (see
+/// `finalize_complete`). The `.part` is gone — renamed —
+/// and its bytes were fsynced before the rename, so the
+/// sync watermark rises to the downloaded count inside
+/// the same lock hold: without that, `persist_task`
+/// would try to fsync the vanished `.part`, fail, and
+/// cap the journaled record's progress to nothing. A
+/// foreign task is not ours to mutate: its name (and
+/// watermark) stand, and nothing is journaled.
+fn journal_final_name(
+    shared: &Arc<Shared>,
+    id: u64,
+    final_name: &str,
+    downloaded: u64,
+) -> Option<TaskState> {
+    let mut inner = lock(&shared.inner);
+    match inner.tasks.get_mut(&id) {
+        Some(rt) if !rt.foreign => {
+            rt.synced_downloaded = rt
+                .synced_downloaded
+                .max(downloaded)
+                .max(rt.state.downloaded());
+            rt.state.file_name = final_name.to_string();
+            Some(rt.state.clone())
+        }
+        _ => None,
+    }
+}
+
+/// The supervisor's in-lock gate recheck before it writes
+/// its starting state: `apply` runs only while this run
+/// is still current and owned. When the recheck fails —
+/// a pause/cancel retired the run, ownership flipped, or
+/// the task vanished in the lock gap — the bare return
+/// this replaces stranded the scheduler: the slot this
+/// run held freed with nothing re-running `schedule`, so
+/// Queued tasks behind it never started. The flag is set
+/// inside the lock, the lock drops, and only then does
+/// `schedule` run (never inside the lock). Returns true
+/// when the caller may proceed.
+fn gate_recheck_apply(
+    shared: &Arc<Shared>,
+    id: u64,
+    tok: u64,
+    state: &mut TaskState,
+    apply: impl FnOnce(&mut TaskRuntime, &mut TaskState),
+) -> bool {
+    let mut stranded = false;
+    {
+        let mut inner = lock(&shared.inner);
+        match inner.tasks.get_mut(&id) {
+            Some(rt) if rt.gate.accepts(tok) && !rt.foreign => {
+                apply(rt, state);
+            }
+            _ => stranded = true,
+        }
+    }
+    if stranded {
+        schedule(shared);
+        return false;
+    }
+    true
+}
+
 fn schedule(shared: &Arc<Shared>) {
     loop {
         let mut to_spawn: Vec<(u64, u64)> = Vec::new();
@@ -3046,6 +3237,7 @@ fn schedule(shared: &Arc<Shared>) {
                     if !rt.foreign && matches!(rt.state.status, TaskStatus::Queued) {
                         rt.state.status = TaskStatus::Downloading;
                         rt.state.error = None;
+                        rt.pending_queue = false;
                         rt.control = Control::Run;
                         rt.speed.reset();
                         rt.live_downloaded = rt.state.downloaded();
@@ -3467,10 +3659,13 @@ fn promote_retry(shared: &Arc<Shared>, id: u64, expected: u32) {
                 } else {
                     None
                 };
-                rt.state.status = TaskStatus::Queued;
+                // Non-schedulable until part removal +
+                // persist finish (see restart).
+                rt.state.status = TaskStatus::Paused;
                 rt.state.error = None;
                 set_runtime_retry(rt, 0, false);
                 rt.live_downloaded = rt.state.downloaded();
+                rt.pending_queue = true;
                 rt.control = Control::Run;
                 work = Some((rt.state.clone(), part));
             }
@@ -3484,6 +3679,7 @@ fn promote_retry(shared: &Arc<Shared>, id: u64, expected: u32) {
         remove_part_file(&state_dir, &part);
     }
     persist_task(shared, &state);
+    flip_pending_queue(shared, id, state.progress_epoch);
     log_host(shared, id, "download auto-retry queued");
     bump_and_notify(shared);
     schedule(shared);
@@ -3594,7 +3790,9 @@ fn refresh_link_thread(
                 } else {
                     None
                 };
-                rt.state.status = TaskStatus::Queued;
+                // Non-schedulable until part removal +
+                // persist finish (see restart).
+                rt.state.status = TaskStatus::Paused;
                 rt.state.error = None;
                 rt.state.error_hint = None;
                 rt.state.auto_retries = 0;
@@ -3602,6 +3800,7 @@ fn refresh_link_thread(
                 set_runtime_retry(rt, 0, false);
                 rt.refreshing = false;
                 rt.live_downloaded = rt.state.downloaded();
+                rt.pending_queue = true;
                 rt.control = Control::Run;
                 work = Some((rt.state.clone(), part));
             }
@@ -3620,6 +3819,7 @@ fn refresh_link_thread(
         remove_part_file(&state_dir, &part);
     }
     persist_task(&shared, &state);
+    flip_pending_queue(&shared, id, state.progress_epoch);
     log_host(&shared, id, "download link refreshed");
     bump_and_notify(&shared);
     schedule(&shared);
@@ -3957,25 +4157,31 @@ fn run_task(shared: Arc<Shared>, id: u64, tok: u64) {
         return;
     }
     preserve_live_connections(&shared, id, &mut state);
-    {
-        let mut inner = lock(&shared.inner);
-        if let Some(rt) = inner.tasks.get_mut(&id) {
-            // A restart decision zeroed the map: bump the
-            // progress epoch so a snapshot from before the
-            // reset cannot persist over this state, and the
-            // sync watermark follows it down, or the next
-            // progress persist would skip its fsync. The
-            // local state adopts the new epoch before its
-            // own persist below.
-            if state.downloaded() < rt.state.downloaded() {
-                state.progress_epoch = rt.state.progress_epoch.wrapping_add(1);
-            } else {
-                state.progress_epoch = rt.state.progress_epoch;
-            }
-            rt.state = state.clone();
-            rt.live_downloaded = state.downloaded();
-            rt.synced_downloaded = rt.synced_downloaded.min(state.downloaded());
+    // run_current cannot cover the wait for this lock: a
+    // pause retiring the run in the gap must not be
+    // overwritten with Downloading, and the persist below
+    // must not run either. A failed recheck re-runs the
+    // scheduler instead of stranding it (see
+    // `gate_recheck_apply`).
+    let proceed = gate_recheck_apply(&shared, id, tok, &mut state, |rt, state| {
+        // A restart decision zeroed the map: bump the
+        // progress epoch so a snapshot from before the
+        // reset cannot persist over this state, and the
+        // sync watermark follows it down, or the next
+        // progress persist would skip its fsync. The
+        // local state adopts the new epoch before its
+        // own persist below.
+        if state.downloaded() < rt.state.downloaded() {
+            state.progress_epoch = rt.state.progress_epoch.wrapping_add(1);
+        } else {
+            state.progress_epoch = rt.state.progress_epoch;
         }
+        rt.state = state.clone();
+        rt.live_downloaded = state.downloaded();
+        rt.synced_downloaded = rt.synced_downloaded.min(state.downloaded());
+    });
+    if !proceed {
+        return;
     }
     persist_task(&shared, &state);
     log_host(&shared, id, "download started");
@@ -4067,17 +4273,20 @@ fn run_task(shared: Arc<Shared>, id: u64, tok: u64) {
                     return;
                 }
                 preserve_live_connections(&shared, id, &mut state);
-                {
-                    let mut inner = lock(&shared.inner);
-                    if let Some(rt) = inner.tasks.get_mut(&id) {
-                        // Truncated and zeroed: a new
-                        // progress epoch (see the restart
-                        // decision above).
-                        state.progress_epoch = rt.state.progress_epoch.wrapping_add(1);
-                        rt.state = state.clone();
-                        rt.live_downloaded = 0;
-                        rt.synced_downloaded = 0;
-                    }
+                // Same in-lock gate recheck as the start
+                // write above: a failed recheck re-runs
+                // the scheduler rather than stranding it.
+                let proceed = gate_recheck_apply(&shared, id, tok, &mut state, |rt, state| {
+                    // Truncated and zeroed: a new
+                    // progress epoch (see the restart
+                    // decision above).
+                    state.progress_epoch = rt.state.progress_epoch.wrapping_add(1);
+                    rt.state = state.clone();
+                    rt.live_downloaded = 0;
+                    rt.synced_downloaded = 0;
+                });
+                if !proceed {
+                    return;
                 }
                 persist_task(&shared, &state);
             }
@@ -4848,6 +5057,18 @@ fn finalize_complete(shared: &Arc<Shared>, id: u64, mut state: TaskState, part: 
             }
         }
     }
+    // The rename may have re-deduped the name: journal
+    // the actual final name into the surviving record
+    // NOW, before the zone-id/hash stages. A crash or
+    // pause in those stages otherwise leaves the record
+    // naming the original file, and recovery can neither
+    // find the real finished file nor tell an unrelated
+    // same-length file at the original name from it.
+    // Only the name changes; a pause's status stands.
+    let journaled_state = journal_final_name(shared, id, &final_name, downloaded);
+    if let Some(journaled_state) = journaled_state {
+        persist_task(shared, &journaled_state);
+    }
     // The finished file carries its mark of the web from
     // here, stamped after the rename and before the name
     // claim is released below. The `.part` is gone, so its
@@ -5520,6 +5741,35 @@ mod tests {
         DownloadManager::new(notify, downloads_dir, state_dir, 8, max_concurrent, 0)
     }
 
+    #[test]
+    fn remove_part_failure_keeps_registry_entry() {
+        let (root, downloads_dir, state_dir) = test_dirs("partkeep");
+        register_orphan_part(&state_dir, "x.bin.part");
+        // A directory at the part path makes remove_file
+        // fail (not NotFound): the entry must survive.
+        let part = downloads_dir.join("x.bin.part");
+        std::fs::create_dir_all(&part).expect("part dir");
+        remove_part_file(&state_dir, &part);
+        let entries = load_orphan_registry(&state_dir).expect("registry");
+        assert!(entries.iter().any(|e| e == "x.bin.part"));
+        // Successful removal unregisters.
+        std::fs::remove_dir_all(&part).expect("clear dir");
+        std::fs::write(&part, b"bytes").expect("part file");
+        remove_part_file(&state_dir, &part);
+        let entries = load_orphan_registry(&state_dir).expect("registry");
+        assert!(!entries.iter().any(|e| e == "x.bin.part"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn add_failed_refuses_overlong_downloadable_url() {
+        let (root, downloads_dir, state_dir) = test_dirs("longurl");
+        let mgr = test_manager(downloads_dir, state_dir, 1);
+        let url = format!("https://example.com/{}", "a".repeat(MAX_TASK_URL_CHARS));
+        assert!(mgr.add_failed(&url, None, "rejected").is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     fn status_of(mgr: &DownloadManager, id: u64) -> TaskStatus {
         mgr.views()
             .into_iter()
@@ -5600,6 +5850,7 @@ mod tests {
                     refreshing: false,
                     foreign: false,
                     synced_downloaded: 0,
+                    pending_queue: false,
                 },
             );
             inner.order.push(id);
@@ -6013,6 +6264,7 @@ mod tests {
                     refreshing: false,
                     foreign: false,
                     synced_downloaded: 0,
+                    pending_queue: false,
                 },
             );
             inner.order.push(id);
@@ -6074,6 +6326,7 @@ mod tests {
                     refreshing: false,
                     foreign: false,
                     synced_downloaded: 0,
+                    pending_queue: false,
                 },
             );
             inner.order.push(id2);
@@ -6218,6 +6471,7 @@ mod tests {
                     refreshing: false,
                     foreign: false,
                     synced_downloaded: 0,
+                    pending_queue: false,
                 },
             );
             inner.order.push(id);
@@ -6535,6 +6789,7 @@ mod tests {
                     refreshing: false,
                     foreign: false,
                     synced_downloaded: 0,
+                    pending_queue: false,
                 },
             );
             inner.order.push(id);
@@ -6588,6 +6843,7 @@ mod tests {
                     refreshing: true,
                     foreign: true,
                     synced_downloaded: 0,
+                    pending_queue: false,
                 },
             );
             inner.order.push(id);
@@ -7013,6 +7269,7 @@ mod tests {
                 refreshing: false,
                 foreign,
                 synced_downloaded: live_downloaded,
+                pending_queue: false,
             },
         );
     }
@@ -7324,6 +7581,180 @@ mod tests {
         assert_eq!(
             names,
             vec!["race (1).bin".to_string(), "race.bin".to_string()]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Insert a hand-built runtime (no supervisor thread)
+    /// and return its live gate token.
+    fn insert_runtime_full(
+        mgr: &DownloadManager,
+        state: TaskState,
+        foreign: bool,
+        pending_queue: bool,
+        synced_downloaded: u64,
+    ) -> u64 {
+        let mut inner = lock(&mgr.shared.inner);
+        let mut gate = GenerationGate::new();
+        let tok = gate.begin();
+        let id = state.id;
+        inner.tasks.insert(
+            id,
+            TaskRuntime {
+                live_downloaded: state.downloaded(),
+                state,
+                control: Control::Run,
+                speed: SpeedMeter::new(),
+                live_planner: None,
+                replan_request: None,
+                supervisor: None,
+                gate,
+                live_gen: Arc::new(AtomicU64::new(tok)),
+                retry_not_before: 0,
+                retry_restart: false,
+                refreshing: false,
+                foreign,
+                synced_downloaded,
+                pending_queue,
+            },
+        );
+        inner.order.push(id);
+        tok
+    }
+
+    #[test]
+    fn journal_final_name_raises_watermark_and_skips_foreign() {
+        let (root, downloads_dir, state_dir) = test_dirs("journal");
+        let mgr = test_manager(downloads_dir, state_dir.clone(), 3);
+        let mut state = bare_state(51, "fin.bin", TaskStatus::Downloading);
+        state.segments[0].done = 100;
+        insert_runtime_full(&mgr, state, false, false, 0);
+        let journaled =
+            journal_final_name(&mgr.shared, 51, "fin (1).bin", 100).expect("journaled state");
+        assert_eq!(journaled.file_name, "fin (1).bin");
+        {
+            let inner = lock(&mgr.shared.inner);
+            assert_eq!(
+                inner.tasks[&51].synced_downloaded, 100,
+                "the watermark rises to the renamed file's bytes"
+            );
+        }
+        // The `.part` is gone (renamed): persisting the
+        // journal must keep its progress, not cap it for
+        // want of a syncable part.
+        persist_task(&mgr.shared, &journaled);
+        let loaded = load_tasks(&state_dir);
+        let record = loaded.iter().find(|t| t.id == 51).expect("record");
+        assert_eq!(record.file_name, "fin (1).bin");
+        assert_eq!(record.downloaded(), 100, "journaled progress stands");
+
+        // A foreign task's name and watermark are not ours
+        // to mutate, and nothing is journaled for it.
+        let mut foreign_state = bare_state(52, "theirs.bin", TaskStatus::Downloading);
+        foreign_state.segments[0].done = 100;
+        insert_runtime_full(&mgr, foreign_state, true, false, 0);
+        assert!(journal_final_name(&mgr.shared, 52, "renamed.bin", 100).is_none());
+        let inner = lock(&mgr.shared.inner);
+        assert_eq!(inner.tasks[&52].state.file_name, "theirs.bin");
+        assert_eq!(inner.tasks[&52].synced_downloaded, 0);
+        drop(inner);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pending_queue_flip_yields_to_pause_and_shutdown() {
+        let (root, downloads_dir, state_dir) = test_dirs("pendingq");
+        let mgr = test_manager(downloads_dir, state_dir.clone(), 3);
+
+        // The plain window flip lands and persists Queued.
+        insert_runtime_full(
+            &mgr,
+            bare_state(61, "a.bin", TaskStatus::Paused),
+            false,
+            true,
+            0,
+        );
+        let flipped = flip_pending_queue(&mgr.shared, 61, 0).expect("flip lands");
+        assert_eq!(flipped.status, TaskStatus::Queued);
+        assert_eq!(status_of(&mgr, 61), TaskStatus::Queued);
+        let raw = std::fs::read_to_string(state_dir.join("61.json")).expect("persisted record");
+        assert!(raw.contains("\"queued\""), "Queued is persisted: {raw}");
+
+        // A user pause inside the window wins: the flag is
+        // cleared, the control parks, and the later flip
+        // is a no-op.
+        insert_runtime_full(
+            &mgr,
+            bare_state(62, "b.bin", TaskStatus::Paused),
+            false,
+            true,
+            0,
+        );
+        mgr.pause(62);
+        assert_eq!(status_of(&mgr, 62), TaskStatus::Paused);
+        assert_eq!(control_of(&mgr.shared, 62), Control::Pause);
+        assert!(flip_pending_queue(&mgr.shared, 62, 0).is_none());
+        assert_eq!(
+            status_of(&mgr, 62),
+            TaskStatus::Paused,
+            "the flip must not override the user's pause"
+        );
+
+        // Shutdown begun: no flip, and the flag is spent.
+        insert_runtime_full(
+            &mgr,
+            bare_state(63, "c.bin", TaskStatus::Paused),
+            false,
+            true,
+            0,
+        );
+        mgr.shared.shutting_down.store(true, Ordering::SeqCst);
+        assert!(flip_pending_queue(&mgr.shared, 63, 0).is_none());
+        assert_eq!(status_of(&mgr, 63), TaskStatus::Paused);
+        let inner = lock(&mgr.shared.inner);
+        assert!(!inner.tasks[&61].pending_queue);
+        assert!(!inner.tasks[&62].pending_queue);
+        assert!(!inner.tasks[&63].pending_queue);
+        drop(inner);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gate_recheck_failure_reschedules_queued_tasks() {
+        let (root, downloads_dir, state_dir) = test_dirs("gaterecheck");
+        let mgr = test_manager(downloads_dir, state_dir, 1);
+        let (port, _held) = stall_server();
+        // Task A held the only slot; its run was retired
+        // (pause in the lock gap) before the recheck.
+        let mut a = bare_state(71, "a.bin", TaskStatus::Paused);
+        a.url = format!("http://127.0.0.1:{port}/a.bin");
+        let tok = insert_runtime_full(&mgr, a.clone(), false, false, 0);
+        {
+            let mut inner = lock(&mgr.shared.inner);
+            inner.tasks.get_mut(&71).expect("task A").gate.invalidate();
+        }
+        // Task B waits Queued behind it.
+        let mut b = bare_state(72, "b.bin", TaskStatus::Queued);
+        b.url = format!("http://127.0.0.1:{port}/b.bin");
+        insert_runtime_full(&mgr, b, false, false, 0);
+
+        let proceed = gate_recheck_apply(&mgr.shared, 71, tok, &mut a, |_, _| {
+            panic!("a retired run applies nothing")
+        });
+        assert!(!proceed, "the retired run does not proceed");
+        // Started means Downloading, or already Failed where the
+        // transport is unavailable; stranded would stay Queued.
+        let mut started = status_of(&mgr, 72);
+        for _ in 0..100 {
+            if started != TaskStatus::Queued {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            started = status_of(&mgr, 72);
+        }
+        assert!(
+            matches!(started, TaskStatus::Downloading | TaskStatus::Failed),
+            "the freed slot starts the queued task instead of stranding it: {started:?}"
         );
         let _ = std::fs::remove_dir_all(&root);
     }

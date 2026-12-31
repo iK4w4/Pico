@@ -398,7 +398,17 @@ impl TaskState {
         // Repair it from the segment map's progress sum (the
         // map was made honest just above).
         if matches!(self.status, TaskStatus::Complete) && self.total.is_none() {
-            self.total = Some(self.downloaded());
+            // Install the finished map too: leaving the
+            // open-ended {0,0,done} segment under a known
+            // total made the next load rebuild zero
+            // progress on a Complete record.
+            let n = self.downloaded();
+            self.total = Some(n);
+            self.segments = vec![Segment {
+                start: 0,
+                end: n,
+                done: n,
+            }];
         }
         // `added_ms` is a wall-clock unix
         // stamp; a crafted record can carry a value outside
@@ -1590,6 +1600,11 @@ pub fn is_downloadable_url(url: &str) -> bool {
         return false;
     }
     let host_port = authority.rsplit('@').next().unwrap_or("");
+    // Unbracketed multi-colon authority (host:80:90, a bare
+    // IPv6 literal) skipped port validation entirely.
+    if !host_port.starts_with('[') && host_port.matches(':').count() > 1 {
+        return false;
+    }
     if let Some(bracketed) = host_port.strip_prefix('[') {
         // Bracketed literal: optional :port after the ']',
         // numeric and in range when present.
@@ -1896,13 +1911,17 @@ fn url_path(url: &str) -> &str {
         Some((_, r)) => r,
         None => url,
     };
-    match rest.find('/') {
-        Some(i) => {
+    // A '?'/'#' before the first '/' means the request
+    // path is "/" — the slash inside the query/fragment
+    // (https://host?next=/private) is not a path, and
+    // cookie path-matching must not see it as one.
+    match rest.find(['/', '?', '#']) {
+        Some(i) if rest.as_bytes()[i] == b'/' => {
             let p = &rest[i..];
             let end = p.find(['?', '#']).unwrap_or(p.len());
             &p[..end]
         }
-        None => "/",
+        _ => "/",
     }
 }
 
@@ -3241,6 +3260,16 @@ impl SaveLock {
                         // and the stat: retry the claim
                         // instead of proceeding unlocked
                         // against a lock that is now free.
+                        // Bounded: a lock that exists but can
+                        // never be stat'ed (persistent metadata
+                        // failure) must not hang every save.
+                        if total_start.elapsed().as_millis() as u64 >= SAVE_LOCK_STALE_MS {
+                            return Self {
+                                path,
+                                held: false,
+                                token: None,
+                            };
+                        }
                         std::thread::sleep(std::time::Duration::from_millis(10));
                         continue;
                     }
@@ -3386,6 +3415,11 @@ pub fn save_task(dir: &Path, t: &TaskState) -> std::io::Result<()> {
 /// file is still there). The temps go too, or the loader's
 /// recovery would resurrect a deleted task.
 pub fn delete_task_file(dir: &Path, id: u64) {
+    // Serialized with `save_task` under the same lock: an
+    // unlocked delete racing a save could remove the main
+    // file before the save's rename landed, resurrecting
+    // the deleted task (or leaving its temp to recover).
+    let _lock = SaveLock::acquire(dir);
     let _ = std::fs::remove_file(dir.join(format!("{id}.json")));
     if let Ok(entries) = std::fs::read_dir(dir) {
         for path in entries.flatten().map(|e| e.path()) {
@@ -4083,5 +4117,56 @@ mod integrity_tests {
             }
             other => panic!("expected steal from measured segment, got {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+
+    #[test]
+    fn complete_unknown_total_repairs_to_finished_map() {
+        let mut t = TaskState {
+            version: TASK_FILE_VERSION,
+            id: 7,
+            url: "https://files.example.com/movie.mkv".to_string(),
+            file_name: "movie.mkv".to_string(),
+            total: None,
+            etag: None,
+            last_modified: None,
+            connections: DEFAULT_CONNECTIONS,
+            status: TaskStatus::Complete,
+            added_ms: 1_000,
+            segments: vec![Segment {
+                start: 0,
+                end: 0,
+                done: 500,
+            }],
+            cookies: Vec::new(),
+            error: None,
+            referer: None,
+            sha256: None,
+            auto_retries: 0,
+            retry_not_before: 0,
+            retry_restart: false,
+            error_hint: None,
+            progress_epoch: 0,
+        };
+        t = t.sanitized().expect("salvageable");
+        assert_eq!(t.total, Some(500));
+        assert_eq!(t.downloaded(), 500);
+        // Second load (now known-total) keeps the progress.
+        let t2 = t.sanitized().expect("still salvageable");
+        assert_eq!(t2.downloaded(), 500);
+    }
+
+    #[test]
+    fn multi_colon_authority_and_query_slash() {
+        assert!(!is_downloadable_url("http://example.com:80:90/x"));
+        assert!(is_downloadable_url("http://example.com:8080/x"));
+        assert!(is_downloadable_url("http://[::1]:8080/x"));
+        assert_eq!(url_path("https://host.example?next=/private"), "/");
+        assert_eq!(url_path("https://host.example/a/b?x=/c"), "/a/b");
+        assert_eq!(url_path("https://host.example"), "/");
     }
 }

@@ -387,6 +387,12 @@ pub fn parse_nav_body(raw: &str) -> Result<NavCommand, NavDeny> {
 /// string did the same. A title is a VALUE, not a key;
 /// only the parsed shape can tell them apart.
 pub fn looks_like_nav_body(body: &str) -> bool {
+    // Cap before parsing: the prefilter must not scan and
+    // allocate a whole oversized body that parse_nav_body
+    // would refuse on size alone.
+    if body.len() > MAX_NAV_BODY_BYTES {
+        return false;
+    }
     let t = body.trim();
     if !t.starts_with('{') {
         return false;
@@ -403,6 +409,12 @@ pub fn looks_like_nav_body(body: &str) -> bool {
 /// closed words only — the value comes from the table or
 /// is `unknown`).
 pub fn action_label(body: &str) -> &'static str {
+    // Same cap as the parser (dlcmd's discipline): a
+    // hostile body must not make the app JSON-parse an
+    // unbounded string just to name it in the log.
+    if body.len() > MAX_NAV_BODY_BYTES {
+        return "unknown";
+    }
     #[derive(Deserialize)]
     struct Label {
         action: Option<String>,
@@ -441,6 +453,16 @@ pub fn history_page_gate(is_history_tab: bool, on_history_url: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_body_refused_before_parse() {
+        let big = format!(
+            "{{\"kind\":\"nav\",\"action\":\"x\",\"pad\":\"{}\"}}",
+            "a".repeat(MAX_NAV_BODY_BYTES)
+        );
+        assert!(!looks_like_nav_body(&big));
+        assert_eq!(action_label(&big), "unknown");
+    }
 
     #[test]
     fn table_is_complete_and_unique() {
